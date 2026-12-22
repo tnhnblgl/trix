@@ -1,91 +1,24 @@
-//! `trix probe` — validates the riskiest platform assumptions before any
-//! pipeline code exists: can we see the monitors (DXGI) and does the machine
-//! expose hardware video encoder MFTs (Media Foundation)?
-//!
-//! The enumeration is also the daemon's answer to `monitors.list` and
-//! `encoders.list`, so it is split from the printing: [`monitors`] and
-//! [`encoders`] produce the data, [`print_monitors`] and [`print_encoders`] are
-//! loops over it. `trix probe`'s stdout is a contract — same lines, same order,
-//! same spacing — so the printers own every formatting decision and the data
-//! types carry none of it (see [`CODEC_LABEL_WIDTH`]).
+//! What this machine has: its monitors (DXGI) and its video encoders (Media
+//! Foundation). The daemon's answer to `monitors.list` and `encoders.list`.
 
 use anyhow::{Context, Result};
 use serde::Serialize;
 use windows::{
     Win32::{
-        Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1},
+        Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
         Media::MediaFoundation::{
             IMFActivate, MF_API_VERSION, MF_SDK_VERSION, MFMediaType_Video, MFSTARTUP_NOSOCKET,
             MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
             MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
             MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
         },
-        System::{
-            Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
-            LibraryLoader::{GetModuleHandleW, GetProcAddress},
-            SystemInformation::OSVERSIONINFOW,
-        },
+        System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
     },
-    core::{GUID, s, w},
+    core::GUID,
 };
 use windows_capture::monitor::Monitor;
 
 use crate::encode::mf::mft_name;
-
-pub fn run() -> Result<()> {
-    println!("trix probe — platform capability report");
-    println!("=======================================");
-
-    print_os_version();
-    print_monitors().context("DXGI monitor enumeration failed")?;
-    print_encoders().context("Media Foundation encoder enumeration failed")?;
-
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// OS version
-// ---------------------------------------------------------------------------
-
-/// `RtlGetVersion` reports the true OS version regardless of manifest
-/// compatibility shims (unlike `GetVersionExW`). It lives in ntdll, so we
-/// resolve it dynamically instead of pulling in the WDK bindings.
-fn print_os_version() {
-    type RtlGetVersionFn = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> i32;
-
-    let mut info = OSVERSIONINFOW {
-        dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
-        ..Default::default()
-    };
-
-    let queried = unsafe {
-        GetModuleHandleW(w!("ntdll.dll"))
-            .ok()
-            .and_then(|ntdll| GetProcAddress(ntdll, s!("RtlGetVersion")))
-            .is_some_and(|proc| {
-                let rtl_get_version: RtlGetVersionFn = std::mem::transmute(proc);
-                rtl_get_version(&mut info) == 0
-            })
-    };
-
-    println!("\n[OS]");
-    if queried {
-        let marketing = if info.dwBuildNumber >= 22000 { "Windows 11" } else { "Windows 10" };
-        println!(
-            "  {} (NT {}.{}, build {})",
-            marketing, info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber
-        );
-        if info.dwBuildNumber < 18362 {
-            println!("  WARNING: Windows.Graphics.Capture needs build 18362 (1903) or newer");
-        }
-    } else {
-        println!("  could not query version (RtlGetVersion unavailable)");
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Monitors / adapters (DXGI)
-// ---------------------------------------------------------------------------
 
 /// One desktop-attached monitor, in the same index order `monitor_index` uses.
 ///
@@ -105,26 +38,40 @@ pub struct MonitorInfo {
     pub adapter: String,
 }
 
-/// One DXGI adapter and the desktop-attached monitors hanging off it.
-///
-/// Private, and not the shape [`monitors`] returns: the report groups monitors
-/// under their GPU because that is how it prints them, while a settings
-/// dropdown wants one flat list in `monitor_index` order. Enumerating once into
-/// this and projecting is what keeps the two from drifting — the alternative,
-/// two passes over DXGI, is two chances for the printed list and the served
-/// list to disagree about which screen is number 2.
-struct AdapterReport {
-    index: u32,
-    description: String,
-    software: bool,
-    /// Bytes, as DXGI reports them. The report divides; nothing else needs to.
-    dedicated_video_memory: u64,
-    monitors: Vec<MonitorInfo>,
-}
-
 /// Every desktop-attached monitor, flat, in `config.monitor_index` order.
+///
+/// Counted across the adapters and not per adapter: the index is what a user
+/// picks in settings, so a second GPU's first screen must not be "monitor 0"
+/// all over again.
 pub fn monitors() -> Result<Vec<MonitorInfo>> {
-    Ok(adapters()?.into_iter().flat_map(|adapter| adapter.monitors).collect())
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
+
+    let mut found = Vec::new();
+    let mut adapter_index = 0u32;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_index) } {
+        let description = wide_to_string(&unsafe { adapter.GetDesc1() }?.Description);
+
+        let mut output_index = 0u32;
+        while let Ok(output) = unsafe { adapter.EnumOutputs(output_index) } {
+            let desc = unsafe { output.GetDesc() }?;
+            if desc.AttachedToDesktop.as_bool() {
+                let r = desc.DesktopCoordinates;
+                found.push(MonitorInfo {
+                    index: found.len() as u32,
+                    name: wide_to_string(&desc.DeviceName),
+                    width: r.right - r.left,
+                    height: r.bottom - r.top,
+                    left: r.left,
+                    top: r.top,
+                    adapter: description.clone(),
+                });
+            }
+            output_index += 1;
+        }
+        adapter_index += 1;
+    }
+
+    Ok(found)
 }
 
 /// [`monitors`], with `width`/`height` replaced by each monitor's actual
@@ -136,14 +83,10 @@ pub fn monitors() -> Result<Vec<MonitorInfo>> {
 /// records real pixels. A settings dropdown fed the DXGI numbers would offer a
 /// resolution no clip ever comes out at.
 ///
-/// This is a sibling of [`monitors`] rather than a fix inside it because
-/// [`print_monitors`] prints what `monitors` returns and `trix probe`'s stdout
-/// is a frozen contract. DXGI still supplies enumeration order, index, device
-/// name, adapter, and position; only the size comes from the display mode.
-///
-/// Making the process DPI-aware would fix this at the source, but it is a
-/// process-wide behaviour change that would move `trix probe`'s output too —
-/// so the narrow fix is the correct one here.
+/// DXGI still supplies enumeration order, index, device name, adapter, and
+/// position; only the size comes from the display mode. Making the process
+/// DPI-aware would fix this at the source, but that changes the behaviour of
+/// the whole process — so the narrow fix is the correct one here.
 ///
 /// A monitor that fails to resolve keeps its DXGI size and is **not** dropped:
 /// a shorter list would silently renumber every `monitor_index` after it, which
@@ -174,90 +117,6 @@ pub fn monitors_true_pixels() -> Result<Vec<MonitorInfo>> {
     Ok(found)
 }
 
-/// One pass over DXGI: every adapter, and the desktop-attached outputs of each.
-fn adapters() -> Result<Vec<AdapterReport>> {
-    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
-
-    let mut reports = Vec::new();
-    let mut adapter_index = 0u32;
-    // Deliberately counted across adapters rather than per-adapter: this is the
-    // number a user picks in settings and `config.monitor_index` stores, so a
-    // second GPU's first screen must not be "monitor 0" all over again.
-    let mut monitor_index = 0u32;
-
-    while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_index) } {
-        let desc = unsafe { adapter.GetDesc1() }?;
-        let description = wide_to_string(&desc.Description);
-
-        let mut monitors = Vec::new();
-        let mut output_index = 0u32;
-        while let Ok(output) = unsafe { adapter.EnumOutputs(output_index) } {
-            let out_desc = unsafe { output.GetDesc() }?;
-            if out_desc.AttachedToDesktop.as_bool() {
-                let r = out_desc.DesktopCoordinates;
-                monitors.push(MonitorInfo {
-                    index: monitor_index,
-                    name: wide_to_string(&out_desc.DeviceName),
-                    width: r.right - r.left,
-                    height: r.bottom - r.top,
-                    left: r.left,
-                    top: r.top,
-                    adapter: description.clone(),
-                });
-                monitor_index += 1;
-            }
-            output_index += 1;
-        }
-
-        reports.push(AdapterReport {
-            index: adapter_index,
-            software: (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0,
-            dedicated_video_memory: desc.DedicatedVideoMemory as u64,
-            description,
-            monitors,
-        });
-        adapter_index += 1;
-    }
-
-    Ok(reports)
-}
-
-/// Enumerated before the header is printed, matching what the single-pass
-/// version did: a `CreateDXGIFactory1` that fails must not leave a `[GPUs &
-/// monitors]` heading standing over nothing.
-fn print_monitors() -> Result<()> {
-    let adapters = adapters()?;
-
-    println!("\n[GPUs & monitors]");
-    let mut monitors_seen = 0usize;
-    for adapter in &adapters {
-        println!(
-            "  GPU {}: {}{} ({} MB VRAM)",
-            adapter.index,
-            adapter.description,
-            if adapter.software { " [software]" } else { "" },
-            adapter.dedicated_video_memory / (1024 * 1024),
-        );
-        for monitor in &adapter.monitors {
-            println!(
-                "    Monitor {}: {} — {}x{} at ({}, {})",
-                monitor.index,
-                monitor.name,
-                monitor.width,
-                monitor.height,
-                monitor.left,
-                monitor.top,
-            );
-            monitors_seen += 1;
-        }
-    }
-
-    if monitors_seen == 0 {
-        println!("  WARNING: no desktop-attached monitors found");
-    }
-    Ok(())
-}
-
 fn wide_to_string(wide: &[u16]) -> String {
     let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
     String::from_utf16_lossy(&wide[..len])
@@ -272,9 +131,7 @@ const MF_VERSION: u32 = (MF_SDK_VERSION << 16) | MF_API_VERSION;
 /// One encoder MFT, as offered to the settings UI.
 #[derive(Debug, Clone, Serialize)]
 pub struct EncoderInfo {
-    /// `"H.264"`, `"HEVC"`, or `"AV1"` — unpadded. The report pads to
-    /// [`CODEC_LABEL_WIDTH`] when it prints; a dropdown must not have to strip
-    /// spaces the report needed for alignment.
+    /// `"H.264"`, `"HEVC"`, or `"AV1"`.
     pub codec: String,
     pub name: String,
     /// False only for the software fallback, which is enumerated at all only
@@ -282,21 +139,14 @@ pub struct EncoderInfo {
     pub hardware: bool,
 }
 
-/// The codecs the report covers, in the order it prints them.
+/// The codecs that are looked for, in the order they are listed.
 const CODECS: [(&str, GUID); 3] =
     [("H.264", MFVideoFormat_H264), ("HEVC", MFVideoFormat_HEVC), ("AV1", MFVideoFormat_AV1)];
-
-/// Column the report pads each codec label to, so the encoder names line up:
-/// `"H.264"`, `"HEVC "`, `"AV1  "`. The widest label is `H.264` at 5. This
-/// number is the whole reason [`EncoderInfo::codec`] can stay unpadded — the
-/// padding used to be baked into the codec strings themselves.
-const CODEC_LABEL_WIDTH: usize = 5;
 
 /// Every encoder MFT the machine offers, hardware first.
 ///
 /// The software fallback is enumerated only when *no* codec has a hardware
-/// encoder — the same rule the report has always used, kept here rather than in
-/// the printer so `encoders.list` offers a UI the same set the report describes.
+/// encoder.
 pub fn encoders() -> Result<Vec<EncoderInfo>> {
     // COM outermost, Media Foundation inside it, each balanced on every path.
     // The `?` here is what makes the pairing correct rather than merely
@@ -309,12 +159,10 @@ pub fn encoders() -> Result<Vec<EncoderInfo>> {
     // uninitialize instead of through it.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().context("CoInitializeEx failed")?;
 
-    // Whichever way the enumeration went. The single-pass version returned
-    // early on an enumeration failure and left both of these unbalanced; that
-    // never mattered for a one-shot `trix probe`, but `encoders.list` is
-    // answered on a long-lived daemon that a UI can call as often as it likes,
-    // and each unbalanced call would bump the calling session thread's COM
-    // count for the life of that connection.
+    // Whichever way the enumeration went: `encoders.list` is answered on a
+    // long-lived daemon that a UI can call as often as it likes, and each
+    // unbalanced call would bump the calling session thread's COM count for the
+    // life of that connection.
     let found = enumerate_with_media_foundation();
     unsafe { CoUninitialize() };
     found
@@ -352,31 +200,6 @@ fn enumerate_encoders() -> Result<Vec<EncoderInfo>> {
         }
     }
     Ok(found)
-}
-
-fn print_encoders() -> Result<()> {
-    let found = encoders()?;
-
-    println!("\n[Hardware video encoders (Media Foundation)]");
-    for (codec, _) in CODECS {
-        let mut listed = false;
-        for encoder in found.iter().filter(|e| e.hardware && e.codec == codec) {
-            println!("  {:<width$}: {}", encoder.codec, encoder.name, width = CODEC_LABEL_WIDTH);
-            listed = true;
-        }
-        if !listed {
-            println!("  {:<width$}: none", codec, width = CODEC_LABEL_WIDTH);
-        }
-    }
-
-    if !found.iter().any(|e| e.hardware) {
-        println!("\n  WARNING: no hardware encoders found; recording would use software");
-        for encoder in found.iter().filter(|e| !e.hardware) {
-            println!("  {} (software): {}", encoder.codec, encoder.name);
-        }
-    }
-
-    Ok(())
 }
 
 /// Returns the friendly names of encoder MFTs producing `subtype` video.
@@ -582,10 +405,7 @@ mod tests {
         }
     }
 
-    /// The split's own risk: the report used to carry its column padding inside
-    /// the codec strings (`"HEVC "`, `"AV1  "`), and a UI given those would
-    /// render a dropdown of trailing spaces. The data is unpadded; only
-    /// [`print_encoders`] pads.
+    /// A settings dropdown shows these as they are.
     #[test]
     fn encoders_are_labelled_by_unpadded_codec() {
         let encoders = encoders().expect("Media Foundation encoder enumeration must succeed");
@@ -606,17 +426,6 @@ mod tests {
             assert!(
                 encoders.iter().all(|e| e.hardware),
                 "the software fallback must not be mixed in with hardware encoders"
-            );
-        }
-    }
-
-    /// The widest label has to fit, or the report's columns move.
-    #[test]
-    fn every_codec_label_fits_the_report_column() {
-        for (codec, _) in CODECS {
-            assert!(
-                codec.len() <= CODEC_LABEL_WIDTH,
-                "{codec:?} is wider than the report's {CODEC_LABEL_WIDTH}-column label"
             );
         }
     }

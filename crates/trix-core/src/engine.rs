@@ -1,13 +1,7 @@
-//! Driving the replay ring from something other than a terminal.
+//! The replay ring on a thread of its own, for whoever wants to drive it.
 //!
-//! [`crate::replay::run`] owns a loop that waits on the clip hotkey. The
-//! daemon needs the same loop waiting on a control socket instead, so the
-//! loop's input is a channel of [`EngineCommand`] and both callers feed it:
-//! the CLI forwards hotkey presses, the daemon forwards `clip` requests.
-//!
-//! Everything downstream of that channel — the capture session, the fps
-//! pacer, eviction, the rebuild policy — is the code that Phases 0–7
-//! certified, unchanged.
+//! [`crate::replay::run_driven`] owns a loop that waits on a channel of
+//! [`EngineCommand`]; [`EngineHandle`] is the other end of that channel.
 
 use std::sync::{
     Arc, Mutex,

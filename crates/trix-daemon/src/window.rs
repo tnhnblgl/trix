@@ -56,8 +56,7 @@ fn shown() -> StateReport {
 }
 
 /// The pump's window, for code that is not on the pump thread. Zero until the
-/// window exists, which is what makes [`publish_state`] a no-op in unit tests
-/// and in `trix.exe`, neither of which has a tray.
+/// window exists, which is what makes [`publish_state`] a no-op in unit tests.
 static WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// The `TaskbarCreated` broadcast id, resolved once the window thread starts.
@@ -395,7 +394,7 @@ thread_local! {
 pub fn publish_state(report: &StateReport, notify: bool) {
     let hwnd = WINDOW_HWND.load(Ordering::Relaxed);
     if hwnd == 0 {
-        return; // no window: unit tests, and `trix.exe`
+        return; // no window: unit tests
     }
     *SHOWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = report.clone();
     unsafe {
@@ -578,7 +577,7 @@ pub fn request_folder_pick() {
 
 /// Asks the pump for the "choose a clip sound" dialog. Returns immediately.
 ///
-/// A no-op when there is no pump — unit tests, and `trix.exe`. The `cfg!(test)`
+/// A no-op when there is no pump, as in unit tests. The `cfg!(test)`
 /// guard is the same one `rebind_hotkey` carries and for the same reason:
 /// `WINDOW_HWND` is process-global, and a test in this crate could otherwise
 /// read a live pump another test is running and open a real file dialog on the

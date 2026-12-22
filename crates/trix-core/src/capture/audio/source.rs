@@ -6,8 +6,6 @@
 //! the video frames, which is what the muxer uses to keep the two in sync.
 
 use std::{
-    io::Write,
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -283,121 +281,6 @@ fn capture_with_recovery<S: CaptureStream>(
         // and QPC timeline, filling the gap without resetting the replay ring.
         wait();
     }
-    Ok(())
-}
-
-/// Captures `seconds` of system loopback audio and writes it as a
-/// 32-bit-float WAV, printing capture-quality statistics (probe mode).
-pub fn record_wav(seconds: u64, path: &Path) -> Result<()> {
-    wasapi::initialize_mta().ok().context("COM MTA init failed")?;
-    println!("capturing {seconds} s of system audio — play some sound to get a signal");
-
-    // f32 stereo 48 kHz with autoconvert: the engine resamples whatever the
-    // device mix format is, so downstream code sees exactly one format.
-    let format = WaveFormat::new(32, 32, &SampleType::Float, SAMPLE_RATE, CHANNELS, None);
-    let mut session = WasapiSession::open(AudioSourceKind::SystemAudio, &format, None)?;
-    let block_align = session.block_align;
-    let mut pcm: Vec<u8> = Vec::with_capacity(SAMPLE_RATE * block_align * seconds as usize);
-
-    let mut packets = 0u64;
-    let mut silent_packets = 0u64;
-    let mut discontinuities = 0u64;
-    let mut first_qpc_100ns: Option<u64> = None;
-    let mut last_qpc_100ns = 0u64;
-
-    session.client.start_stream().map_err(|e| anyhow!("start stream: {e}"))?;
-    let deadline = Instant::now() + Duration::from_secs(seconds);
-
-    while Instant::now() < deadline {
-        // Loopback delivers packets only while something renders; timing out
-        // just means system-wide silence, so keep waiting until the deadline.
-        if session.event.wait_for_event(200).is_err() {
-            continue;
-        }
-        while let Ok(Some(frames)) = session.capture.get_next_packet_size() {
-            if frames == 0 {
-                break;
-            }
-            let (read_frames, info) = session
-                .capture
-                .read_from_device(&mut session.scratch)
-                .map_err(|e| anyhow!("read from device: {e}"))?;
-            if read_frames == 0 {
-                break;
-            }
-            packets += 1;
-            if info.flags.silent {
-                silent_packets += 1;
-            }
-            if info.flags.data_discontinuity && packets > 1 {
-                discontinuities += 1;
-            }
-            if first_qpc_100ns.is_none() {
-                first_qpc_100ns = Some(info.timestamp);
-            }
-            last_qpc_100ns = info.timestamp;
-            pcm.extend_from_slice(&session.scratch[..read_frames as usize * block_align]);
-        }
-    }
-    session.client.stop_stream().map_err(|e| anyhow!("stop stream: {e}"))?;
-
-    if pcm.is_empty() {
-        bail!("no audio packets captured — was anything playing during the test?");
-    }
-    write_wav_f32(path, &pcm)?;
-
-    let (peak, rms) = analyze_f32(&pcm);
-    let captured_secs = pcm.len() as f64 / (SAMPLE_RATE * block_align) as f64;
-    let qpc_span_secs =
-        first_qpc_100ns.map(|f| (last_qpc_100ns - f) as f64 / 10_000_000.0).unwrap_or(0.0);
-
-    println!("\n[audio capture]");
-    println!("  written:         {} ({:.2} s of PCM)", path.display(), captured_secs);
-    println!("  packets:         {packets} ({silent_packets} silent)");
-    println!("  discontinuities: {discontinuities}");
-    println!("  qpc span:        {qpc_span_secs:.2} s");
-    println!("  peak:            {:.1} dBFS", 20.0 * peak.max(1e-9).log10());
-    println!("  rms:             {:.1} dBFS", 20.0 * rms.max(1e-9).log10());
-    if discontinuities > 0 {
-        println!("  WARNING: gaps detected — buffer overrun or device stall");
-    }
-    Ok(())
-}
-
-fn analyze_f32(pcm: &[u8]) -> (f32, f32) {
-    let mut peak = 0.0f32;
-    let mut sum_sq = 0.0f64;
-    let samples = pcm.len() / 4;
-    for chunk in pcm.as_chunks::<4>().0 {
-        let s = f32::from_le_bytes(*chunk);
-        peak = peak.max(s.abs());
-        sum_sq += f64::from(s) * f64::from(s);
-    }
-    (peak, (sum_sq / samples.max(1) as f64).sqrt() as f32)
-}
-
-/// Minimal RIFF/WAVE writer for 32-bit IEEE-float stereo PCM.
-fn write_wav_f32(path: &Path, pcm: &[u8]) -> Result<()> {
-    let byte_rate = (SAMPLE_RATE * CHANNELS * 4) as u32;
-    let block_align = (CHANNELS * 4) as u16;
-    let data_len = pcm.len() as u32;
-
-    let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
-    file.write_all(b"RIFF")?;
-    file.write_all(&(36 + data_len).to_le_bytes())?;
-    file.write_all(b"WAVE")?;
-    file.write_all(b"fmt ")?;
-    file.write_all(&16u32.to_le_bytes())?;
-    file.write_all(&3u16.to_le_bytes())?; // WAVE_FORMAT_IEEE_FLOAT
-    file.write_all(&(CHANNELS as u16).to_le_bytes())?;
-    file.write_all(&(SAMPLE_RATE as u32).to_le_bytes())?;
-    file.write_all(&byte_rate.to_le_bytes())?;
-    file.write_all(&block_align.to_le_bytes())?;
-    file.write_all(&32u16.to_le_bytes())?;
-    file.write_all(b"data")?;
-    file.write_all(&data_len.to_le_bytes())?;
-    file.write_all(pcm)?;
-    file.flush()?;
     Ok(())
 }
 

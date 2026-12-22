@@ -43,7 +43,7 @@ pub enum Reason {
     Monitor,
     /// The graphics card that drives the monitor has no H.264 encoder.
     Encoder,
-    /// Another recording, such as `trix replay`, holds the only slot.
+    /// Another recording holds the only slot.
     Busy,
     /// Anything else that keeps the screen from being captured.
     Capture,

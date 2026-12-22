@@ -115,21 +115,18 @@ A single background CLI process (daemon-style). Two operating modes:
 
 ```
 Cargo.toml                    virtual workspace: members, shared deps, release profile
-crates/trix-core/             the engine — no CLI, no argument parsing, no subscriber
-  src/lib.rs                    public surface: the eight modules below
-  src/capture/{mod,audio,video}.rs
+crates/trix-core/             the engine — no argument parsing, no subscriber
+  src/lib.rs                    public surface
+  src/capture/                  the screen (two ways) and the sound
   src/encode/{mod,convert,h264,mf}.rs
-  src/{config,control,probe,record,replay,stats}.rs
+  src/{config,control,engine,probe,replay,stats}.rs, and what clips and screenshots need
   tests/public_api.rs           guards the surface the daemon consumes
-crates/trix-cli/              produces trix.exe
-  src/main.rs                   clap surface + subscriber; depends on trix-core directly
 crates/trix-proto/            wire types only: Request/Response/Event, ClipMeta, the Command parser — serde only, no windows-rs, no unsafe
 crates/trix-daemon/           produces trix-daemon.exe: the control socket, arm/disarm/clip, the clip library, config, hardware enumeration, and stats — depends on trix-core + trix-proto
 ```
 
-The CLI depends on `trix-core` directly rather than routing through the daemon: it is the
-ground-truth verification harness for every phase, and putting it behind the daemon would put the
-thing under test behind the thing under test.
+The command line of the phases below (`trix probe`, `trix record`, `trix replay`) was the harness
+they were verified with. It went with 2.0.
 
 Planned additions (see `docs/superpowers/specs/2026-07-26-trix-desktop-ui-design.md`):
 `trix-ui` (Tauri app). In 2.0 a native window took its place, `trix-window`: see

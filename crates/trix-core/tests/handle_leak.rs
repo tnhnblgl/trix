@@ -13,10 +13,14 @@
 use std::time::Duration;
 
 use trix_core::{
-    capture::audio::{AudioCapture, AudioGains, AudioSourceKind},
-    config::Config,
+    capture::{
+        audio::{AudioCapture, AudioGains, AudioSourceKind},
+        source::{self, FrameSink, SourceFrame},
+    },
+    config::{CaptureMethod, Config},
     engine::EngineHandle,
 };
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
 
 const CYCLES: usize = 8;
@@ -64,23 +68,33 @@ fn audio_only_cycles() {
     report("audio only", &samples);
 }
 
-/// A WGC capture session with no encoder attached: `measure`'s handler only
-/// counts frame arrivals. Splits the video half of an arm into "the capture
-/// session" and "our encoder" — the two suspects left once audio is cleared.
+/// Takes the frames and does nothing with them.
+struct NoEncoder;
+
+impl FrameSink for NoEncoder {
+    type Flags = ();
+
+    fn new(_device: &ID3D11Device, (): ()) -> anyhow::Result<Self> {
+        Ok(Self)
+    }
+
+    fn on_frame(&mut self, _frame: SourceFrame<'_>) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// A WGC capture session with no encoder attached. Splits the video half of an
+/// arm into "the capture session" and "our encoder" — the two suspects left
+/// once audio is cleared.
 #[test]
 #[ignore = "needs a real display; run with --ignored"]
 fn capture_only_cycles() {
     let mut samples = Vec::new();
     for _ in 0..CYCLES {
-        // The result is deliberately discarded: `measure` reports "fewer than
-        // two frames arrived" on a static desktop, and it stops the capture
-        // before that check, so the session is created and torn down either
-        // way — which is all this test is measuring.
-        let _ = trix_core::capture::video::measure(
-            trix_core::config::CaptureMethod::Wgc,
-            0,
-            LIVE.as_secs(),
-        );
+        let session =
+            source::start::<NoEncoder>(CaptureMethod::Wgc, 0, 60, ()).expect("capture start");
+        std::thread::sleep(LIVE);
+        session.stop().expect("capture stop");
         std::thread::sleep(SETTLE);
         samples.push(handles());
     }

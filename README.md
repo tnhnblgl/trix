@@ -9,7 +9,7 @@
 [![Version](https://img.shields.io/badge/version-1.6.1-2b7fff)](https://github.com/tnhnblgl/trix/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)](#requirements)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-CE422B)](https://www.rust-lang.org/)
-[![Tests](https://img.shields.io/badge/tests-984%20passing-3fb950)](#verification)
+[![Tests](https://img.shields.io/badge/tests-975%20passing-3fb950)](#verification)
 [![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
 
 </div>
@@ -213,13 +213,10 @@ Windows SmartScreen will warn you the first time, because these binaries are not
 
 ```bash
 powershell -ExecutionPolicy Bypass -File scripts/build-app.ps1
-cargo build --release -p trix-cli
 ```
 
-The first line makes `target/app/Trix.exe`, which is all of Trix. The second makes
-`target/release/trix-cli.exe`, the command line, which is not part of a release. Both need
-[rustup](https://rustup.rs), which fetches the Rust version named in `rust-toolchain.toml`, and the
-C++ build tools of Visual Studio.
+This makes `target/app/Trix.exe`, which is all of Trix. It needs [rustup](https://rustup.rs), which
+fetches the Rust version named in `rust-toolchain.toml`, and the C++ build tools of Visual Studio.
 
 The release profile is hardened: `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`,
 `strip = "symbols"`.
@@ -228,27 +225,23 @@ The release profile is hardened: `lto = "fat"`, `codegen-units = 1`, `panic = "a
 
 | Crate | Produces | Responsibility |
 | --- | --- | --- |
-| [`trix-core`](crates/trix-core) | — | The engine: capture, encode, replay ring, mux. No CLI, no argument parsing. |
+| [`trix-core`](crates/trix-core) | — | The engine: capture, encode, replay ring, mux. |
 | [`trix-proto`](crates/trix-proto) | — | Wire types only — `Request`/`Response`/`Event`, `ClipMeta`. serde only, no `windows-rs`, no `unsafe`. |
 | [`trix-pipe`](crates/trix-pipe) | — | The named pipe under the protocol, for both ends: waiting for one side never holds up the other, and costs nothing. |
 | [`trix-daemon`](crates/trix-daemon) | `trix-daemon.exe` | The recorder: control socket, arm/disarm/clip, clip library, config, hotkeys, tray. A program of its own only for the gates below. |
 | [`trix-client`](crates/trix-client) | — | Everything a window needs besides being one: finding, starting and talking to the recorder, and updating Trix. |
 | [`trix-window`](crates/trix-window) | — | The window, drawn with [gpui](https://crates.io/crates/gpui), on top of `trix-client`. |
 | [`trix-app`](crates/trix-app) | `Trix.exe` | Both as one program: `trix-window`, and behind `--background` the recorder of `trix-daemon`. |
-| [`trix-cli`](crates/trix-cli) | `trix-cli.exe` | Command-line interface and the engine's verification harness. |
 
 `trix-window` and `trix-client` **deliberately do not depend on `trix-core`.** Every capability
 they have arrives over the control socket, which is the only thing that keeps that socket good
-enough for a third-party UI to use. `scripts/ui-isolation.ps1` enforces it. For the
-same reason `trix-cli` depends on the engine *directly* rather than through the daemon — it is the
-ground-truth harness, and putting it behind the daemon would put the thing under test behind the
-thing under test.
+enough for a third-party UI to use. `scripts/ui-isolation.ps1` enforces it.
 
-Roughly 64,000 lines of Rust, tests included, against 256 crates from crates.io in the program.
+Roughly 63,000 lines of Rust, tests included, against 256 crates from crates.io in the program.
 
 ## Verification
 
-**984 tests pass, none fail.**
+**975 tests pass, none fail.**
 
 ```bash
 cargo test --workspace

@@ -68,8 +68,8 @@ pub fn is_valid_id(id: &str) -> bool {
 pub fn ensure_writable(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)
         .with_context(|| format!("could not create clip directory {}", dir.display()))?;
-    // Named per process so a daemon and a `trix replay` pointed at one folder
-    // cannot race on a single name and delete each other's probe.
+    // Named per process so two recorders pointed at one folder cannot race on a
+    // single name and delete each other's probe.
     let probe = dir.join(format!(".trix-write-test-{}", std::process::id()));
     std::fs::write(&probe, b"trix")
         .with_context(|| format!("clip directory {} is not writable", dir.display()))?;

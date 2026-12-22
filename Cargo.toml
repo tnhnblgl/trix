@@ -1,16 +1,14 @@
 [workspace]
 resolver = "3"
-members = ["crates/trix-app", "crates/trix-core", "crates/trix-cli", "crates/trix-client", "crates/trix-daemon", "crates/trix-pipe", "crates/trix-proto", "crates/trix-window"]
+members = ["crates/trix-app", "crates/trix-core", "crates/trix-client", "crates/trix-daemon", "crates/trix-pipe", "crates/trix-proto", "crates/trix-window"]
 # Somebody else's code with our changes in it. Building it is our business,
 # holding it to our lints is not.
 exclude = ["vendor/gpui_platform_windows"]
-# No `default-members`. It once named `crates/trix-cli` alone, to make bare
-# `cargo run` pick the CLI instead of erroring on ambiguity — and it silently
-# cost far more than it bought: bare `cargo test` ran 5 of 99 tests and bare
-# `cargo build --release` produced no `trix-daemon.exe`, so the stage 2 gate
-# could run fully green against whatever daemon binary happened to be lying in
-# `target/release`. `cargo run -p trix-cli` costs eight characters and cannot
-# silently skip a test suite or a binary.
+# No `default-members`. It once named one crate alone, to make bare `cargo run`
+# pick it instead of erroring on ambiguity — and it silently cost far more than
+# it bought: bare `cargo test` ran 5 of 99 tests and bare `cargo build
+# --release` produced no `trix-daemon.exe`, so the stage 2 gate could run fully
+# green against whatever daemon binary happened to be lying in `target/release`.
 
 [workspace.package]
 version = "2.0.0-dev"
@@ -18,7 +16,6 @@ edition = "2024"
 
 [workspace.dependencies]
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

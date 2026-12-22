@@ -17,10 +17,7 @@ use crate::clients::ClientId;
 use crate::pipe::ClientHandler;
 use crate::state::{ConfigUpdate, Daemon};
 
-/// What `clip` answers when the ring holds no footage yet. Byte-identical to
-/// what `trix replay` prints for the same condition (`trix-core`'s
-/// `replay.rs`): the daemon and the CLI must not describe the same situation
-/// two different ways.
+/// What `clip` answers when the ring holds no footage yet.
 const NOTHING_BUFFERED: &str = "nothing buffered yet — try again in a moment";
 
 /// Implemented for `Daemon` rather than for `Arc<Daemon>` as the brief's sketch
@@ -167,8 +164,7 @@ impl ClientHandler for Daemon {
             },
             // `monitors_true_pixels`, not `monitors`: DXGI's sizes are
             // DPI-virtualised and a settings dropdown must offer the resolution
-            // clips actually come out at. `trix probe` keeps using `monitors`,
-            // because its stdout is a frozen contract.
+            // clips actually come out at.
             Ok(Command::MonitorsList) => match trix_core::probe::monitors_true_pixels() {
                 Ok(found) => named_array(request.id, "monitors", serde_json::to_value(&found)),
                 Err(e) => Response::err(request.id, format!("{e:#}")),
@@ -1392,13 +1388,6 @@ mod tests {
     /// The settings dropdowns' data source, over the wire. Named-array shape
     /// (`{"monitors":[…]}`) so a client never has to tell a bare array from an
     /// object, and `index` really is a `config.monitor_index` value.
-    ///
-    /// Renamed from `..._answers_with_the_data_the_probe_prints`, which
-    /// over-claimed: nothing here compares anything to what `trix probe`
-    /// prints. The body was always fine — it asserts the wire shape a dropdown
-    /// binds to — but a reader auditing coverage stops at the name, and a name
-    /// that promises a cross-check nobody wrote is how a reviewer concludes
-    /// something is covered when it is not.
     #[test]
     fn monitors_list_answers_with_the_wire_shape_a_dropdown_binds() {
         let response = idle("monitors").dispatch(1, &request(2, "monitors.list"));

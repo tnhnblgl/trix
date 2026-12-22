@@ -9,7 +9,7 @@ mod timeline;
 pub use devices::{InputDevice, input_devices};
 pub use level::InputLevel;
 pub use mixer::{AudioGains, AudioMixer, MAX_VOLUME_PERCENT};
-pub use source::{AudioCapture, AudioSourceKind, record_wav};
+pub use source::{AudioCapture, AudioSourceKind};
 pub use timeline::AudioTimeline;
 
 pub const SAMPLE_RATE: usize = 48_000;

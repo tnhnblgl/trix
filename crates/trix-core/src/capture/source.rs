@@ -5,13 +5,11 @@
 //! suppress the yellow capture border Windows paints over a game. See
 //! `docs/superpowers/specs/2026-09-06-trix-desktop-duplication-design.md`.
 //!
-//! The three things that consume frames — the replay ring, the direct
-//! recorder, and the capture probe — used to implement `windows-capture`'s
-//! [`GraphicsCaptureApiHandler`] directly, which welded all three to that one
-//! API. What they actually need is much smaller than that trait: a device to
-//! build their encoder on, and then a texture, a timestamp and a size per
-//! frame. That smaller thing is [`FrameSink`], and it is all this module
-//! exposes.
+//! What consumes the frames used to implement `windows-capture`'s
+//! [`GraphicsCaptureApiHandler`] directly, which welded it to that one API.
+//! What it actually needs is much smaller than that trait: a device to build
+//! its encoder on, and then a texture, a timestamp and a size per frame. That
+//! smaller thing is [`FrameSink`], and it is all this module exposes.
 //!
 //! **The texture is borrowed, and the borrow is the contract.** Desktop
 //! Duplication invalidates the frame surface at `ReleaseFrame`, which happens
@@ -46,22 +44,11 @@ pub struct SourceFrame<'a> {
     pub height: u32,
 }
 
-/// What the backend should do after a frame — the seam's replacement for
-/// `windows-capture`'s `InternalCaptureControl::stop`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Flow {
-    /// Keep capturing.
-    Continue,
-    /// Close the session. The sink has what it came for, or has failed in a
-    /// way that makes carrying on pointless.
-    Stop,
-}
-
 /// Something that consumes captured frames, with no knowledge of where they
 /// came from.
 pub trait FrameSink: Send + Sized + 'static {
-    /// Everything the sink needs that is not the device: output paths, encoder
-    /// settings, channels back to the caller.
+    /// Everything the sink needs that is not the device: encoder settings, the
+    /// audio that goes with the frames.
     type Flags: Send;
 
     /// Builds the sink on the capture device.
@@ -73,7 +60,7 @@ pub trait FrameSink: Send + Sized + 'static {
 
     /// Handles one frame. Returning `Err` ends the session and surfaces the
     /// error to whoever is holding the [`CaptureHandle`].
-    fn on_frame(&mut self, frame: SourceFrame<'_>) -> Result<Flow>;
+    fn on_frame(&mut self, frame: SourceFrame<'_>) -> Result<()>;
 
     /// Called once when the capture item goes away.
     fn on_closed(&mut self) -> Result<()> {
@@ -187,23 +174,21 @@ pub fn monitor_info(monitor_index: u32) -> Result<MonitorInfo> {
 
 /// Starts capturing `monitor_index` into a new sink.
 ///
-/// `pace_to_fps` asks the backend not to deliver frames much faster than that
-/// rate where it can — WGC's `MinUpdateInterval`, which stops DWM copying 165
-/// frames a second for an encoder that wants 60. `None` asks for every frame
-/// the compositor produces, which is what the cadence probe measures. It is a
-/// hint, but not an optional one: Desktop Duplication has no OS-side
-/// equivalent and makes the same cut in its own loop, because a backend that
-/// delivers everything the desktop produces swamps the encoder rather than
-/// merely outrunning it.
+/// `fps` asks the backend not to deliver frames much faster than that rate
+/// where it can — WGC's `MinUpdateInterval`, which stops DWM copying 165 frames
+/// a second for an encoder that wants 60. It is a hint, but not an optional
+/// one: Desktop Duplication has no OS-side equivalent and makes the same cut in
+/// its own loop, because a backend that delivers everything the desktop
+/// produces swamps the encoder rather than merely outrunning it.
 pub fn start<S: FrameSink>(
     method: CaptureMethod,
     monitor_index: u32,
-    pace_to_fps: Option<u32>,
+    fps: u32,
     flags: S::Flags,
 ) -> Result<CaptureHandle<S>> {
     match method {
         CaptureMethod::Duplication => {
-            let (session, sink) = duplication::start::<S>(monitor_index, pace_to_fps, flags)?;
+            let (session, sink) = duplication::start::<S>(monitor_index, fps, flags)?;
             Ok(CaptureHandle { backend: Backend::Duplication(session), sink })
         }
         // `Auto` is Windows Graphics Capture in this release, deliberately: a
@@ -211,7 +196,7 @@ pub fn start<S: FrameSink>(
         // up in real use first, and nobody's recording should change because
         // they upgraded.
         CaptureMethod::Auto | CaptureMethod::Wgc => {
-            let (session, sink) = wgc::start::<S>(monitor_index, pace_to_fps, flags)?;
+            let (session, sink) = wgc::start::<S>(monitor_index, fps, flags)?;
             Ok(CaptureHandle { backend: Backend::Wgc(session), sink })
         }
     }
@@ -223,8 +208,7 @@ mod tests {
 
     /// A sink that panics in a callback must not take the control loop with
     /// it. The panic already costs the frame; if it also poisoned the handle,
-    /// `record.rs` could never call `finish()` and the MP4 would be left
-    /// without its `moov` atom — unplayable, from one bad frame.
+    /// the replay it was filling could not be saved any more.
     #[test]
     fn a_panicking_sink_does_not_lock_out_the_control_loop() {
         let sink = SinkRef::new(7u32);

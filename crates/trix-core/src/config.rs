@@ -71,7 +71,7 @@ pub struct Config {
     pub replay_seconds: u32,
     /// Zero-based index of the monitor to capture.
     pub monitor_index: u32,
-    /// Clip hotkey for `trix replay`: `mods+key`, e.g. "alt+f10" or
+    /// Clip hotkey: `mods+key`, e.g. "alt+f10" or
     /// "ctrl+shift+c". Modifiers: ctrl, alt, shift, win; keys: a-z, 0-9,
     /// f1-f24. Rebind when another overlay owns the default.
     pub clip_hotkey: String,

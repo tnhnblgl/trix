@@ -34,7 +34,6 @@
 [CmdletBinding()]
 param(
     [string]$DaemonPath,
-    [string]$CliPath,
     [int]$ReplaySeconds = 8,
     [switch]$KeepArtifacts
 )
@@ -50,7 +49,6 @@ Add-Type -AssemblyName System.Drawing
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $DaemonPath) { $DaemonPath = Join-Path $RepoRoot 'target\release\trix-daemon.exe' }
-if (-not $CliPath) { $CliPath = Join-Path $RepoRoot 'target\release\trix-cli.exe' }
 
 $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
@@ -68,17 +66,9 @@ $fn = $ast.FindAll({ param($n)
 if (-not $fn) { throw 'Get-NewestSourceFile not found in protocol-smoke.ps1' }
 . ([scriptblock]::Create($fn.Extent.Text))
 
-foreach ($exe in @($DaemonPath, $CliPath)) {
-    if (-not (Test-Path -LiteralPath $exe)) {
-        throw "not built: $exe`nRun: cargo build --release --workspace"
-    }
+if (-not (Test-Path -LiteralPath $DaemonPath)) {
+    throw "not built: $DaemonPath`nRun: cargo build --release --workspace"
 }
-# Only the daemon's timestamp is checked, deliberately. trix-cli.exe does not
-# depend on trix-daemon, so a daemon-only change leaves cargo with nothing to
-# relink and trix-cli.exe legitimately older than the newest source in the repo --
-# which failed this gate on its first run for no real reason. A fresh daemon
-# proves `cargo build --release --workspace` actually ran, and cargo's own
-# dependency tracking covers whether trix-cli.exe needed rebuilding.
 $newestSource = Get-NewestSourceFile -RepoRoot $RepoRoot
 $daemonWrite = (Get-Item -LiteralPath $DaemonPath).LastWriteTime
 if ($daemonWrite -lt $newestSource.LastWriteTime) {
@@ -113,15 +103,15 @@ function Check {
 }
 
 # tracing-subscriber has no TTY detection of its own -- colour is gated only on
-# the NO_COLOR environment variable -- so redirecting the daemon's or the
-# CLI's output to a file does not disable it, and DefaultVisitor::record_debug
+# the NO_COLOR environment variable -- so redirecting the daemon's
+# output to a file does not disable it, and DefaultVisitor::record_debug
 # writes a field's name and its "=" in separate SGR escape sequences. That
 # makes a plain 'frames=\d+ dropped=\d+ paced=\d+' match fail against
 # redirected output whenever NO_COLOR happens to be unset in the shell that
 # runs this script -- which is this gate's own stage-3 failure, confirmed by
-# running it both ways on the same build. Fixed here, in the two places that
-# read counters back out of a log file, rather than by adding .with_ansi(false)
-# to the daemon or CLI's init_tracing: that would also strip colour from the
+# running it both ways on the same build. Fixed here, where counters are
+# read back out of a log file, rather than by adding .with_ansi(false)
+# to the daemon's init_tracing: that would also strip colour from the
 # author's own interactive terminal, which is theirs to decide, not a side
 # effect of making this script's regex match.
 function Strip-AnsiCodes {
@@ -228,20 +218,6 @@ max_library_gb = 0
 stats_seconds = 1
 clip_hotkey = "ctrl+alt+shift+f9"
 "@ | Out-File -FilePath (Join-Path $scratch 'trix\config.toml') -Encoding utf8
-
-# `trix-cli replay` gets a config of its own, with a DIFFERENT hotkey. Since Task 7
-# the daemon registers the clip hotkey for as long as it runs, and `trix
-# replay` treats a failed registration as fatal -- so pointed at the same
-# config the two fight over the same combination and the CLI never starts.
-$cliScratch = Join-Path $scratch 'cli-appdata'
-New-Item -ItemType Directory -Force (Join-Path $cliScratch 'trix') | Out-Null
-New-Item -ItemType Directory -Force (Join-Path $cliScratch 'clips') | Out-Null
-@"
-replay_seconds = $ReplaySeconds
-clip_dir = '$(Join-Path $cliScratch 'clips')'
-stats_seconds = 1
-clip_hotkey = "ctrl+alt+shift+f8"
-"@ | Out-File -FilePath (Join-Path $cliScratch 'trix\config.toml') -Encoding utf8
 
 $env:APPDATA = $scratch
 
@@ -420,9 +396,7 @@ try {
     Check "clip duration overshoots by under one GOP  [$got ms <= $ceil ms]" ($got -le $ceil) `
         'the one-second GOP pin is what bounds this; a larger overshoot means it is not being applied'
 
-    # --- paced/dropped against the CLI path -----------------------------------
-    # The daemon and `trix-cli replay` share the whole capture path; if the daemon
-    # drops frames the CLI does not, the daemon's own wiring is at fault.
+    # --- dropped frames --------------------------------------------------------
     function Get-DaemonCounters {
         $line = (Get-Content $outLog, $errLog -ErrorAction SilentlyContinue | Strip-AnsiCodes |
             Where-Object { $_ -match 'frames=\d+ dropped=\d+ paced=\d+' } | Select-Object -Last 1)
@@ -433,38 +407,14 @@ try {
     }
     $daemonCounters = Get-DaemonCounters
     Check 'the daemon reported frame counters' ([bool]$daemonCounters)
+    if ($daemonCounters) {
+        $dropRate = $daemonCounters.dropped / [math]::Max($daemonCounters.frames, 1)
+        Check ("it dropped next to none  [{0} of {1}]" -f $daemonCounters.dropped, $daemonCounters.frames) ($dropRate -le 0.02) `
+            'nothing else wants the graphics card here, so the encoder should keep up'
+    }
 
     $null = Invoke-Ok $conn 'disarm'
     Start-Sleep -Seconds 5
-
-    # The CLI takes the single-instance slot, so this can only run disarmed.
-    $cliOut = Join-Path $scratch 'cli.log'
-    # Windows PowerShell's Start-Process cannot set a child's environment, so
-    # the variable is swapped around the launch and put straight back. The
-    # daemon inherited its own copy when it started and is unaffected.
-    $env:APPDATA = $cliScratch
-    try {
-        $cliRun = Start-Process -FilePath $CliPath -ArgumentList @('-v', 'replay', '--exit-after', '12') `
-            -PassThru -WindowStyle Hidden -RedirectStandardOutput $cliOut -RedirectStandardError "$cliOut.err"
-        $cliRun.WaitForExit(60000) | Out-Null
-    } finally { $env:APPDATA = $scratch }
-    $cliLine = (Get-Content $cliOut, "$cliOut.err" -ErrorAction SilentlyContinue | Strip-AnsiCodes |
-        Where-Object { $_ -match 'frames=\d+ dropped=\d+ paced=\d+' } | Select-Object -Last 1)
-    if ($cliLine -match 'frames=(\d+) dropped=(\d+) paced=(\d+)') {
-        $cliCounters = [PSCustomObject]@{ frames = [int]$Matches[1]; dropped = [int]$Matches[2]; paced = [int]$Matches[3] }
-        Write-Host ("        daemon frames={0} dropped={1} paced={2}" -f $daemonCounters.frames, $daemonCounters.dropped, $daemonCounters.paced)
-        Write-Host ("        CLI    frames={0} dropped={1} paced={2}" -f $cliCounters.frames, $cliCounters.dropped, $cliCounters.paced)
-        # A rate, not a count: the two runs are different lengths.
-        $daemonDropRate = $daemonCounters.dropped / [math]::Max($daemonCounters.frames, 1)
-        $cliDropRate = $cliCounters.dropped / [math]::Max($cliCounters.frames, 1)
-        Check ("the daemon drops no more than the CLI path  [{0:P2} vs {1:P2}]" -f $daemonDropRate, $cliDropRate) `
-            ($daemonDropRate -le ($cliDropRate + 0.02)) `
-            'the daemon and trix-cli.exe run identical capture code; a gap is the daemon wiring'
-    } else {
-        $why = (Get-Content "$cliOut.err" -ErrorAction SilentlyContinue | Select-Object -Last 3) -join ' / '
-        Check 'the CLI replay path reported frame counters' $false `
-            "no stats line in $cliOut ($why)"
-    }
 
     # --- the disk ceiling -----------------------------------------------------
     # Switched on only now, so it cannot have deleted the clip checked above.

@@ -5,7 +5,7 @@
 
 .DESCRIPTION
     Starts the real trix-daemon.exe twice and puts real obstacles in its way: a
-    monitor that is not there, a `trix-cli replay` that holds the recording slot, a
+    monitor that is not there, somebody else who holds the recording slot, a
     clips folder that cannot be created. `status` has to name each one, and the
     recording has to come back without another `arm`, unless it was paused.
 
@@ -26,8 +26,7 @@
 [CmdletBinding()]
 param(
     [string]$DaemonPath,
-    [string[]]$DaemonArgs = @(),
-    [string]$CliPath
+    [string[]]$DaemonArgs = @()
 )
 
 Set-StrictMode -Version Latest
@@ -35,7 +34,6 @@ $ErrorActionPreference = 'Stop'
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $DaemonPath) { $DaemonPath = Join-Path $RepoRoot 'target\release\trix-daemon.exe' }
-if (-not $CliPath) { $CliPath = Join-Path $RepoRoot 'target\release\trix-cli.exe' }
 
 # `recorder.rs`: the wait before a failed recording is tried again.
 $FirstRetrySeconds = 10
@@ -52,15 +50,13 @@ $fn = $ast.FindAll({ param($n)
 if (-not $fn) { throw 'Get-NewestSourceFile not found in protocol-smoke.ps1' }
 . ([scriptblock]::Create($fn.Extent.Text))
 
-foreach ($exe in @($DaemonPath, $CliPath)) {
-    if (-not (Test-Path -LiteralPath $exe)) { throw "not built: $exe`nRun: cargo build --release --workspace" }
-}
+if (-not (Test-Path -LiteralPath $DaemonPath)) { throw "not built: $DaemonPath`nRun: cargo build --release --workspace" }
 $newestSource = Get-NewestSourceFile -RepoRoot $RepoRoot
 if ((Get-Item -LiteralPath $DaemonPath).LastWriteTime -lt $newestSource.LastWriteTime) {
     throw "$(Split-Path -Leaf $DaemonPath) is older than $($newestSource.Name). Build it again."
 }
 # Refused rather than killed: it may be recording for someone.
-$running = @(Get-Process -Name 'Trix', 'trix-daemon', 'trix-cli' -ErrorAction SilentlyContinue)
+$running = @(Get-Process -Name 'Trix', 'trix-daemon' -ErrorAction SilentlyContinue)
 if ($running.Count -gt 0) { throw "Trix is already running (PID $($running.Id -join ', ')). Close it and run this again." }
 
 # --- Checks -------------------------------------------------------------------
@@ -255,19 +251,8 @@ try {
     Check 'it starts idle' ($status.state -eq 'idle' -and -not $status.armed -and (Get-Reason $status) -eq '(none)') `
         ($status | ConvertTo-Json -Compress)
 
-    # A config of its own with another hotkey: the daemon holds the first one,
-    # and `trix-cli replay` gives up when it cannot have its hotkey.
-    $cliHome = Join-Path $scratch 'cli'
-    New-Item -ItemType Directory -Force (Join-Path $cliHome 'trix') | Out-Null
-    "clip_dir = '$(Join-Path $cliHome 'clips')'`nclip_hotkey = ""ctrl+alt+shift+f7""" |
-        Out-File -FilePath (Join-Path $cliHome 'trix\config.toml') -Encoding utf8
-    $cliLog = Join-Path $cliHome 'cli.log'
-    $env:APPDATA = $cliHome
-    $cli = Start-Process -FilePath $CliPath -ArgumentList 'replay', '--exit-after', '5' -PassThru -WindowStyle Hidden `
-        -RedirectStandardOutput $cliLog -RedirectStandardError "$cliLog.err"
-    $holding = Wait-ForText { Get-Content -LiteralPath $cliLog -Raw -ErrorAction SilentlyContinue } 'replay buffer running' 20
-    if (-not $holding) { throw "trix-cli replay did not start: $(Get-Content -LiteralPath "$cliLog.err" -Raw)" }
-
+    # The slot is this name (`acquire_single_instance` in `control.rs`), whoever has it.
+    $slot = New-Object System.Threading.Mutex($false, 'Local\trix-capture-single-instance')
     $answer = Send-Command $run.Conn 'arm'
     Check 'arm says that another recording is running' ((Get-Error $answer) -match 'already running') (Get-Error $answer)
     $status = (Send-Command $run.Conn 'status').data
@@ -276,8 +261,9 @@ try {
     $answer = Send-Command $run.Conn 'clip'
     Check 'clip says why there is nothing to save' ((Get-Error $answer) -match '^not recording: .*already running') (Get-Error $answer)
 
-    # Two attempts' worth: the first may still come before the other one is done.
-    $status = Wait-ForState $run.Conn 'ready' ($FirstRetrySeconds * 3 + 10)
+    $slot.Dispose()
+    $slot = $null
+    $status = Wait-ForState $run.Conn 'ready' ($FirstRetrySeconds + 10)
     Check 'it records by itself once the other one has finished' ([bool]$status.armed) ($status | ConvertTo-Json -Compress)
     $heard = Read-Events $run.Conn '-> ready'
     Check 'clients heard of both' ($heard -eq '-> not_recording (busy), armed, -> ready') $heard

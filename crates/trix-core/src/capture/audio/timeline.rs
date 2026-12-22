@@ -18,14 +18,12 @@ use super::{
 /// when nothing renders) are filled with synthesized silence, and sub-20 ms
 /// timestamp jitter is absorbed without splicing (the Phase 4 crackle fix).
 ///
-/// The timeline is sink-agnostic: `emit(start_frame, pcm)` receives gapless
-/// consecutive chunks — `record` forwards them to the AAC encoder, `replay`
-/// appends them to the PCM ring.
+/// `emit(start_frame, pcm)` receives gapless consecutive chunks, which `replay`
+/// appends to the PCM ring.
 pub struct AudioTimeline {
     pending: VecDeque<AudioPacket>,
     t0_qpc: Option<i64>,
     frames_emitted: u64,
-    silence_frames_emitted: u64,
     silence: Vec<u8>,
     /// Latches the first time a gap exceeds [`MAX_SANE_SILENCE_GAP_100NS`], so
     /// a device whose clock is durably wrong (every packet, not just one,
@@ -59,7 +57,6 @@ impl AudioTimeline {
             pending: VecDeque::new(),
             t0_qpc: None,
             frames_emitted: 0,
-            silence_frames_emitted: 0,
             // 0.5 s of zeroed PCM reused for every silence emission.
             silence: vec![0u8; SAMPLE_RATE / 2 * ENCODER_BLOCK_ALIGN],
             discontinuity_warned: false,
@@ -79,14 +76,6 @@ impl AudioTimeline {
         self.t0_qpc.is_some()
     }
 
-    pub const fn frames_emitted(&self) -> u64 {
-        self.frames_emitted
-    }
-
-    pub const fn silence_frames_emitted(&self) -> u64 {
-        self.silence_frames_emitted
-    }
-
     /// QPC instant (100 ns) up to which audio has been emitted.
     fn emitted_until(&self) -> i64 {
         self.t0_qpc.unwrap_or(0) + frames_to_100ns(self.frames_emitted)
@@ -98,7 +87,6 @@ impl AudioTimeline {
     }
 
     fn emit_silence(&mut self, mut frames: u64, sink: &mut impl FnMut(u64, &[u8])) {
-        self.silence_frames_emitted += frames;
         while frames > 0 {
             let chunk = frames.min((self.silence.len() / ENCODER_BLOCK_ALIGN) as u64);
             let bytes = chunk as usize * ENCODER_BLOCK_ALIGN;

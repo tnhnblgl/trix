@@ -1,11 +1,9 @@
 //! Copying one capture frame out of VRAM.
 //!
-//! Two paths need a frame in system memory: the clip thumbnail and the
-//! screenshot in `replay.rs`, and the single-frame snapshot in
-//! [`super::video`]. Both used to be written against a WGC `Frame`, which
-//! could save itself to disk. A [`FrameSink`](super::source::FrameSink) is
-//! handed a bare texture instead, so the staging copy lives here, once, and
-//! works whichever backend produced the texture.
+//! The clip thumbnail and the screenshot in `replay.rs` need a frame in system
+//! memory. A WGC `Frame` could save itself to disk, but a
+//! [`FrameSink`](super::source::FrameSink) is handed a bare texture, so the
+//! staging copy lives here and works whichever backend produced the texture.
 
 use anyhow::{Context as _, Result, bail};
 use windows::Win32::Graphics::Direct3D11::{

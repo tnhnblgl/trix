@@ -37,8 +37,7 @@ delete it.
 If you update by hand, unzip over your old folder or into a new one. Both
 work, and "Start with Windows" moves along by itself.
 
-The command-line tool of 1.x, trix.exe, is not in the download any more. It
-is called trix-cli now, and lives in the source repository.
+The command-line tool of 1.x, trix.exe, is gone.
 
 
 GETTING STARTED

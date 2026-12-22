@@ -80,11 +80,11 @@ pub(crate) struct Session {
 impl Session {
     /// Starts a real recording.
     ///
-    /// The slot first, then the engine: while a `trix replay` holds it,
+    /// The slot first, then the engine: while another recorder holds it,
     /// "another trix capture session … is already running" is what the user can
     /// act on, and the engine alone would only say that the encoder is in use.
     /// On a failure the slot is given back before the error returns, so a
-    /// failed start never locks the CLI out.
+    /// failed start never locks the others out.
     pub(crate) fn open(config: Config, gains: Arc<AudioGains>) -> Result<Self> {
         let slot = control::acquire_single_instance()?;
         let opened_with = config.clone();

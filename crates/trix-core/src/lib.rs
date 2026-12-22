@@ -1,8 +1,7 @@
 //! Trix capture engine.
 //!
 //! Hardware-accelerated screen capture, H.264/AAC encode, an in-RAM replay
-//! ring, and MP4 muxing — with no opinion about what drives it. The CLI and
-//! the daemon are peers, both consuming this crate.
+//! ring, and MP4 muxing — with no opinion about what drives it.
 
 pub mod blocked;
 pub mod capture;
@@ -15,7 +14,6 @@ pub mod export;
 pub mod games;
 pub mod library;
 pub mod probe;
-pub mod record;
 pub mod replay;
 pub mod shot;
 pub mod sound;

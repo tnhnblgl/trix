@@ -2,7 +2,6 @@ pub mod audio;
 mod duplication;
 pub mod source;
 pub mod stage;
-pub mod video;
 mod wgc;
 
 use std::time::{Duration, Instant};

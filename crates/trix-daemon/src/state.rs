@@ -362,8 +362,8 @@ fn crosses_zero(key: &str, before: Option<&Value>, after: Option<&Value>) -> boo
 /// The keys deliberately absent are the non-numeric ones. `rate_control` and
 /// `gpu_priority` both document falling back on an unknown value
 /// (`Config::rate_control`, `Config::gpu_priority_low`) and that behaviour is
-/// not this constant's to change; `clip_hotkey` is parsed by `trix replay`'s
-/// own loop; `clip_dir` is any path the user likes. What the table *must* not
+/// not this constant's to change; `clip_hotkey` has a parser of its own;
+/// `clip_dir` is any path the user likes. What the table *must* not
 /// do is fall silently behind `Config`, so
 /// `every_numeric_config_key_is_range_checked` fails the build the day a
 /// numeric key is added without a bound here.
@@ -407,7 +407,7 @@ pub(crate) fn check_ranges(command: &str, values: &Map<String, Value>) -> Result
 
 /// What `stats_seconds = 0` means to the control socket: one event a second.
 ///
-/// 0 disables the periodic *log line* (`trix replay`'s self-report) and that
+/// 0 disables the periodic *log line* of the engine and that
 /// stays true — but a client that sent `stats.subscribe {enabled:true}` has
 /// asked to be told, and "off" is not an answer to that. 1 Hz is the rate spec
 /// §4.4 describes and the one [`crate::clients::OUTBOUND_QUEUE_DEPTH`] is sized
@@ -699,7 +699,7 @@ impl Daemon {
     /// The lock is held until the engine has joined and the slot is back. A
     /// concurrent caller waits that out and then gets a true answer, instead of
     /// `armed: false` about a daemon whose next `arm` would fail on its own
-    /// slot, "already running", pointing at a CLI that is not running.
+    /// slot, "already running", pointing at a recorder that is not running.
     pub fn disarm(&self) -> Result<bool> {
         let stopped = self.lock_recorder().pause();
         if stopped {
@@ -890,7 +890,7 @@ impl Daemon {
     }
 
     /// Saves a clip from the live ring. `Ok(None)` means there is no footage
-    /// buffered yet; the caller turns that into the CLI's wording.
+    /// buffered yet.
     ///
     /// Broadcasts `clip_saved` here rather than at the call sites, because
     /// there are two of them and only one ever did it. `dispatch::clip` (the
@@ -1189,9 +1189,8 @@ impl Daemon {
         // Read from the pump rather than carried on `Daemon`: the pump is what
         // binds them and the only thing that knows the outcome, and it is
         // forbidden from calling into `Daemon` to push it here (see
-        // `window.rs`'s module comment). Both are `None` in a unit test and in
-        // `trix.exe`, neither of which starts a pump — which is the honest
-        // answer for a process that never tried.
+        // `window.rs`'s module comment). Both are `None` in a unit test, which
+        // starts no pump — the honest answer for a process that never tried.
         let clip_hotkey_bound = crate::window::hotkey_bound(crate::window::HotkeyKind::Clip);
         let screenshot_hotkey_bound =
             crate::window::hotkey_bound(crate::window::HotkeyKind::Screenshot);

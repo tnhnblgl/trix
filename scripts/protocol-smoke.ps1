@@ -2,8 +2,8 @@
 .SYNOPSIS
     Stage 2 gate for the Trix control protocol (spec §10, item 2 and 3):
     drives a scripted client through arm -> status -> clip -> library.list ->
-    disarm over the \\.\pipe\trix-control named pipe, then confirms the CLI's
-    single-instance slot comes back and that the recorder says goodbye when it
+    disarm over the \\.\pipe\trix-control named pipe, then confirms that the
+    recording slot comes back and that the recorder says goodbye when it
     is asked to leave. Exits nonzero on any failure.
 
 .DESCRIPTION
@@ -26,15 +26,10 @@
 .PARAMETER DaemonArgs
     What the daemon is started with. `--background` with Trix.exe, which is
     also the window.
-
-.PARAMETER TrixPath
-    Path to trix-cli.exe. Defaults to target\release\trix-cli.exe next to this
-    script's repo root.
 #>
 param(
     [string]$DaemonPath,
-    [string[]]$DaemonArgs = @(),
-    [string]$TrixPath
+    [string[]]$DaemonArgs = @()
 )
 
 Set-StrictMode -Version Latest
@@ -46,15 +41,21 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrEmpty($DaemonPath)) {
     $DaemonPath = Join-Path $RepoRoot 'target\release\trix-daemon.exe'
 }
-if ([string]::IsNullOrEmpty($TrixPath)) {
-    $TrixPath = Join-Path $RepoRoot 'target\release\trix-cli.exe'
-}
 $DaemonName = [System.IO.Path]::GetFileNameWithoutExtension($DaemonPath)
 
 # --- Bookkeeping --------------------------------------------------------------
 
 $script:Checks = New-Object System.Collections.Generic.List[Object]
 $script:NextId = 1
+
+# The slot is a mutex of this name (`acquire_single_instance` in `control.rs`),
+# and it is there for as long as somebody has it.
+function Test-RecordingSlot {
+    [System.Threading.Mutex]$slot = $null
+    $taken = [System.Threading.Mutex]::TryOpenExisting('Local\trix-capture-single-instance', [ref]$slot)
+    if ($slot) { $slot.Dispose() }
+    $taken
+}
 
 function Get-JsonProp {
     # Safe optional-property read for a ConvertFrom-Json PSCustomObject.
@@ -280,7 +281,6 @@ try {
     # freshly launched, passes (b) with room to spare.
     Write-Host "[2/11] Ensuring trix-daemon is running..."
     if (-not (Test-Path $DaemonPath)) { throw "daemon binary not found: $DaemonPath" }
-    if (-not (Test-Path $TrixPath)) { throw "trix binary not found: $TrixPath" }
 
     $newestSource = Get-NewestSourceFile -RepoRoot $RepoRoot
     $daemonWrite = (Get-Item $DaemonPath).LastWriteTime
@@ -468,45 +468,11 @@ try {
     $firstId = $clips[0].id
     Confirm-Check "the new clip is first in library.list" ($firstId -eq $clipId) "first=$firstId expected=$clipId"
 
-    # Step 8 -- the negative half of the single-instance check, taken while the
-    # daemon is still armed.
-    #
-    # Step 10 below ("replay exits 0 once the daemon has disarmed") was for a
-    # long time the ONLY check anywhere for the coupling that `Armed { engine,
-    # _slot }` and the drop ordering in state.rs::disarm exist to provide -- and
-    # on its own it could not fail. `trix-cli.exe replay --exit-after 3` exits 0
-    # whether or not the daemon ever held the single-instance mutex, so ripping
-    # `_slot` out of `Armed` entirely left the gate fully green. That is a
-    # paraphrase of the coupling, not the coupling.
-    #
-    # This is the other direction, and it is the one with teeth: while the
-    # daemon is armed it MUST be holding the slot, so the CLI must be refused,
-    # by name. Delete the slot from `Armed` and this check fails immediately.
-    # With both halves the pair is falsifiable in both directions, and it costs
-    # about a second.
-    Write-Host "[8/11] Confirming the armed daemon holds the single-instance slot..."
-    $blocked = $null
-    $blockedExit = 0
-    try {
-        # 'Continue', scoped to this one call, is required rather than tidy. In
-        # Windows PowerShell 5.1 a native command's stderr redirected with 2>&1
-        # arrives as ErrorRecords, and under the script-wide
-        # $ErrorActionPreference = 'Stop' that is a *terminating* error. This
-        # command is expected to fail and expected to write to stderr -- that is
-        # the whole assertion -- so without this the gate would abort here with a
-        # raw RemoteException instead of recording the pass. Verified, not
-        # assumed: the unscoped form throws. Same trap the deleted
-        # `cargo metadata ... 2>$null` version check used to spring.
-        $ErrorActionPreference = 'Continue'
-        $blocked = & $TrixPath replay --exit-after 1 2>&1
-        $blockedExit = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = 'Stop'
-    }
-    $blocked | ForEach-Object { Write-Host "  | $_" }
-    Confirm-Check "trix-cli.exe replay is refused while the daemon is armed" `
-        (($blockedExit -ne 0) -and ("$blocked" -match 'already running')) `
-        "exit=$blockedExit output=$blocked"
+    # Step 8 -- while the daemon is armed it must hold the slot that keeps a
+    # second recorder out. Step 10 is the other half: neither of them could fail
+    # by itself for a daemon that never took the slot, or never gave it back.
+    Write-Host "[8/11] Confirming the armed daemon holds the recording slot..."
+    Confirm-Check "the recording slot is taken while the daemon is armed" (Test-RecordingSlot)
 
     # Step 9 -- disarm.
     Write-Host "[9/11] Disarming..."
@@ -517,29 +483,9 @@ try {
     Disconnect-TrixControl -Conn $conn
     $conn = $null
 
-    # Step 10 -- the single-instance slot must be free again. Meaningful only
-    # because Step 8 proved it was held a moment ago: on its own this is an
-    # exit-0 that would also hold for a daemon that never took the slot at all.
-    Write-Host "[10/11] Confirming the single-instance slot is free again (trix-cli.exe replay --exit-after 3)..."
-    # With a config of its own and another hotkey, like in daemon-smoke.ps1: the
-    # daemon holds the clip hotkey for as long as it runs, and `trix-cli replay`
-    # gives up when it cannot have its hotkey.
-    $cliAppData = Join-Path $env:TEMP "trix-protocol-smoke-cli-$PID"
-    New-Item -ItemType Directory -Force (Join-Path $cliAppData 'trix') | Out-Null
-    'clip_hotkey = "ctrl+alt+shift+f7"' |
-        Out-File -FilePath (Join-Path $cliAppData 'trix\config.toml') -Encoding utf8
-    $realAppData = $env:APPDATA
-    $env:APPDATA = $cliAppData
-    try {
-        $replayOutput = & $TrixPath replay --exit-after 3
-        $replayExit = $LASTEXITCODE
-    } finally {
-        $env:APPDATA = $realAppData
-        Remove-Item -Recurse -Force $cliAppData -ErrorAction SilentlyContinue
-    }
-    $replayOutput | ForEach-Object { Write-Host "  | $_" }
-    Confirm-Check "trix-cli.exe replay --exit-after 3 exits 0 now that the daemon has disarmed" `
-        ($replayExit -eq 0) "exit code=$replayExit"
+    # Step 10 -- and it is free again.
+    Write-Host "[10/11] Confirming the recording slot is free again..."
+    Confirm-Check "the recording slot is free now that the daemon has disarmed" (-not (Test-RecordingSlot))
 
     # Step 11 -- a recorder that leaves on purpose says so first. Without that
     # word a window takes it for a crash and starts the next one.

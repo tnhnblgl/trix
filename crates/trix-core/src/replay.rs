@@ -1,9 +1,8 @@
-//! `trix replay` (Phase 5b) — the Medal-style replay buffer.
+//! The Medal-style replay buffer.
 //!
 //! Continuously encodes the screen into an in-RAM ring of *compressed* H.264
-//! packets (GOP-aligned) plus a PCM audio ring on the same timeline. On the
-//! clip hotkey (`clip_hotkey` in config.toml, default Alt+F10) the last
-//! `replay_seconds` are muxed to `clip_<timestamp>.mp4` —
+//! packets (GOP-aligned) plus a PCM audio ring on the same timeline. When a
+//! clip is asked for, the last `replay_seconds` are muxed to an MP4 —
 //! video in passthrough (no re-encode), audio AAC-encoded at flush time.
 //! Only compressed video and a few seconds of PCM ever touch system RAM.
 
@@ -12,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender},
     },
     time::{Duration, Instant},
 };
@@ -27,7 +26,7 @@ use crate::{
         AudioGains, AudioMixer, ENCODER_BLOCK_ALIGN, SAMPLE_RATE, SILENCE_GRACE_100NS,
         dur_100ns_to_frames, frames_to_100ns,
     },
-    capture::source::{CaptureHandle, Flow, FrameSink, SourceFrame},
+    capture::source::{CaptureHandle, FrameSink, SourceFrame},
     capture::stage::{StagedFrame, stage_bgra},
     clipboard,
     config::Config,
@@ -52,16 +51,6 @@ const KEYFRAME_MARGIN_100NS: i64 = 30_000_000; // 3 s
 /// unusually fast, short enough that a frozen screen does not visibly delay
 /// the clip the user is waiting for.
 const THUMB_STAGE_WAIT: Duration = Duration::from_millis(250);
-
-pub struct ReplayOptions {
-    /// Testing hook: save a clip automatically N seconds after start.
-    pub auto_clip_secs: Option<u64>,
-    /// Testing hook: exit after N seconds instead of running forever.
-    pub exit_after_secs: Option<u64>,
-    /// Print the `clip saved:` console line. True for the CLI; false for the
-    /// daemon, which reports clips as `clip_saved` events instead.
-    pub print_clips: bool,
-}
 
 struct ReplayFlags {
     settings: RecorderSettings,
@@ -387,14 +376,14 @@ impl FrameSink for ReplaySession {
         })
     }
 
-    fn on_frame(&mut self, frame: SourceFrame<'_>) -> Result<Flow> {
+    fn on_frame(&mut self, frame: SourceFrame<'_>) -> Result<()> {
         let frame_qpc = frame.qpc_100ns;
         // Pace to the configured fps: half-frame tolerance absorbs vsync
         // jitter at matching rates while skipping the surplus frames a
         // high-refresh monitor delivers — before any GPU work is issued.
         if frame_qpc + self.frame_duration_100ns / 2 < self.next_encode_qpc {
             self.frames_paced += 1;
-            return Ok(Flow::Continue);
+            return Ok(());
         }
 
         let callback_start = Instant::now();
@@ -443,7 +432,7 @@ impl FrameSink for ReplaySession {
 
         self.evict();
         self.frame_latency.record(callback_start.elapsed());
-        Ok(Flow::Continue)
+        Ok(())
     }
 }
 
@@ -466,16 +455,6 @@ fn write_clip(snapshot: &ClipSnapshot, path: &Path) -> Result<()> {
         )?;
     }
     muxer.finish()
-}
-
-/// What one save produced: the metadata that goes on the wire and on disk,
-/// plus the numbers only the console line cares about.
-pub(crate) struct SavedClip {
-    pub meta: ClipMeta,
-    pub path: PathBuf,
-    pub audio_secs: f64,
-    pub packets: usize,
-    pub mux_ms: u128,
 }
 
 /// Bounds the published ring occupancy to `0 ..= total`.
@@ -508,7 +487,7 @@ fn save_clip(
     clip_dir: &Path,
     encoder_name: &str,
     game: Option<String>,
-) -> Result<Option<SavedClip>> {
+) -> Result<Option<ClipMeta>> {
     let started = Instant::now();
     let callback = capture.sink();
     let snapshot = {
@@ -584,7 +563,6 @@ fn save_clip(
 
     let last = &snapshot.video[snapshot.video.len() - 1];
     let video_100ns = last.pts_100ns + last.duration_100ns - snapshot.base_pts;
-    let audio_secs = snapshot.audio_pcm.len() as f64 / (SAMPLE_RATE * ENCODER_BLOCK_ALIGN) as f64;
     let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
 
     let meta = ClipMeta {
@@ -607,15 +585,15 @@ fn save_clip(
         tracing::warn!(clip = %id, error = %format!("{e:#}"), "clip saved without a sidecar");
     }
 
-    tracing::debug!(clip = %id, bytes, "clip written");
+    tracing::debug!(
+        clip = %id,
+        bytes,
+        packets = snapshot.video.len(),
+        took_ms = started.elapsed().as_millis() as u64,
+        "clip written"
+    );
 
-    Ok(Some(SavedClip {
-        meta,
-        path,
-        audio_secs,
-        packets: snapshot.video.len(),
-        mux_ms: started.elapsed().as_millis(),
-    }))
+    Ok(Some(meta))
 }
 
 /// Stages a frame from the live session and writes it as a screenshot.
@@ -711,24 +689,10 @@ fn write_screenshot(shots: &Path, staged: &StagedFrame) -> Result<ShotMeta> {
     })
 }
 
-/// The console line `trix replay` has printed since Phase 5b. Kept in exactly
-/// this shape — the verification workflow greps for it.
-fn print_clip_line(saved: &SavedClip) {
-    println!(
-        "clip saved: {} ({:.1} s video / {:.1} s audio, {} packets, {:.1} MB, muxed in {} ms)",
-        saved.path.display(),
-        saved.meta.duration_ms as f64 / 1000.0,
-        saved.audio_secs,
-        saved.packets,
-        saved.meta.bytes as f64 / (1024.0 * 1024.0),
-        saved.mux_ms,
-    );
-}
-
 /// Why a capture session ended.
 enum SessionEnd {
-    /// Ctrl+C or `--exit-after`: leave the process.
-    Shutdown,
+    /// Somebody asked for it.
+    Asked,
     /// The capture item closed or the pipeline errored (monitor unplug,
     /// display topology change, GPU driver reset): eligible for rebuild.
     /// Carries the pipeline's error, if it left one.
@@ -752,90 +716,29 @@ fn settled(failures: u32, session_age: Duration) -> bool {
     failures < 3 || session_age >= PROVEN
 }
 
-pub fn run(config: &Config, options: ReplayOptions) -> Result<()> {
-    if config.gpu_priority_low() {
-        crate::capture::lower_gpu_priority();
-    }
-    let hotkey = control::Hotkey::parse(&config.clip_hotkey)
-        .context("invalid clip_hotkey in config.toml")?;
-    let hotkey_rx = control::start_hotkey(&hotkey)?;
-
-    let (tx, rx) = channel();
-    // The hotkey thread speaks `()`; the control loop speaks commands. One
-    // forwarder bridges them. It discards each reply — the loop itself prints
-    // the console line for the CLI.
-    std::thread::Builder::new()
-        .name("trix-hotkey-forward".into())
-        .spawn(move || {
-            while hotkey_rx.recv().is_ok() {
-                let (reply, _discard) = channel();
-                if tx.send(EngineCommand::Clip { game: None, reply }).is_err() {
-                    return; // control loop is gone — session over
-                }
-            }
-        })
-        .context("failed to spawn the hotkey forwarder")?;
-
-    let gains = AudioGains::new(config.system_volume, config.mic_volume);
-    let status = Arc::new(Mutex::new(EngineStatus::default()));
-    let mut ready = None;
-    let result = run_driven_inner(config, &gains, &rx, &status, &mut ready, Some(&hotkey), options);
-    control::mark_finalized();
-    result
-}
-
-/// Runs the replay engine driven by a command channel rather than a hotkey.
-/// The daemon's engine thread body.
+/// Runs the replay engine until `commands` says stop: one capture session at a
+/// time, restarted when the display topology changes under it. The daemon's
+/// engine thread body.
 ///
 /// **The caller owns [`control::mark_finalized`], not this function.** That
 /// flag is process-global and one-way: it tells a blocked console-close
-/// handler that on-disk state is consistent and it may stop stalling. A
-/// one-shot CLI run sets it as it exits, which is correct. An engine session
-/// is not a process — calling it here would latch the flag on the first
-/// disarm, and every later armed ring would lose its flush grace period on
-/// logoff or console close. The daemon calls it when the daemon exits.
+/// handler that on-disk state is consistent and it may stop stalling. An
+/// engine session is not a process — calling it here would latch the flag on
+/// the first disarm, and every later armed ring would lose its flush grace
+/// period on logoff or console close. The daemon calls it when the daemon
+/// exits.
 pub fn run_driven(
     config: &Config,
     gains: Arc<AudioGains>,
     commands: Receiver<EngineCommand>,
     status: Arc<Mutex<EngineStatus>>,
-    ready: Option<Sender<Result<EngineStatus>>>,
+    mut ready: Option<Sender<Result<EngineStatus>>>,
 ) -> Result<()> {
     if config.gpu_priority_low() {
         crate::capture::lower_gpu_priority();
     }
-    let mut ready = ready;
-    let options = ReplayOptions { auto_clip_secs: None, exit_after_secs: None, print_clips: false };
-    run_driven_inner(config, &gains, &commands, &status, &mut ready, None, options)
-}
-
-/// The rebuild loop: one capture session at a time, restarted when the display
-/// topology changes under it. Unchanged policy — only its input channel and
-/// the status/readiness it threads through are new.
-fn run_driven_inner(
-    config: &Config,
-    gains: &Arc<AudioGains>,
-    commands: &Receiver<EngineCommand>,
-    status: &Arc<Mutex<EngineStatus>>,
-    ready: &mut Option<Sender<Result<EngineStatus>>>,
-    hotkey: Option<&control::Hotkey>,
-    options: ReplayOptions,
-) -> Result<()> {
-    let run_started = Instant::now();
-    let mut auto_clip_fired = false;
-    rebuild_loop(commands, status, SETTLE, options.print_clips, |failures| {
-        run_session(
-            config,
-            gains,
-            &options,
-            hotkey,
-            commands,
-            status,
-            ready,
-            run_started,
-            &mut auto_clip_fired,
-            failures,
-        )
+    rebuild_loop(&commands, &status, SETTLE, |failures| {
+        run_session(config, &gains, &commands, &status, &mut ready, failures)
     })
 }
 
@@ -845,7 +748,6 @@ fn rebuild_loop(
     commands: &Receiver<EngineCommand>,
     status: &Mutex<EngineStatus>,
     settle: Duration,
-    print: bool,
     mut session: impl FnMut(u32) -> Result<SessionEnd>,
 ) -> Result<()> {
     let interrupted = |problem| {
@@ -856,7 +758,7 @@ fn rebuild_loop(
     loop {
         let session_started = Instant::now();
         match session(failures) {
-            Ok(SessionEnd::Shutdown) => return Ok(()),
+            Ok(SessionEnd::Asked) => return Ok(()),
             Ok(SessionEnd::Died(error)) => {
                 ever_ran = true;
                 interrupted(error.as_ref().map_or_else(
@@ -873,27 +775,13 @@ fn rebuild_loop(
                 } else {
                     failures += 1;
                 }
-                // `print` is the same signal the banner at the bottom of
-                // `start_session` goes by. `run_driven` passes `print_clips:
-                // false` precisely so the daemon stays silent on stdout, and
-                // this line escaped it. Beyond the inconsistency, `println!`
-                // panics when the write fails, and this is a `panic = "abort"`
-                // build: a daemon launched without a valid stdout handle (a
-                // tray process created with CREATE_NO_WINDOW and no
-                // redirection) would abort here, holding a live replay ring,
-                // the first time a display change reached this line. The CLI's
-                // wording is unchanged.
-                if print {
-                    println!(
-                        "capture session lost (display change / device reset?) — \
-                         rebuilding, replay ring restarts empty"
-                    );
-                } else {
-                    tracing::warn!(
-                        "capture session lost (display change / device reset?) — \
-                         rebuilding, replay ring restarts empty"
-                    );
-                }
+                // Never `println!` in here: it panics when the write fails, and
+                // in a `panic = "abort"` build a recorder that was started
+                // without a stdout would take its replay down with it.
+                tracing::warn!(
+                    "capture session lost (display change / device reset?) — \
+                     rebuilding, replay ring restarts empty"
+                );
             }
             Err(e) if !ever_ran => return Err(e),
             Err(e) => {
@@ -936,18 +824,13 @@ struct LiveSession {
     height: u32,
 }
 
-/// Brings up one capture session — monitor, audio, encoder, ring. Byte for
-/// byte the setup `run_session` has always done, including the banner.
-fn start_session(
-    config: &Config,
-    gains: &Arc<AudioGains>,
-    hotkey: Option<&control::Hotkey>,
-) -> Result<LiveSession> {
+/// Brings up one capture session — monitor, audio, encoder, ring.
+fn start_session(config: &Config, gains: &Arc<AudioGains>) -> Result<LiveSession> {
     let monitor = crate::capture::source::monitor_info(config.monitor_index)?;
     let (width, height) = (monitor.width, monitor.height);
     let clip_dir = config.clip_dir_path();
 
-    let mixer = AudioMixer::start_sources_with_device(Arc::clone(gains), &config.mic_device);
+    let mixer = AudioMixer::start_sources(Arc::clone(gains), &config.mic_device);
 
     let flags = ReplayFlags {
         settings: RecorderSettings {
@@ -964,25 +847,19 @@ fn start_session(
         stats_seconds: config.stats_seconds,
     };
 
-    match hotkey {
-        Some(hotkey) => println!(
-            "replay buffer running: {}x{} at {} fps, {} kbps, last {} s kept — {} to clip, Ctrl+C to quit",
-            width, height, config.fps, config.bitrate_kbps, config.replay_seconds, hotkey,
-        ),
-        None => tracing::info!(
-            width,
-            height,
-            fps = config.fps,
-            kbps = config.bitrate_kbps,
-            replay_secs = config.replay_seconds,
-            "replay buffer running"
-        ),
-    }
+    tracing::info!(
+        width,
+        height,
+        fps = config.fps,
+        kbps = config.bitrate_kbps,
+        replay_secs = config.replay_seconds,
+        "replay buffer running"
+    );
 
     let capture = crate::capture::source::start::<ReplaySession>(
         config.capture_method(),
         config.monitor_index,
-        Some(config.fps),
+        config.fps,
         flags,
     )?;
     let encoder_name = capture.sink().lock().encoder.name().to_string();
@@ -990,23 +867,18 @@ fn start_session(
     Ok(LiveSession { capture, encoder_name, clip_dir, width, height })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_session(
     config: &Config,
     gains: &Arc<AudioGains>,
-    options: &ReplayOptions,
-    hotkey: Option<&control::Hotkey>,
     commands: &Receiver<EngineCommand>,
-    status: &Arc<Mutex<EngineStatus>>,
+    status: &Mutex<EngineStatus>,
     ready: &mut Option<Sender<Result<EngineStatus>>>,
-    run_started: Instant,
-    auto_clip_fired: &mut bool,
     failures: u32,
 ) -> Result<SessionEnd> {
     // Exactly one message goes out on the ready channel, from exactly these
     // two places: the setup error below, or the success just after it. Every
     // way `start_session` can fail returns through this arm.
-    let live = match start_session(config, gains, hotkey) {
+    let live = match start_session(config, gains) {
         Ok(live) => live,
         Err(e) => {
             if let Some(tx) = ready.take() {
@@ -1045,52 +917,25 @@ fn run_session(
 
     let live_since = Instant::now();
     let mut session_died = false;
-    // Set on a mid-loop failure that must still reach the caller. It cannot
-    // propagate with `?` from inside the loop: that would jump straight out
-    // of `run_session` and over the teardown below, leaking both audio
-    // capture threads and the capture session (`CaptureHandle` has no `Drop`).
-    // Stashing it and `break`-ing instead means every exit route — success,
-    // `Stop`, disconnect, or this — runs the teardown exactly once, and the
-    // error surfaces only after it has.
-    let mut pending_error: Option<anyhow::Error> = None;
+    // Out of this loop only by `break`. A `?` would jump over the teardown
+    // below and leave both audio threads and the capture session running:
+    // `CaptureHandle` has no `Drop`.
     loop {
         match commands.recv_timeout(Duration::from_millis(250)) {
             Ok(EngineCommand::Clip { game, reply }) => {
-                let result = save_clip(&capture, &clip_dir, &encoder_name, game);
-                if options.print_clips {
-                    match &result {
-                        Ok(Some(saved)) => print_clip_line(saved),
-                        Ok(None) => println!("nothing buffered yet — try again in a moment"),
-                        Err(e) => {
-                            tracing::error!("clip failed: {e:#}");
-                            println!("clip failed: {e}");
-                        }
-                    }
-                }
-                // The hotkey forwarder drops its receiver; the daemon reads it.
-                let _ = reply.send(result.map(|opt| opt.map(|saved| saved.meta)));
+                let _ = reply.send(save_clip(&capture, &clip_dir, &encoder_name, game));
             }
             Ok(EngineCommand::Screenshot { reply }) => {
                 let result = take_screenshot(&capture, &clip_dir);
                 if let Err(e) = &result {
                     tracing::warn!(error = %format!("{e:#}"), "screenshot failed");
                 }
-                // The daemon reads this; `trix replay` never sends the command.
                 let _ = reply.send(result);
             }
             Ok(EngineCommand::Stop) => break,
             Err(RecvTimeoutError::Timeout) => {
                 if control::shutdown_requested() {
-                    // Same gating, and the same reason, as the rebuild line in
-                    // `run_driven_inner`: on the daemon's engine thread stdout
-                    // may not exist, and an unguarded `println!` there is an
-                    // abort with a live ring in hand. `trix replay`'s output is
-                    // byte-identical.
-                    if options.print_clips {
-                        println!("stop requested — closing replay buffer");
-                    } else {
-                        tracing::info!("stop requested — closing replay buffer");
-                    }
+                    tracing::info!("stop requested — closing replay buffer");
                     break;
                 }
                 if capture.is_finished() {
@@ -1121,29 +966,6 @@ fn run_session(
                         }
                     }
                 }
-                if let Some(secs) = options.auto_clip_secs
-                    && !*auto_clip_fired
-                    && run_started.elapsed() >= Duration::from_secs(secs)
-                {
-                    *auto_clip_fired = true;
-                    // Same two outcomes the hotkey arm reports. An
-                    // --auto-clip that fires before the ring has buffered
-                    // anything must say so: a verification run that
-                    // silently produces no clip looks like a pass.
-                    match save_clip(&capture, &clip_dir, &encoder_name, None) {
-                        Ok(Some(saved)) => print_clip_line(&saved),
-                        Ok(None) => println!("nothing buffered yet — try again in a moment"),
-                        Err(e) => {
-                            pending_error = Some(e);
-                            break;
-                        }
-                    }
-                }
-                if let Some(secs) = options.exit_after_secs
-                    && run_started.elapsed() >= Duration::from_secs(secs)
-                {
-                    break;
-                }
             }
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -1168,14 +990,13 @@ fn run_session(
     if let Err(e) = capture.stop() {
         tracing::warn!("failed to stop capture: {e:#}");
     }
-    match pending_error {
-        Some(e) => Err(e),
-        None => Ok(SessionEnd::Shutdown),
-    }
+    Ok(SessionEnd::Asked)
 }
 
 #[cfg(test)]
 mod rebuild_tests {
+    use std::sync::mpsc::channel;
+
     use super::*;
     use crate::{blocked::Blocked, engine::Interruption};
 
@@ -1198,7 +1019,7 @@ mod rebuild_tests {
         let status = recording();
         let mut tries = 0;
         let mut first = None;
-        let result = rebuild_loop(&commands, &status, QUICK, false, |_| {
+        let result = rebuild_loop(&commands, &status, QUICK, |_| {
             tries += 1;
             match tries {
                 1 => Ok(SessionEnd::Died(None)),
@@ -1227,7 +1048,7 @@ mod rebuild_tests {
         let (_tx, commands) = channel();
         let status = recording();
         let mut tries = 0;
-        let result = rebuild_loop(&commands, &status, QUICK, false, |_| {
+        let result = rebuild_loop(&commands, &status, QUICK, |_| {
             tries += 1;
             Err(anyhow!("no encoder"))
         });
@@ -1242,7 +1063,7 @@ mod rebuild_tests {
         let (tx, commands) = channel();
         tx.send(EngineCommand::Stop).unwrap();
         let mut tries = 0;
-        let result = rebuild_loop(&commands, &recording(), Duration::from_secs(600), false, |_| {
+        let result = rebuild_loop(&commands, &recording(), Duration::from_secs(600), |_| {
             tries += 1;
             Ok(SessionEnd::Died(None))
         });

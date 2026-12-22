@@ -3,9 +3,7 @@
 //! Everything WGC-specific lives here and nowhere else: the `Settings`
 //! builder, the border and update-interval negotiation, the one-based monitor
 //! index the crate wants, and the adapter that turns a `GraphicsCaptureApiHandler`
-//! callback into a [`SourceFrame`]. No capture logic moved when the seam was
-//! introduced — the adapter is generic over the sink, so all three sinks kept
-//! their bodies and lost only their imports.
+//! callback into a [`SourceFrame`].
 
 use std::sync::mpsc::{self, Sender};
 
@@ -16,12 +14,11 @@ use windows_capture::{
     graphics_capture_api::InternalCaptureControl,
     monitor::Monitor,
     settings::{
-        ColorFormat, CursorCaptureSettings, DirtyRegionSettings, MinimumUpdateIntervalSettings,
-        SecondaryWindowSettings, Settings,
+        ColorFormat, CursorCaptureSettings, DirtyRegionSettings, SecondaryWindowSettings, Settings,
     },
 };
 
-use super::source::{Flow, FrameSink, MonitorInfo, SinkRef, SourceFrame};
+use super::source::{FrameSink, MonitorInfo, SinkRef, SourceFrame};
 use crate::blocked::Blocked;
 
 /// A running WGC session. Owns the capture thread; dropping it without
@@ -78,7 +75,7 @@ impl<S: FrameSink> GraphicsCaptureApiHandler for Adapter<S> {
     fn on_frame_arrived(
         &mut self,
         frame: &mut Frame,
-        control: InternalCaptureControl,
+        _control: InternalCaptureControl,
     ) -> Result<()> {
         // A frame we cannot place on the timeline is a frame we cannot
         // encode: the sinks pace, seek and sync entirely by this value.
@@ -89,16 +86,12 @@ impl<S: FrameSink> GraphicsCaptureApiHandler for Adapter<S> {
                 return Ok(());
             }
         };
-        let flow = self.sink.lock().on_frame(SourceFrame {
+        self.sink.lock().on_frame(SourceFrame {
             texture: frame.as_raw_texture(),
             qpc_100ns,
             width: frame.width(),
             height: frame.height(),
-        })?;
-        if flow == Flow::Stop {
-            control.stop();
-        }
-        Ok(())
+        })
     }
 
     fn on_closed(&mut self) -> Result<()> {
@@ -133,7 +126,7 @@ pub(super) fn monitor_info(monitor_index: u32) -> Result<MonitorInfo> {
 
 pub(super) fn start<S: FrameSink>(
     monitor_index: u32,
-    pace_to_fps: Option<u32>,
+    fps: u32,
     flags: S::Flags,
 ) -> Result<(Session<S>, SinkRef<S>)> {
     let monitor = monitor_for(monitor_index)?;
@@ -143,10 +136,7 @@ pub(super) fn start<S: FrameSink>(
         CursorCaptureSettings::WithCursor,
         super::border_settings(),
         SecondaryWindowSettings::Default,
-        match pace_to_fps {
-            Some(fps) => super::min_update_interval(fps),
-            None => MinimumUpdateIntervalSettings::Default,
-        },
+        super::min_update_interval(fps),
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
         AdapterFlags { flags, publish },

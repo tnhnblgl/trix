@@ -70,7 +70,7 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::core::Interface as _;
 
-use super::source::{Flow, FrameSink, SinkRef, SourceFrame};
+use super::source::{FrameSink, SinkRef, SourceFrame};
 use crate::blocked::Blocked;
 
 /// How long `AcquireNextFrame` waits before reporting no new frame.
@@ -217,8 +217,7 @@ fn resolve_output(factory: &IDXGIFactory1, monitor_index: u32) -> Result<Target>
         adapter_index += 1;
     }
 
-    let detail =
-        format!("DXGI reports {seen} desktop-attached monitor(s). Run `trix probe` to list them.");
+    let detail = format!("DXGI reports {seen} desktop-attached monitor(s)");
     Err(Blocked::Monitor { index: monitor_index, detail }.into())
 }
 
@@ -440,7 +439,7 @@ impl<S: FrameSink> Session<S> {
 
 pub(super) fn start<S: FrameSink>(
     monitor_index: u32,
-    pace_to_fps: Option<u32>,
+    fps: u32,
     flags: S::Flags,
 ) -> Result<(Session<S>, SinkRef<S>)> {
     let halt = Arc::new(AtomicBool::new(false));
@@ -449,7 +448,7 @@ pub(super) fn start<S: FrameSink>(
 
     let thread = std::thread::Builder::new()
         .name("trix-duplication".into())
-        .spawn(move || acquire_loop::<S>(monitor_index, pace_to_fps, flags, &loop_halt, &ready))
+        .spawn(move || acquire_loop::<S>(monitor_index, fps, flags, &loop_halt, &ready))
         .context("could not start the duplication capture thread")?;
 
     // The loop publishes before its first acquire, so this does not wait on a
@@ -474,7 +473,7 @@ pub(super) fn start<S: FrameSink>(
 /// stop or until something happens that this loop cannot absorb.
 fn acquire_loop<S: FrameSink>(
     monitor_index: u32,
-    pace_to_fps: Option<u32>,
+    fps: u32,
     flags: S::Flags,
     halt: &AtomicBool,
     ready: &Sender<Result<SinkRef<S>>>,
@@ -517,8 +516,7 @@ fn acquire_loop<S: FrameSink>(
     }
     tracing::info!(monitor_index, "desktop duplication capturing (no cursor on this backend)");
 
-    let outcome =
-        run_frames(monitor_index, delivery_gate_100ns(pace_to_fps), halt, &sink, chain, qpf);
+    let outcome = run_frames(monitor_index, delivery_gate_100ns(fps), halt, &sink, chain, qpf);
     if let Err(e) = sink.lock().on_closed() {
         tracing::warn!(error = %format!("{e:#}"), "capture sink did not close cleanly");
     }
@@ -543,8 +541,7 @@ fn run_frames<S: FrameSink>(
     let mut dark_since: Option<Instant> = None;
     let mut last_delivered_100ns: Option<i64> = None;
     // Wall-clock twin of `last_delivered_100ns`: when DXGI may next be asked
-    // for a frame. The probe's gate is zero, so its schedule is always already
-    // due and it still sees every present.
+    // for a frame.
     let acquire_gap = Duration::from_nanos((delivery_gate_100ns.max(0) * 100) as u64);
     let mut next_acquire_at: Option<Instant> = None;
 
@@ -630,15 +627,12 @@ fn run_frames<S: FrameSink>(
                     next_acquire_at = Some(acquired_at + acquire_gap);
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     unsafe { texture.GetDesc(&mut desc) };
-                    let flow = sink.lock().on_frame(SourceFrame {
+                    sink.lock().on_frame(SourceFrame {
                         texture: &texture,
                         qpc_100ns: present_100ns,
                         width: desc.Width,
                         height: desc.Height,
                     })?;
-                    if flow == Flow::Stop {
-                        return Ok(());
-                    }
                 }
             }
             // No new frame in the timeout. Normal: like WGC, duplication only
@@ -727,14 +721,8 @@ fn wait_before_acquire(next_at: Option<Instant>, now: Instant) -> Duration {
 }
 
 /// The minimum gap between delivered frames, in 100 ns units.
-///
-/// `None` — the cadence probe — asks for everything the desktop produces,
-/// which is the whole point of measuring.
-fn delivery_gate_100ns(pace_to_fps: Option<u32>) -> i64 {
-    match pace_to_fps {
-        Some(fps) => DELIVERY_GATE_NUMERATOR_100NS / i64::from(fps.max(1)),
-        None => 0,
-    }
+fn delivery_gate_100ns(fps: u32) -> i64 {
+    DELIVERY_GATE_NUMERATOR_100NS / i64::from(fps.max(1))
 }
 
 #[cfg(test)]
@@ -766,24 +754,17 @@ mod tests {
 
     /// The gate has to sit *below* a frame period or it beats against the
     /// source's own cadence and halves the delivery rate -- the same reasoning,
-    /// and the same three-quarters, as `super::min_update_interval`. It also
-    /// has to be off entirely for the cadence probe, which exists to measure
-    /// what the backend really produces.
+    /// and the same three-quarters, as `super::min_update_interval`.
     #[test]
     fn the_delivery_gate_sits_just_under_a_frame_period() {
         let period = |fps: i64| 10_000_000 / fps;
         for fps in [30u32, 60, 120, 144] {
-            let gate = delivery_gate_100ns(Some(fps));
+            let gate = delivery_gate_100ns(fps);
             assert!(gate > 0, "{fps} fps must be gated");
             assert!(gate < period(i64::from(fps)), "{fps} fps: a full period would beat");
             assert!(gate > period(i64::from(fps)) / 2, "{fps} fps: half a period lets too much by");
         }
-        assert_eq!(delivery_gate_100ns(None), 0, "the cadence probe asks for everything");
-        assert_eq!(
-            delivery_gate_100ns(Some(0)),
-            delivery_gate_100ns(Some(1)),
-            "0 fps must not divide by zero"
-        );
+        assert_eq!(delivery_gate_100ns(0), delivery_gate_100ns(1), "0 fps must not divide by zero");
     }
 
     /// The index space is `config.monitor_index`: a position among
@@ -841,20 +822,10 @@ mod tests {
         );
     }
 
-    /// The probe measures what the desktop really produces, so it must keep
-    /// seeing every present.
-    #[test]
-    fn the_cadence_probe_never_waits() {
-        let gap = Duration::from_nanos((delivery_gate_100ns(None).max(0) * 100) as u64);
-        assert_eq!(gap, Duration::ZERO);
-        let acquired = Instant::now();
-        assert_eq!(wait_before_acquire(Some(acquired + gap), acquired), Duration::ZERO);
-    }
-
     /// The wait mirrors the gate exactly: three quarters of a frame period.
     #[test]
     fn the_wait_mirrors_the_gate() {
-        let gap = Duration::from_nanos((delivery_gate_100ns(Some(60)).max(0) * 100) as u64);
+        let gap = Duration::from_nanos((delivery_gate_100ns(60).max(0) * 100) as u64);
         assert_eq!(gap, Duration::from_micros(12_500));
     }
 }

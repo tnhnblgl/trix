@@ -19,7 +19,6 @@
 
     Build first:
         powershell -File scripts\build-app.ps1
-        cargo build --release -p trix-cli
 
 .PARAMETER OldTrix
     A folder with the programs of a 1.x release, as they were unzipped.

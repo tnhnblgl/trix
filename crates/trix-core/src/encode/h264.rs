@@ -116,9 +116,9 @@ impl Drop for Mft {
     }
 }
 
-// SAFETY: same contract as MfRecorder — the encoder is moved into the capture
-// thread and driven from one thread at a time; the D3D device it touches has
-// multithread protection enabled.
+// SAFETY: windows-rs leaves Win32 COM pointers !Send, but the encoder is moved
+// into the capture thread and driven from one thread at a time, and the D3D
+// device it touches has multithread protection enabled.
 unsafe impl Send for H264Encoder {}
 
 impl H264Encoder {
@@ -161,11 +161,6 @@ impl H264Encoder {
             // configured 20 s ring hand back 21.4 s and report
             // `ring_seconds_used` above `ring_seconds_total` — an invariant
             // violation the UI's progress bar divides by.
-            //
-            // Deliberately NOT inside `apply_rate_control`: that function is
-            // shared with `MfRecorder` (`mf.rs`), the `trix record` path, whose
-            // output §6.3 does not cover and whose long GOP is correct for a
-            // file written straight to disk rather than held in a ring.
             //
             // Best-effort, like every other codec property here: an encoder
             // that rejects it keeps running on its default GOP. `max(1)` because

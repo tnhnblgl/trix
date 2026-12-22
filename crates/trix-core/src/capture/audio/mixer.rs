@@ -156,10 +156,8 @@ struct Source {
 /// their device did not supply. That makes them frame-aligned by construction,
 /// so mixing is addition and needs no resampling or drift correction.
 ///
-/// The surface mirrors [`AudioTimeline`]'s deliberately: `replay` and `record`
-/// swap one for the other and their call sites lose an argument. It owns the
-/// capture threads too, so each consumer has exactly one thing to hold and one
-/// thing to stop rather than a handle and a receiver per source.
+/// It owns the capture threads too, so whoever records has exactly one thing to
+/// hold and one thing to stop rather than a handle and a receiver per source.
 pub struct AudioMixer {
     system: Option<Source>,
     mic: Option<Source>,
@@ -182,11 +180,10 @@ impl AudioMixer {
     /// Never fails. A missing or disconnected device is retried by its own
     /// capture thread while its timeline fills with silence, so audio can
     /// never be the reason an arm fails or the replay buffer is reset.
-    pub fn start_sources(gains: Arc<AudioGains>) -> Self {
-        Self::start_sources_with_device(gains, "")
-    }
-
-    pub fn start_sources_with_device(gains: Arc<AudioGains>, mic_device: &str) -> Self {
+    ///
+    /// `mic_device` is the microphone to use, or empty for the one Windows
+    /// calls the default.
+    pub fn start_sources(gains: Arc<AudioGains>, mic_device: &str) -> Self {
         gains.input_meter.set_active(false);
         let system = Self::should_open(gains.system_percent())
             .then(|| Self::open(AudioSourceKind::SystemAudio, None, None))
@@ -285,25 +282,6 @@ impl AudioMixer {
 
     pub fn frames_emitted(&self) -> u64 {
         self.frames_emitted
-    }
-
-    /// The lesser of the two sources' own running silence-fill totals.
-    ///
-    /// This is an upper bound on "frames where every open source was
-    /// silence-filled," not that count itself: the two totals are
-    /// independent running sums, not a per-frame intersection. A system
-    /// silent for frames 0–100 and a mic silent for frames 200–300 would
-    /// make this return 100 even though no single frame was silent on both.
-    /// Precision is not needed — this only feeds a human-readable summary
-    /// line — so the cheap `min` stands rather than tracking the true
-    /// intersection.
-    pub fn silence_frames_emitted(&self) -> u64 {
-        [self.system.as_ref(), self.mic.as_ref()]
-            .into_iter()
-            .flatten()
-            .map(|source| source.timeline.silence_frames_emitted())
-            .min()
-            .unwrap_or(0)
     }
 
     /// Drains one source's timeline into its staging buffer.

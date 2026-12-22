@@ -1,25 +1,20 @@
-//! Global hotkey listener (Phase 5b, configurable since Phase 6a).
+//! What reaches the recorder from outside: the request to shut down, the slot
+//! that only one capture session may hold, and the combinations of its hotkeys.
 //!
-//! `RegisterHotKey` binds to the registering thread's message queue, so a
-//! dedicated thread owns the registration and pumps messages; each hotkey
-//! press becomes one `()` on the returned channel.
-//!
-//! The combination is user-configurable (`clip_hotkey` in config.toml)
-//! because no fixed key is safe from every overlay: NVIDIA's overlay consumes
-//! its own Alt+F10 in games it has hooked before hotkey matching ever runs.
+//! Those are user-configurable (`clip_hotkey` in config.toml) because no fixed
+//! key is safe from every overlay: NVIDIA's overlay consumes its own Alt+F10
+//! in games it has hooked before hotkey matching ever runs.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, bail};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
 use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
 use windows::core::BOOL;
 
 use crate::blocked::Blocked;
@@ -71,7 +66,7 @@ pub fn mark_finalized() {
 
 /// Holds the single-instance mutex. Dropping it releases the slot — which is
 /// what lets the daemon take the encoder on `arm` and give it back on
-/// `disarm`, instead of blocking the CLI for the daemon's whole lifetime.
+/// `disarm`, instead of keeping it for its whole lifetime.
 #[must_use = "dropping the guard immediately releases the single-instance slot"]
 pub struct SingleInstance(HANDLE);
 
@@ -187,10 +182,6 @@ impl Hotkey {
     /// Registers this combination against `hwnd`, so `WM_HOTKEY` arrives at
     /// that window's procedure rather than on a bare thread queue.
     ///
-    /// [`start_hotkey`] exists for `trix replay`, which has no window and
-    /// wants a channel. The daemon has a window already (for its tray icon)
-    /// and must not run a second message pump, so it registers directly.
-    ///
     /// # Safety
     /// `hwnd` must belong to the calling thread — `RegisterHotKey` binds the
     /// registration to that thread's queue.
@@ -231,38 +222,6 @@ impl fmt::Display for Hotkey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.pretty)
     }
-}
-
-pub fn start_hotkey(hotkey: &Hotkey) -> Result<Receiver<()>> {
-    let (tx, rx) = channel();
-    let (ready_tx, ready_rx) = channel::<Result<()>>();
-    let modifiers = hotkey.modifiers | MOD_NOREPEAT;
-    let vk = hotkey.vk;
-    let pretty = hotkey.to_string();
-    std::thread::Builder::new()
-        .name("trix-hotkey".into())
-        .spawn(move || unsafe {
-            let registered = RegisterHotKey(None, 1, modifiers, vk);
-            let ok = registered.is_ok();
-            let _ = ready_tx.send(registered.map_err(|e| {
-                anyhow!(
-                    "RegisterHotKey {pretty} failed: {e} — another program already owns \
-                     this combination; pick a different clip_hotkey in config.toml"
-                )
-            }));
-            if !ok {
-                return;
-            }
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                if msg.message == WM_HOTKEY && tx.send(()).is_err() {
-                    return; // receiver gone — session over
-                }
-            }
-        })
-        .context("failed to spawn hotkey thread")?;
-    ready_rx.recv().context("hotkey thread died during startup")??;
-    Ok(rx)
 }
 
 #[cfg(test)]

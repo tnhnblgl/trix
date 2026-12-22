@@ -831,7 +831,7 @@ mod tests {
         assert_eq!(window.label(), "Ready");
     }
 
-    /// The tray menu, the command line and other clients pause as well.
+    /// The tray menu and other clients pause as well.
     #[test]
     fn the_pill_follows_the_recorder_whoever_changed_it() {
         let mut window = Window::ready();

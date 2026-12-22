@@ -58,10 +58,8 @@ pub fn attach_parent_console() {
     }
 }
 
-/// Mirrors `trix-cli`'s `tracing_subscriber` setup (`crates/trix-cli/src/main.rs`):
 /// `trix=info` by default, `trix=debug` under `-v`/`--verbose`, `RUST_LOG`
-/// honoured when set. The recorder has no `clap` dependency, so the flag is
-/// read straight off `std::env::args()` instead.
+/// honoured when set.
 fn init_tracing() {
     let verbose = std::env::args().any(|arg| arg == "-v" || arg == "--verbose");
     let default_level = if verbose { "trix=debug" } else { "trix=info" };
@@ -103,8 +101,7 @@ pub fn run(programs: Programs) -> anyhow::Result<()> {
     //
     // Deliberately not `control::acquire_single_instance()`: that mutex is the
     // capture-session slot, taken on `arm` and released on `disarm` (see
-    // `state.rs`). Acquiring it here would make the recorder and the command
-    // line mutually exclusive for the recorder's whole lifetime.
+    // `state.rs`).
     let listener = pipe::Listener::bind(PIPE_NAME)?;
 
     let daemon = Arc::new(Daemon::new(config, programs));
