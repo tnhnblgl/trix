@@ -37,7 +37,8 @@ fn main() -> anyhow::Result<()> {
         };
         unsafe { move_to_scale(window, percent) };
     });
-    trix_window::run(RecorderProgram { program: exe, args: vec!["--background".into()] });
+    let recorder = RecorderProgram { program: exe, args: vec!["--background".into()] };
+    trix_window::run(recorder, || ()).map_err(anyhow::Error::msg)?;
     Ok(())
 }
 

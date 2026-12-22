@@ -34,6 +34,28 @@ pub fn set_enabled(command: &str, enabled: bool) -> Result<()> {
     set_enabled_at(RUN_KEY, VALUE_NAME, command, enabled)
 }
 
+/// Has Windows start `command` at login if it starts a recorder of 1.x now, wherever that
+/// is: whoever updates by hand has unzipped the new one into a folder of its own. Says
+/// whether it did. What else Windows starts, or that it starts nothing, is the user's.
+pub fn take_over(command: &str) -> Result<bool> {
+    take_over_at(RUN_KEY, VALUE_NAME, command)
+}
+
+fn take_over_at(key_path: &str, name: &str, command: &str) -> Result<bool> {
+    let stored = open_key(key_path, KEY_READ).ok().and_then(|key| read_sz(&key, name));
+    if !stored.is_some_and(|stored| starts_a_recorder_of_1x(&stored)) {
+        return Ok(false);
+    }
+    write_sz(key_path, name, command)?;
+    Ok(true)
+}
+
+/// 1.x has written nothing but the path of `trix-daemon.exe`, in quotes.
+fn starts_a_recorder_of_1x(command: &str) -> bool {
+    let program = std::path::Path::new(command.trim().trim_matches('"'));
+    program.file_name().is_some_and(|name| name.eq_ignore_ascii_case("trix-daemon.exe"))
+}
+
 /// An open handle that closes itself. `set_enabled_at` has several failure
 /// paths after the key is open, and a `?` on any of them would otherwise leak
 /// the handle — this daemon runs for a whole gaming session and the leak would
@@ -291,6 +313,35 @@ mod tests {
         write_sz(&key, VALUE_NAME, &OURS.to_uppercase()).expect("writing the recased path");
         assert!(is_enabled_at(&key, VALUE_NAME, OURS), "case alone must not read as stale");
 
+        drop(scratch);
+    }
+
+    /// Somebody had 1.x start with Windows. What they get is the one they use now.
+    #[test]
+    fn only_a_recorder_of_1x_is_taken_over() {
+        let key = format!(r"Software\Trix\autostart-from-1x-{}", std::process::id());
+        let scratch = Scratch(key.clone());
+        let _ = delete_key(&key);
+
+        assert!(!take_over_at(&key, VALUE_NAME, OURS).unwrap(), "nothing starts, and that stays");
+        assert!(!is_enabled_at(&key, VALUE_NAME, OURS));
+
+        for old in
+            [r#""C:\Users\me\trix-v1.6.1-win-x64\trix-daemon.exe""#, r"D:\Trix\TRIX-DAEMON.EXE"]
+        {
+            write_sz(&key, VALUE_NAME, old).unwrap();
+            assert!(take_over_at(&key, VALUE_NAME, OURS).unwrap(), "{old}");
+            assert!(is_enabled_at(&key, VALUE_NAME, OURS), "{old}");
+        }
+
+        // Another 2.x, or something the user has put there.
+        for other in
+            [r#""E:\Trix\Trix.exe" --background"#, r#"wscript "C:\my trix-daemon.exe.vbs""#]
+        {
+            write_sz(&key, VALUE_NAME, other).unwrap();
+            assert!(!take_over_at(&key, VALUE_NAME, OURS).unwrap(), "{other}");
+            assert!(is_enabled_at(&key, VALUE_NAME, other), "{other}");
+        }
         drop(scratch);
     }
 

@@ -57,7 +57,7 @@ mod tests {
 
     /// The format ship-zip.ps1 writes: lowercase hex, two spaces, filename.
     const SUMS: &str = "\
-e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  trix-v0.5.0-win-x64.zip
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  Trix-0.5.0-Windows.zip
 0000000000000000000000000000000000000000000000000000000000000000  SHA256SUMS.txt
 ";
 
@@ -95,7 +95,7 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  trix-v0.5.0-wi
     #[test]
     fn the_digest_is_found_by_filename() {
         assert_eq!(
-            digest_for(SUMS, "trix-v0.5.0-win-x64.zip").expect("present"),
+            digest_for(SUMS, "Trix-0.5.0-Windows.zip").expect("present"),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
     }
@@ -105,7 +105,7 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  trix-v0.5.0-wi
     /// case this module exists to prevent.
     #[test]
     fn a_missing_line_is_a_refusal() {
-        assert!(digest_for(SUMS, "trix-v9.9.9-win-x64.zip").is_err());
+        assert!(digest_for(SUMS, "Trix-9.9.9-Windows.zip").is_err());
     }
 
     #[test]
@@ -125,15 +125,15 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  trix-v0.5.0-wi
             sha256_file(&file).expect("hashes"),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
-        assert!(check(&file, SUMS, "trix-v0.5.0-win-x64.zip").is_ok());
+        assert!(check(&file, SUMS, "Trix-0.5.0-Windows.zip").is_ok());
     }
 
     #[test]
     fn a_file_that_does_not_match_is_refused_by_name() {
         let file = TempFile::new("bad", b"not empty");
-        let error = check(&file, SUMS, "trix-v0.5.0-win-x64.zip").expect_err("must refuse");
+        let error = check(&file, SUMS, "Trix-0.5.0-Windows.zip").expect_err("must refuse");
         assert!(
-            error.contains("trix-v0.5.0-win-x64.zip"),
+            error.contains("Trix-0.5.0-Windows.zip"),
             "the message has to say which file failed: {error}"
         );
     }
@@ -143,7 +143,7 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  trix-v0.5.0-wi
     /// that was never published.
     #[test]
     fn single_space_separator_is_not_accepted() {
-        let single_space_sums = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 trix-v0.5.0-win-x64.zip\n";
-        assert!(digest_for(single_space_sums, "trix-v0.5.0-win-x64.zip").is_err());
+        let single_space_sums = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 Trix-0.5.0-Windows.zip\n";
+        assert!(digest_for(single_space_sums, "Trix-0.5.0-Windows.zip").is_err());
     }
 }

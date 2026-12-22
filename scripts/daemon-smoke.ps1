@@ -50,7 +50,7 @@ Add-Type -AssemblyName System.Drawing
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $DaemonPath) { $DaemonPath = Join-Path $RepoRoot 'target\release\trix-daemon.exe' }
-if (-not $CliPath) { $CliPath = Join-Path $RepoRoot 'target\release\trix.exe' }
+if (-not $CliPath) { $CliPath = Join-Path $RepoRoot 'target\release\trix-cli.exe' }
 
 $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
@@ -73,12 +73,12 @@ foreach ($exe in @($DaemonPath, $CliPath)) {
         throw "not built: $exe`nRun: cargo build --release --workspace"
     }
 }
-# Only the daemon's timestamp is checked, deliberately. trix.exe does not
+# Only the daemon's timestamp is checked, deliberately. trix-cli.exe does not
 # depend on trix-daemon, so a daemon-only change leaves cargo with nothing to
-# relink and trix.exe legitimately older than the newest source in the repo --
+# relink and trix-cli.exe legitimately older than the newest source in the repo --
 # which failed this gate on its first run for no real reason. A fresh daemon
 # proves `cargo build --release --workspace` actually ran, and cargo's own
-# dependency tracking covers whether trix.exe needed rebuilding.
+# dependency tracking covers whether trix-cli.exe needed rebuilding.
 $newestSource = Get-NewestSourceFile -RepoRoot $RepoRoot
 $daemonWrite = (Get-Item -LiteralPath $DaemonPath).LastWriteTime
 if ($daemonWrite -lt $newestSource.LastWriteTime) {
@@ -229,7 +229,7 @@ stats_seconds = 1
 clip_hotkey = "ctrl+alt+shift+f9"
 "@ | Out-File -FilePath (Join-Path $scratch 'trix\config.toml') -Encoding utf8
 
-# `trix replay` gets a config of its own, with a DIFFERENT hotkey. Since Task 7
+# `trix-cli replay` gets a config of its own, with a DIFFERENT hotkey. Since Task 7
 # the daemon registers the clip hotkey for as long as it runs, and `trix
 # replay` treats a failed registration as fatal -- so pointed at the same
 # config the two fight over the same combination and the CLI never starts.
@@ -421,7 +421,7 @@ try {
         'the one-second GOP pin is what bounds this; a larger overshoot means it is not being applied'
 
     # --- paced/dropped against the CLI path -----------------------------------
-    # The daemon and `trix replay` share the whole capture path; if the daemon
+    # The daemon and `trix-cli replay` share the whole capture path; if the daemon
     # drops frames the CLI does not, the daemon's own wiring is at fault.
     function Get-DaemonCounters {
         $line = (Get-Content $outLog, $errLog -ErrorAction SilentlyContinue | Strip-AnsiCodes |
@@ -459,7 +459,7 @@ try {
         $cliDropRate = $cliCounters.dropped / [math]::Max($cliCounters.frames, 1)
         Check ("the daemon drops no more than the CLI path  [{0:P2} vs {1:P2}]" -f $daemonDropRate, $cliDropRate) `
             ($daemonDropRate -le ($cliDropRate + 0.02)) `
-            'the daemon and trix.exe run identical capture code; a gap is the daemon wiring'
+            'the daemon and trix-cli.exe run identical capture code; a gap is the daemon wiring'
     } else {
         $why = (Get-Content "$cliOut.err" -ErrorAction SilentlyContinue | Select-Object -Last 3) -join ' / '
         Check 'the CLI replay path reported frame counters' $false `

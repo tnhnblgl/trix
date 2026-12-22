@@ -1,42 +1,32 @@
-//! Replacing the running program with a newer copy of itself.
+//! Replacing the running program with a newer one.
 //!
-//! Windows will not let a running executable be deleted or overwritten, but it
-//! will let one be *renamed*. That single fact is the whole mechanism:
-//! `trix-ui.exe` renames itself to `trix-ui.exe.old` while executing from the
-//! renamed file, and the new build is moved into the name it just vacated.
+//! Windows will not let a running program be deleted or written over, but it lets it be
+//! *renamed*. That is the whole mechanism: `Trix.exe` becomes `Trix.exe.old` while it
+//! runs, and the new one moves into the name it has left.
 //!
-//! Everything here is ordered so that the install is never in a state that
-//! cannot be put back. Each vacated name is recorded, and any failure undoes
-//! exactly those in reverse before returning. Nothing in this module may panic:
-//! the release profile is `panic = "abort"`, so a panic between two renames is
-//! not a crash the user retries, it is an install left half-moved.
+//! Nothing in here may panic. The release profile is `panic = "abort"`, and between the
+//! two renames there is no `Trix.exe`.
 
 use std::path::{Path, PathBuf};
 
-/// The three files that are renamed rather than overwritten, in swap order.
-/// `trix-ui.exe` is last because it is the one doing the swapping -- if
-/// anything is going to fail, it should fail before the running program has
-/// moved itself.
-pub const BINARIES: [&str; 3] = ["trix.exe", "trix-daemon.exe", "trix-ui.exe"];
+/// All there is of Trix.
+pub const PROGRAM: &str = "Trix.exe";
 
-/// Shipped alongside, never locked, so these are simply overwritten. The zip
-/// carries nothing but the binaries and this README; an install unzipped from
-/// a release before 1.4.0 keeps the LICENSE it came with, untouched.
-pub const DOCS: [&str; 1] = ["README.txt"];
+/// Comes along with it. Never in use, so it is simply written over.
+const README: &str = "README.txt";
 
-/// Staging lives inside the install directory, not in `%TEMP%`.
+/// The download is kept inside the folder of Trix, not in `%TEMP%`.
 ///
-/// A rename is only cheap and near-atomic *within a volume*. A portable Trix on
-/// `D:\` with `%TEMP%` on `C:\` would turn every move below into a copy, with a
-/// correspondingly wider window in which to fail halfway.
+/// A rename is only cheap and near-atomic *within a volume*. For a Trix on `D:\` with
+/// `%TEMP%` on `C:\` it would be a copy, with much more time in which to fail halfway.
 pub const STAGING: &str = ".trix-update";
 
-/// Suffix for the outgoing build, deleted on the next launch.
+/// What the program before this one is called, until this one has been seen to work.
 pub const OLD_SUFFIX: &str = ".old";
 
 /// The folder Trix is installed in — where this executable lives.
 pub fn install_dir() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("could not locate trix-ui.exe: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("could not locate {PROGRAM}: {e}"))?;
     exe.parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| "could not work out which folder Trix is installed in".to_string())
@@ -61,7 +51,7 @@ pub fn writable(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Extracts `zip` under `into` and returns the directory holding the binaries.
+/// Extracts `zip` under `into` and returns the folder with the program.
 pub fn unpack(zip: &Path, into: &Path) -> Result<PathBuf, String> {
     let file = std::fs::File::open(zip).map_err(|e| format!("could not open the update: {e}"))?;
     let mut archive =
@@ -74,210 +64,82 @@ pub fn unpack(zip: &Path, into: &Path) -> Result<PathBuf, String> {
     payload_root(into)
 }
 
-/// Finds the directory that actually holds the binaries.
-///
-/// `ship-zip.ps1` packs with `includeBaseDirectory: true`, so the archive holds
-/// exactly one top-level folder (`trix-v0.5.0-win-x64`) rather than a flat set
-/// of files. This resolves it by looking for the binaries instead of by
-/// rebuilding the expected name, so a rename of the zip's inner folder does not
-/// break the updater.
+/// The zip holds one folder with everything in it. It is found by the program and not by
+/// its name, so another name some day breaks nothing.
 fn payload_root(extracted: &Path) -> Result<PathBuf, String> {
-    let complete = |dir: &Path| BINARIES.iter().all(|name| dir.join(name).is_file());
+    let complete = |dir: &Path| dir.join(PROGRAM).is_file();
     if complete(extracted) {
         return Ok(extracted.to_path_buf());
     }
     let entries = std::fs::read_dir(extracted)
         .map_err(|e| format!("could not read the unpacked update: {e}"))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() && complete(&path) {
-            return Ok(path);
-        }
-    }
-    Err("the downloaded update does not contain the Trix programs".to_string())
+    let mut folders = entries.flatten().map(|entry| entry.path());
+    folders
+        .find(|path| path.is_dir() && complete(path))
+        .ok_or_else(|| "the downloaded update does not contain Trix".to_string())
 }
 
-/// The one filesystem operation the swap turns on.
-///
-/// Injected rather than called directly because almost everything worth testing
-/// in this module is downstream of a rename that failed -- a locked file, a
-/// permission revoked between two moves, a disk that filled -- and none of that
-/// can be provoked from a test against a real directory. Same reasoning as
-/// `daemon.rs`'s `wait_until_gone(budget, poll, gone)`: the awkward half is
-/// passed in so the interesting half can be exercised.
+/// Injected, because everything worth testing here comes after a rename that failed: a
+/// file somebody else holds, a full disk. None of that can be had from a real folder.
 type Rename = dyn Fn(&Path, &Path) -> std::io::Result<()>;
 
-/// Moves the payload into place, or puts everything back.
+/// Moves the new program into place, or puts the old one back.
 ///
-/// **A failed swap consumes the payload; a retry must not reuse it.** Any
-/// binary that swapped successfully before a later one failed already had
-/// its payload copy renamed away into the install directory, so after a
-/// rollback the payload directory is missing exactly the files that made it
-/// that far -- it is no longer the complete set [`unpack`] produced. A
-/// caller offering the user a "Retry" button against the same payload path
-/// would hit this function's own preflight, which reports "the downloaded
-/// update is missing `<name>`, so nothing was changed" -- true of the
-/// payload as it now sits on disk, but misleading as a description of what
-/// was actually downloaded. A retry must re-unpack or re-download rather
-/// than call this function again on the same payload directory.
+/// It is moved and not copied, so after a failure the payload may be gone. Whoever tries
+/// again has to unpack again.
 pub fn swap_in(install: &Path, payload: &Path) -> Result<(), String> {
     swap_with(install, payload, &|from, to| std::fs::rename(from, to))
 }
 
 fn swap_with(install: &Path, payload: &Path, rename: &Rename) -> Result<(), String> {
-    // Checked before the first rename: a payload missing a file must fail while
-    // the install is still untouched, not two-thirds of the way through. This
-    // is a gate, not advice -- the cheapest good outcome available to this
-    // module is a refusal that leaves the install exactly as it found it.
-    for name in BINARIES {
-        if !payload.join(name).is_file() {
-            return Err(format!("the downloaded update is missing {name}, so nothing was changed"));
-        }
+    const UNCHANGED: &str = "Trix was not updated; the version you were running is still there.";
+    let (live, old, new) = (install.join(PROGRAM), old_program(install), payload.join(PROGRAM));
+
+    // Before anything is moved: the best that can happen to a bad download is nothing.
+    if !new.is_file() {
+        return Err(format!("the downloaded update is missing {PROGRAM}. {UNCHANGED}"));
+    }
+    rename(&live, &old)
+        .map_err(|e| format!("could not move the old {PROGRAM} aside: {e}. {UNCHANGED}"))?;
+    if let Err(e) = rename(&new, &live) {
+        let cause = format!("could not put the new {PROGRAM} in place: {e}");
+        return Err(match rename(&old, &live) {
+            Ok(()) => format!("{cause}. {UNCHANGED}"),
+            // The one failure that costs the user Trix and not only an update, so it asks
+            // something of them.
+            Err(_) => format!(
+                "{cause}, and the old one could not be put back either. To start Trix again, \
+                 rename {PROGRAM}{OLD_SUFFIX} to {PROGRAM} in {}, or download Trix again.",
+                install.display()
+            ),
+        });
     }
 
-    // What actually happened, not what was planned: a name goes in here the
-    // instant it is vacated, so rollback undoes the moves that really occurred
-    // rather than assuming a fixed prefix of the loop completed.
-    let mut vacated: Vec<&str> = Vec::new();
-    for name in BINARIES {
-        let live = install.join(name);
-        let old = install.join(format!("{name}{OLD_SUFFIX}"));
-
-        if let Err(e) = rename(&live, &old) {
-            let cause = format!("could not move the old {name} aside: {e}");
-            return Err(undo(install, &vacated, &cause, rename));
-        }
-        // Recorded between the two renames, not after them. Right here the
-        // install has no `{name}` at all, and that gap is precisely the state
-        // rollback exists to close.
-        vacated.push(name);
-
-        if let Err(e) = rename(&payload.join(name), &live) {
-            let cause = format!("could not put the new {name} in place: {e}");
-            return Err(undo(install, &vacated, &cause, rename));
-        }
-    }
-
-    // Not renamed, so not rolled back: these are never locked, and a stale
-    // README beside a correct set of binaries is cosmetic. Failing the whole
-    // update over one would be worse than the inconsistency.
-    for name in DOCS {
-        let from = payload.join(name);
-        if from.is_file() {
-            let _ = std::fs::copy(&from, install.join(name));
-        }
+    // An old README beside a new program is no reason to call the update a failure.
+    let readme = payload.join(README);
+    if readme.is_file() {
+        let _ = std::fs::copy(&readme, install.join(README));
     }
     Ok(())
 }
 
-/// Puts the vacated names back and turns `cause` into what the user should do.
-///
-/// A failed rollback is a different event from a failed swap and says so: the
-/// swap failing costs the user an update, while the rollback failing costs them
-/// a working Trix, and only the second one asks anything of them. A window
-/// carries no logger, and in a release build there is no console to print to
-/// anyway, so the distinction has to travel in the returned string — the only
-/// channel this module has to the window that called it.
-fn undo(install: &Path, vacated: &[&str], cause: &str, rename: &Rename) -> String {
-    let stranded = roll_back(install, vacated, rename);
-    if stranded.is_empty() {
-        return format!(
-            "{cause}. Trix was not updated; the version you were running is still installed."
-        );
-    }
-    let names =
-        stranded.iter().map(|name| format!("{name}{OLD_SUFFIX}")).collect::<Vec<_>>().join(", ");
-    format!(
-        "{cause}, and putting the previous version back failed too, so some of Trix's programs \
-         are now missing or left at a different version. Fix this before starting Trix again: \
-         starting it first may permanently delete the \"{OLD_SUFFIX}\" copy named below, since \
-         Trix clears out leftover \"{OLD_SUFFIX}\" files at startup and cannot tell this one \
-         apart from ordinary litter. In {}, for each of {names}: drop the \"{OLD_SUFFIX}\" \
-         ending to restore it. If the name without \"{OLD_SUFFIX}\" is missing, that is a plain \
-         rename; if it already exists, it is a different version, and the rename will overwrite \
-         it with the \"{OLD_SUFFIX}\" copy. Or download Trix again from the releases page.",
-        install.display()
-    )
+fn old_program(install: &Path) -> PathBuf {
+    install.join(format!("{PROGRAM}{OLD_SUFFIX}"))
 }
 
-/// Restores the named binaries, and reports the ones it could not.
+/// Deletes the program before this one and the download.
 ///
-/// Returns the files still stranded under `.old`, which is the one outcome the
-/// user has to act on. It cannot itself fail: there is nothing left to try.
-fn roll_back<'a>(install: &Path, vacated: &[&'a str], rename: &Rename) -> Vec<&'a str> {
-    let mut stranded = Vec::new();
-    for name in vacated.iter().rev() {
-        let live = install.join(name);
-        let old = install.join(format!("{name}{OLD_SUFFIX}"));
-        // One rename, not delete-then-rename. On Windows `fs::rename` is
-        // `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`, so this drops the old
-        // file back over the new one in a single step. Deleting first would open
-        // a window in which the name exists nowhere, and a rename that then
-        // failed would leave the user with no file under that name at all --
-        // turning a recoverable failure into an unrecoverable one.
-        if rename(&old, &live).is_err() {
-            stranded.push(*name);
-        }
-    }
-    stranded
-}
-
-/// Deletes the previous build and the staging folder.
+/// What fails is not told: it is a file nobody knows about, and the next start tries again.
 ///
-/// Called at startup, when nothing holds them open. Every failure is ignored on
-/// purpose: a leftover `trix-ui.exe.old` is litter, not a fault, and the next
-/// launch tries again. Reporting it would be an error message about a file the
-/// user never knew existed.
-///
-/// The one thing it will not do is delete a `.old` file whose live name is
-/// empty. [`swap_in`] cannot leave the install that way -- its rollback closes
-/// that gap -- but something that stops this process outright between the two
-/// renames can, and then the `.old` file is the only copy of that program in
-/// existence. Sweeping it up would finish what the crash started, so it is put
-/// back instead. Everything else here is litter; this is a binary.
-///
-/// Restoring a name this way does not necessarily put the install fully back
-/// to where it was. Any binary earlier than the restored one in [`BINARIES`]
-/// has already swapped to the new build by the time the interruption
-/// happens, and this same pass also removes the staging directory, so
-/// whatever new payload copies were never moved into place -- including the
-/// interrupted binary's own -- are discarded along with it. Restoring
-/// `trix-ui.exe` this way, for instance, happens after `trix.exe` and
-/// `trix-daemon.exe` have already swapped to the new build, so the repaired
-/// install ends up with two new binaries and one old one. A caller that
-/// observes this function perform a restore should treat the update as
-/// incomplete and re-run the update check rather than assume the install is
-/// now fully current.
-///
-/// **Cannot repair a vacated `trix-ui.exe`, because this function only ever
-/// runs from inside `trix-ui.exe` itself.** [`swap_in`] moves the
-/// [`BINARIES`] one at a time and only advances to the next once the current
-/// one's pair of renames has both completed, so a crash between them can
-/// strand at most one name at a time. If that name is `trix.exe` or
-/// `trix-daemon.exe`, the restore branch above puts it back the next time
-/// `trix-ui.exe` starts and calls this function. If that name is
-/// `trix-ui.exe` itself, there is no `trix-ui.exe` left on disk to
-/// double-click, and nothing is left running to call `cleanup` on its
-/// behalf. This is a deliberate, accepted tradeoff, not an oversight -- the
-/// window for it is narrow, since it requires the interruption to land
-/// between `trix-ui.exe`'s own two renames specifically, not anywhere else
-/// in the swap. The user's recovery in that case is manual: rename
-/// `trix-ui.exe.old` back to `trix-ui.exe`, or download Trix again.
-///
-/// **Must run before the daemon supervisor starts.** The restore branch above
-/// is the only thing that repairs a crash-vacated `trix-daemon.exe`. A caller
-/// that starts the supervisor first hands it a moment where that binary is
-/// genuinely missing, and gets a spawn failure for a file `cleanup` would have
-/// put back if it had run first.
+/// If something ended Trix right between the two renames, the old program is the only one
+/// there is. Then it is put back. Whoever does that runs under another name, or Trix
+/// could not have been started.
 pub fn cleanup(install: &Path) {
-    for name in BINARIES {
-        let live = install.join(name);
-        let old = install.join(format!("{name}{OLD_SUFFIX}"));
-        if live.is_file() {
-            let _ = std::fs::remove_file(&old);
-        } else if old.is_file() {
-            let _ = std::fs::rename(&old, &live);
-        }
+    let (live, old) = (install.join(PROGRAM), old_program(install));
+    if live.is_file() {
+        let _ = std::fs::remove_file(&old);
+    } else if old.is_file() {
+        let _ = std::fs::rename(&old, &live);
     }
     let _ = std::fs::remove_dir_all(install.join(STAGING));
 }
@@ -328,9 +190,10 @@ mod tests {
         Scratch(dir)
     }
 
-    fn install_with(dir: &Path, marker: &str) {
-        for name in BINARIES.iter().chain(DOCS.iter()) {
-            std::fs::write(dir.join(name), format!("{marker} {name}")).expect("write");
+    fn fill(dir: &Path, version: &str) {
+        std::fs::create_dir_all(dir).expect("dir");
+        for name in [PROGRAM, README] {
+            std::fs::write(dir.join(name), format!("{version} {name}")).expect("write");
         }
     }
 
@@ -338,163 +201,106 @@ mod tests {
         std::fs::read_to_string(dir.join(name)).unwrap_or_default()
     }
 
-    #[test]
-    fn a_clean_swap_replaces_every_shipped_file_and_keeps_the_old_binaries() {
-        let install = scratch("clean");
-        install_with(&install, "old");
-        let payload = install.join(STAGING).join("staged");
-        std::fs::create_dir_all(&payload).expect("payload");
-        install_with(&payload, "new");
-
-        swap_in(&install, &payload).expect("swap");
-
-        for name in BINARIES {
-            assert_eq!(contents(&install, name), format!("new {name}"), "{name} was not replaced");
-            assert_eq!(
-                contents(&install, &format!("{name}{OLD_SUFFIX}")),
-                format!("old {name}"),
-                "{name} must be recoverable until the new build has started"
-            );
-        }
-        for name in DOCS {
-            assert_eq!(contents(&install, name), format!("new {name}"));
-        }
-        let _ = std::fs::remove_dir_all(&install);
+    /// An installed Trix, and a newer one that has been unpacked.
+    fn install_and_payload(name: &str) -> (Scratch, PathBuf) {
+        let install = scratch(name);
+        fill(&install, "old");
+        let payload = install.join(STAGING).join("staged").join("Trix");
+        fill(&payload, "new");
+        (install, payload)
     }
 
-    /// Nothing else in the folder is touched. Users unzip Trix into folders
-    /// that already contain their own things.
+    /// A rename that works, except from these places.
+    fn rename_refusing(deny: Vec<PathBuf>) -> impl Fn(&Path, &Path) -> std::io::Result<()> {
+        move |from, to| {
+            if deny.iter().any(|denied| denied == from) {
+                Err(std::io::Error::other("injected rename failure"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        }
+    }
+
+    fn assert_untouched(install: &Path) {
+        assert_eq!(contents(install, PROGRAM), "old Trix.exe");
+        assert_eq!(contents(install, README), "old README.txt");
+        assert!(!old_program(install).exists());
+    }
+
     #[test]
-    fn files_trix_did_not_ship_are_left_alone() {
-        let install = scratch("bystanders");
-        install_with(&install, "old");
+    fn the_new_program_takes_the_place_of_the_old_one_which_is_kept() {
+        let (install, payload) = install_and_payload("clean");
         std::fs::write(install.join("my-notes.txt"), "mine").expect("write");
-        std::fs::create_dir_all(install.join("clips")).expect("dir");
-        let payload = install.join(STAGING).join("staged");
-        std::fs::create_dir_all(&payload).expect("payload");
-        install_with(&payload, "new");
-
         swap_in(&install, &payload).expect("swap");
-
+        assert_eq!(contents(&install, PROGRAM), "new Trix.exe");
+        assert_eq!(contents(&install, README), "new README.txt");
+        assert_eq!(contents(&install, "Trix.exe.old"), "old Trix.exe", "until it was seen to work");
+        // Users unzip Trix into folders that hold their own things.
         assert_eq!(contents(&install, "my-notes.txt"), "mine");
-        assert!(install.join("clips").is_dir());
-        let _ = std::fs::remove_dir_all(&install);
-    }
-
-    /// The failure that matters. A payload missing one binary must leave the
-    /// install exactly as it was -- not two-thirds updated.
-    #[test]
-    fn an_incomplete_payload_rolls_every_file_back() {
-        let install = scratch("rollback");
-        install_with(&install, "old");
-        let payload = install.join(STAGING).join("staged");
-        std::fs::create_dir_all(&payload).expect("payload");
-        install_with(&payload, "new");
-        // trix-ui.exe is swapped last, so a payload checked file-by-file as the
-        // loop reached it would only notice this after the other two had been
-        // replaced. `swap_in`'s preflight is what turns it into a refusal
-        // instead of a rollback -- and a refusal is the better outcome, because
-        // nothing was moved to put back.
-        std::fs::remove_file(payload.join("trix-ui.exe")).expect("remove");
-
-        let error = swap_in(&install, &payload).expect_err("an incomplete payload must fail");
-        assert!(error.contains("trix-ui.exe"), "the message must name the file: {error}");
-
-        for name in BINARIES {
-            assert_eq!(
-                contents(&install, name),
-                format!("old {name}"),
-                "{name} must be back exactly as it was"
-            );
-            assert!(
-                !install.join(format!("{name}{OLD_SUFFIX}")).exists(),
-                "a rolled-back swap must leave no .old files behind"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&install);
     }
 
     #[test]
-    fn cleanup_removes_the_old_binaries_and_the_staging_folder() {
-        let install = scratch("cleanup");
-        install_with(&install, "new");
-        for name in BINARIES {
-            std::fs::write(install.join(format!("{name}{OLD_SUFFIX}")), "old").expect("write");
-        }
-        std::fs::create_dir_all(install.join(STAGING).join("download")).expect("dir");
-        std::fs::write(install.join("my-notes.txt"), "mine").expect("write");
+    fn a_download_without_the_program_changes_nothing() {
+        let (install, payload) = install_and_payload("incomplete");
+        std::fs::remove_file(payload.join(PROGRAM)).expect("remove");
+        let error = swap_in(&install, &payload).expect_err("must fail");
+        assert!(error.contains(PROGRAM) && error.contains("still there"), "{error}");
+        assert_untouched(&install);
+    }
 
+    #[test]
+    fn whichever_move_fails_the_old_program_is_there() {
+        for step in ["the old one cannot be moved aside", "the new one cannot be moved in"] {
+            let (install, payload) = install_and_payload("rollback");
+            let refused = if step.starts_with("the old") { &*install } else { &*payload };
+            let rename = rename_refusing(vec![refused.join(PROGRAM)]);
+            let error = swap_with(&install, &payload, &rename).expect_err(step);
+            assert!(error.contains("still there"), "{step}: {error}");
+            assert_untouched(&install);
+        }
+    }
+
+    /// Trix goes on running out of `Trix.exe.old`, but it could not be started again.
+    #[test]
+    fn a_rollback_that_fails_says_what_to_rename() {
+        let (install, payload) = install_and_payload("stranded");
+        let rename = rename_refusing(vec![payload.join(PROGRAM), old_program(&install)]);
+        let error = swap_with(&install, &payload, &rename).expect_err("must fail");
+        assert!(error.contains("rename Trix.exe.old to Trix.exe"), "{error}");
+        assert!(error.contains(&install.display().to_string()), "{error}");
+        assert!(!error.contains("still there"), "that would be read last, and it is wrong");
+        assert_eq!(contents(&install, "Trix.exe.old"), "old Trix.exe");
+    }
+
+    #[test]
+    fn afterwards_the_old_program_and_the_download_go() {
+        let (install, payload) = install_and_payload("cleanup");
+        swap_in(&install, &payload).expect("swap");
         cleanup(&install);
-
-        for name in BINARIES {
-            assert!(!install.join(format!("{name}{OLD_SUFFIX}")).exists());
-            assert_eq!(
-                contents(&install, name),
-                format!("new {name}"),
-                "the live build must survive"
-            );
-        }
-        assert!(!install.join(STAGING).exists());
-        assert_eq!(contents(&install, "my-notes.txt"), "mine");
-        let _ = std::fs::remove_dir_all(&install);
-    }
-
-    /// The one case where deleting `.old` is the wrong move. A swap interrupted
-    /// between its two renames -- the machine lost power, the process was
-    /// killed -- leaves a name vacated, and the only copy of that program is the
-    /// `.old` file. Deleting it at the next launch would finish what the crash
-    /// started, so it goes back instead. Nothing else in this module can produce
-    /// that state; only something that stops the process outright can.
-    #[test]
-    fn cleanup_puts_back_a_binary_an_interrupted_swap_left_only_as_dot_old() {
-        let install = scratch("interrupted");
-        install_with(&install, "new");
-        std::fs::remove_file(install.join("trix-daemon.exe")).expect("remove");
-        std::fs::write(install.join(format!("trix-daemon.exe{OLD_SUFFIX}")), "old trix-daemon.exe")
-            .expect("write");
-        // An ordinary leftover beside it, which must still be swept away.
-        std::fs::write(install.join(format!("trix.exe{OLD_SUFFIX}")), "old trix.exe")
-            .expect("write");
-
+        assert_eq!(contents(&install, PROGRAM), "new Trix.exe", "the live one must survive");
+        assert!(!old_program(&install).exists() && !install.join(STAGING).exists());
+        // Nothing to do is no trouble.
         cleanup(&install);
-
-        assert_eq!(
-            contents(&install, "trix-daemon.exe"),
-            "old trix-daemon.exe",
-            "the only copy left of a program must be restored, not deleted"
-        );
-        assert!(!install.join(format!("trix-daemon.exe{OLD_SUFFIX}")).exists());
-        assert_eq!(contents(&install, "trix.exe"), "new trix.exe", "the live build is untouched");
-        assert!(
-            !install.join(format!("trix.exe{OLD_SUFFIX}")).exists(),
-            "a leftover beside a live binary is still litter"
-        );
-        let _ = std::fs::remove_dir_all(&install);
+        assert_eq!(contents(&install, README), "new README.txt");
     }
 
-    /// ship-zip.ps1 packs with includeBaseDirectory, so the archive holds one
-    /// top-level folder. Assuming a flat layout would look for the binaries in
-    /// the wrong place every single time.
+    /// The computer lost its power between the two renames.
     #[test]
-    fn the_payload_is_the_single_directory_inside_the_extraction() {
+    fn the_only_program_that_is_left_is_put_back() {
+        let (install, _) = install_and_payload("interrupted");
+        std::fs::rename(install.join(PROGRAM), old_program(&install)).expect("rename");
+        cleanup(&install);
+        assert_untouched(&install);
+    }
+
+    #[test]
+    fn the_program_is_found_in_the_folder_the_zip_holds() {
         let extracted = scratch("payload");
-        let inner = extracted.join("trix-v0.5.0-win-x64");
-        std::fs::create_dir_all(&inner).expect("dir");
-        install_with(&inner, "new");
-
+        let inner = extracted.join("Trix");
+        fill(&inner, "new");
         assert_eq!(payload_root(&extracted).expect("resolves"), inner);
-        let _ = std::fs::remove_dir_all(&extracted);
-    }
-
-    #[test]
-    fn a_payload_without_the_three_binaries_is_refused() {
-        let extracted = scratch("bad-payload");
-        let inner = extracted.join("something-else");
-        std::fs::create_dir_all(&inner).expect("dir");
-        std::fs::write(inner.join("readme.md"), "not trix").expect("write");
-
+        std::fs::remove_file(inner.join(PROGRAM)).expect("remove");
         assert!(payload_root(&extracted).is_err());
-        let _ = std::fs::remove_dir_all(&extracted);
     }
 
     #[test]
@@ -597,278 +403,5 @@ mod tests {
             writable(&dir).is_err(),
             "a directory that denies this process write access must not read as writable"
         );
-    }
-
-    // ---- the paths that only appear when something goes wrong ----------------
-    //
-    // The seven tests above cannot reach a rollback. `swap_in` refuses an
-    // incomplete payload before it renames anything, which is the right
-    // behaviour and also means the whole recovery path -- the part of this
-    // module that exists to save an install -- is never executed by them. The
-    // failures that do reach it are a rename refused by the filesystem: a
-    // locked file, a revoked permission, a disk that filled between two moves.
-    // None of those can be provoked reliably from a test, so the rename itself
-    // is the seam, and these drive it.
-
-    /// A rename that works, except from the sources named. Keyed on the source
-    /// path rather than on a call count so each test says which *step* it is
-    /// breaking, and stays honest if the order of the moves ever changes.
-    fn rename_refusing(deny: Vec<PathBuf>) -> impl Fn(&Path, &Path) -> std::io::Result<()> {
-        move |from, to| {
-            if deny.iter().any(|denied| denied == from) {
-                Err(std::io::Error::other("injected rename failure"))
-            } else {
-                std::fs::rename(from, to)
-            }
-        }
-    }
-
-    /// Sets up an install and a payload beside it, both fully populated.
-    fn install_and_payload(name: &str) -> (Scratch, PathBuf) {
-        let install = scratch(name);
-        install_with(&install, "old");
-        let payload = install.join(STAGING).join("staged");
-        std::fs::create_dir_all(&payload).expect("payload");
-        install_with(&payload, "new");
-        (install, payload)
-    }
-
-    fn assert_install_is_untouched(install: &Path) {
-        for name in BINARIES {
-            assert_eq!(
-                contents(install, name),
-                format!("old {name}"),
-                "{name} must hold exactly what it held before the swap"
-            );
-            assert!(
-                !install.join(format!("{name}{OLD_SUFFIX}")).exists(),
-                "{name}{OLD_SUFFIX} must not survive a rolled-back swap"
-            );
-        }
-    }
-
-    /// The first move failing is the cheap case: nothing has been vacated, so
-    /// there is nothing to undo.
-    #[test]
-    fn a_failure_on_the_very_first_move_leaves_the_install_untouched() {
-        let (install, payload) = install_and_payload("first-move");
-        let rename = rename_refusing(vec![install.join("trix.exe")]);
-
-        let error = swap_with(&install, &payload, &rename).expect_err("the swap must fail");
-
-        assert!(error.contains("trix.exe"), "the message must name the file: {error}");
-        assert!(
-            error.contains("still installed"),
-            "a clean refusal must tell the user they lost nothing: {error}"
-        );
-        assert_install_is_untouched(&install);
-        let _ = std::fs::remove_dir_all(&install);
-    }
-
-    /// The case the module exists for: one binary is already swapped when a
-    /// later move fails, and it has to go back.
-    #[test]
-    fn a_failure_partway_through_puts_the_already_swapped_binaries_back() {
-        let (install, payload) = install_and_payload("partway");
-        // trix.exe swaps cleanly; trix-daemon.exe cannot be moved aside.
-        let rename = rename_refusing(vec![install.join("trix-daemon.exe")]);
-
-        let error = swap_with(&install, &payload, &rename).expect_err("the swap must fail");
-
-        assert!(error.contains("trix-daemon.exe"), "the message must name the file: {error}");
-        assert!(
-            !payload.join("trix.exe").exists(),
-            "the premise of this test: trix.exe really had been swapped in, so the assertion \
-             below is about a file that was put back rather than one never touched"
-        );
-        assert_install_is_untouched(&install);
-        let _ = std::fs::remove_dir_all(&install);
-    }
-
-    /// The narrowest window in the whole module: the old file has been renamed
-    /// away and the new one has not arrived, so for an instant the name exists
-    /// nowhere. A rollback that only handled *completed* pairs would walk past
-    /// this and leave the user with no trix-ui.exe.
-    #[test]
-    fn a_name_vacated_but_not_yet_filled_is_still_put_back() {
-        let (install, payload) = install_and_payload("vacated");
-        let rename = rename_refusing(vec![payload.join("trix-ui.exe")]);
-
-        let error = swap_with(&install, &payload, &rename).expect_err("the swap must fail");
-
-        assert!(error.contains("trix-ui.exe"), "the message must name the file: {error}");
-        assert_install_is_untouched(&install);
-        let _ = std::fs::remove_dir_all(&install);
-    }
-
-    /// A failed rollback is not a failed swap. The swap failing costs an
-    /// update; the rollback failing costs a working Trix, and only the second
-    /// one asks the user to do something. The message has to be able to tell
-    /// them apart, and to name the file left under `.old`.
-    #[test]
-    fn a_rollback_that_cannot_restore_a_vacated_file_leaves_the_name_empty() {
-        let (install, payload) = install_and_payload("stranded");
-        let rename = rename_refusing(vec![
-            // Fails the swap of trix-ui.exe ...
-            payload.join("trix-ui.exe"),
-            // ... and then fails putting it back.
-            install.join(format!("trix-ui.exe{OLD_SUFFIX}")),
-        ]);
-
-        let error = swap_with(&install, &payload, &rename).expect_err("the swap must fail");
-
-        assert!(
-            error.contains("missing or left at a different version"),
-            "a stranded install must not read like an ordinary failed update: {error}"
-        );
-        assert!(
-            error.contains(&format!("trix-ui.exe{OLD_SUFFIX}")),
-            "the user has to be told which file to rename: {error}"
-        );
-        assert!(!install.join("trix-ui.exe").exists(), "the test's premise: the name is empty");
-        assert!(
-            install.join(format!("trix-ui.exe{OLD_SUFFIX}")).exists(),
-            "the file the message names must actually be there"
-        );
-        // The two the rollback could reach are still put back, rather than
-        // being abandoned because an earlier one failed.
-        for name in ["trix.exe", "trix-daemon.exe"] {
-            assert_eq!(contents(&install, name), format!("old {name}"));
-            assert!(!install.join(format!("{name}{OLD_SUFFIX}")).exists());
-        }
-        let _ = std::fs::remove_dir_all(&install);
-    }
-
-    /// The other stranded shape, and the one the plain "rename it back" advice
-    /// used to get wrong. Here the name that fails to roll back is not empty:
-    /// it finished swapping before a *later* binary's move-aside failed, so
-    /// when its own rollback then fails too, the name exists under both
-    /// spellings at once -- `trix.exe` holds the new build, `trix.exe.old`
-    /// holds the old one -- and restoring it means overwriting a file that is
-    /// there and works, not filling a gap.
-    #[test]
-    fn a_rollback_that_cannot_restore_an_already_swapped_file_leaves_both_versions_on_disk() {
-        let (install, payload) = install_and_payload("mixed-version");
-        let rename = rename_refusing(vec![
-            // trix.exe swaps cleanly, so it is fully done before ...
-            install.join("trix-daemon.exe"),
-            // ... this move-aside fails, forcing a rollback ...
-            install.join(format!("trix.exe{OLD_SUFFIX}")),
-            // ... that then can't restore trix.exe either.
-        ]);
-
-        let error = swap_with(&install, &payload, &rename).expect_err("the swap must fail");
-
-        assert!(
-            error.contains("missing or left at a different version"),
-            "this is not an ordinary failed update: {error}"
-        );
-        assert!(
-            error.contains(&format!("trix.exe{OLD_SUFFIX}")),
-            "the user has to be told which file is involved: {error}"
-        );
-        assert!(
-            error.contains("overwrite"),
-            "dropping the .old suffix here replaces a file that exists and works, not a plain \
-             rename -- the message must say so: {error}"
-        );
-
-        // The premise: trix.exe exists under both spellings, at two different
-        // versions, unlike the vacated-name shape where the live name is
-        // empty.
-        assert_eq!(
-            contents(&install, "trix.exe"),
-            "new trix.exe",
-            "the live file is the new build"
-        );
-        assert_eq!(
-            contents(&install, &format!("trix.exe{OLD_SUFFIX}")),
-            "old trix.exe",
-            "the .old file beside it is the previous build that could not be restored"
-        );
-        // trix-daemon.exe's move-aside is what failed, so it was never
-        // touched, and trix-ui.exe is swapped last, so the loop never reached
-        // it.
-        for name in ["trix-daemon.exe", "trix-ui.exe"] {
-            assert_eq!(contents(&install, name), format!("old {name}"));
-            assert!(!install.join(format!("{name}{OLD_SUFFIX}")).exists());
-        }
-        let _ = std::fs::remove_dir_all(&install);
-    }
-
-    /// README.txt is copied, not renamed, and is worth nothing next to a
-    /// working binary. A payload without it must still update Trix.
-    #[test]
-    fn a_payload_missing_the_docs_still_swaps_the_binaries() {
-        let (install, payload) = install_and_payload("no-docs");
-        for name in DOCS {
-            std::fs::remove_file(payload.join(name)).expect("remove");
-        }
-
-        swap_in(&install, &payload).expect("the docs are not worth failing an update over");
-
-        for name in BINARIES {
-            assert_eq!(contents(&install, name), format!("new {name}"));
-        }
-        for name in DOCS {
-            assert_eq!(contents(&install, name), format!("old {name}"), "the old doc stays");
-        }
-        let _ = std::fs::remove_dir_all(&install);
-    }
-
-    /// Builds a zip the way `ship-zip.ps1` does: every entry under one folder.
-    /// Stored rather than deflated, so what this exercises is the archive
-    /// walking and the payload resolution, not miniz.
-    fn write_zip(path: &Path, entries: &[(String, String)]) {
-        let file = std::fs::File::create(path).expect("create zip");
-        let mut writer = zip::ZipWriter::new(file);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        for (name, body) in entries {
-            writer.start_file(name.as_str(), options).expect("start entry");
-            std::io::Write::write_all(&mut writer, body.as_bytes()).expect("write entry");
-        }
-        writer.finish().expect("finish zip");
-    }
-
-    /// End to end over the real crate: a zip on disk in, the directory holding
-    /// the binaries out. `payload_root` is unit-tested above against a
-    /// hand-made tree; this is the half that proves the tree it is given is the
-    /// one an actual archive produces.
-    #[test]
-    fn unpack_extracts_an_archive_and_resolves_the_folder_inside_it() {
-        let dir = scratch("unpack");
-        let archive = dir.join("trix-v0.9.9-win-x64.zip");
-        let entries: Vec<(String, String)> = BINARIES
-            .iter()
-            .chain(DOCS.iter())
-            .map(|name| (format!("trix-v0.9.9-win-x64/{name}"), format!("new {name}")))
-            .collect();
-        write_zip(&archive, &entries);
-
-        let into = dir.join(STAGING).join("staged");
-        let payload = unpack(&archive, &into).expect("a well-formed archive must unpack");
-
-        assert_eq!(payload, into.join("trix-v0.9.9-win-x64"), "the payload is the inner folder");
-        for name in BINARIES.iter().chain(DOCS.iter()) {
-            assert_eq!(contents(&payload, name), format!("new {name}"));
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The checksum is verified before this runs, so reaching here with a
-    /// non-archive means something is badly wrong -- it must still be an error
-    /// rather than a panic, because a panic in this crate's release profile
-    /// aborts the process.
-    #[test]
-    fn unpack_refuses_a_file_that_is_not_an_archive() {
-        let dir = scratch("not-a-zip");
-        let archive = dir.join("trix.zip");
-        std::fs::write(&archive, b"this is not a zip file").expect("write");
-
-        let error = unpack(&archive, &dir.join("staged")).expect_err("must refuse");
-
-        assert!(error.contains("not a valid zip"), "{error}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -56,7 +56,8 @@ END
     let out = std::env::var_os("OUT_DIR").expect("cargo sets it");
     let script = Path::new(&out).join("trix.rc");
     std::fs::write(&script, resources).expect("OUT_DIR is writable");
-    embed_resource::compile(&script, embed_resource::NONE)
+    // Into the tests and the examples as well: what makes a program Trix is in here.
+    embed_resource::compile_for_everything(&script, embed_resource::NONE)
         .manifest_required()
         .expect("the icon and the version go into the program");
 }

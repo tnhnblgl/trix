@@ -1,13 +1,12 @@
 <#
 .SYNOPSIS
-    Builds Trix.exe, the one program of 2.0, into target\app.
+    Builds Trix.exe, all there is of Trix, into target\app.
 
 .DESCRIPTION
-    Cargo cannot call it that yet. To Windows, `Trix.exe` and `trix.exe`, the
-    command line tool, are the same name, and cargo puts both into one folder.
-    So its name there is `trix-app.exe`, and this copies it to where it can have
-    its own. Once the command line tool has been renamed (step 7 of the 2.0
-    spec), this script can go.
+    Into a folder of its own, for two reasons. While the Trix in there is running, cargo
+    can still build a new one; only putting it in place has to wait. And the gates go by
+    how old it is: cargo does not write the program again when only a test has changed,
+    so this says that it is up to date as of now.
 
 .PARAMETER Dev
     The quick build for trying something out, into target\app-dev. It is slower
@@ -33,14 +32,12 @@ try {
     $target = Join-Path $RepoRoot "target\$folder\Trix.exe"
     New-Item -ItemType Directory -Force (Split-Path -Parent $target) | Out-Null
     try {
-        Copy-Item -LiteralPath (Join-Path $RepoRoot "target\$built\trix-app.exe") -Destination $target -Force
+        Copy-Item -LiteralPath (Join-Path $RepoRoot "target\$built\Trix.exe") -Destination $target -Force
     }
     catch [System.IO.IOException] {
         throw "$target is in use. Quit Trix from its tray icon and run this again."
     }
     $file = Get-Item -LiteralPath $target
-    # Cargo does not write the program again when only a test has changed. The gates
-    # go by its time, and it is up to date as of now.
     $file.LastWriteTime = Get-Date
     Write-Host ("{0}  {1:N1} MB" -f $file.FullName, ($file.Length / 1MB))
 }

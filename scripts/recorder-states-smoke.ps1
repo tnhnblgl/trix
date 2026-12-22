@@ -5,7 +5,7 @@
 
 .DESCRIPTION
     Starts the real trix-daemon.exe twice and puts real obstacles in its way: a
-    monitor that is not there, a `trix replay` that holds the recording slot, a
+    monitor that is not there, a `trix-cli replay` that holds the recording slot, a
     clips folder that cannot be created. `status` has to name each one, and the
     recording has to come back without another `arm`, unless it was paused.
 
@@ -35,7 +35,7 @@ $ErrorActionPreference = 'Stop'
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $DaemonPath) { $DaemonPath = Join-Path $RepoRoot 'target\release\trix-daemon.exe' }
-if (-not $CliPath) { $CliPath = Join-Path $RepoRoot 'target\release\trix.exe' }
+if (-not $CliPath) { $CliPath = Join-Path $RepoRoot 'target\release\trix-cli.exe' }
 
 # `recorder.rs`: the wait before a failed recording is tried again.
 $FirstRetrySeconds = 10
@@ -60,7 +60,7 @@ if ((Get-Item -LiteralPath $DaemonPath).LastWriteTime -lt $newestSource.LastWrit
     throw "$(Split-Path -Leaf $DaemonPath) is older than $($newestSource.Name). Build it again."
 }
 # Refused rather than killed: it may be recording for someone.
-$running = @(Get-Process -Name 'trix-daemon', 'trix' -ErrorAction SilentlyContinue)
+$running = @(Get-Process -Name 'Trix', 'trix-daemon', 'trix-cli' -ErrorAction SilentlyContinue)
 if ($running.Count -gt 0) { throw "Trix is already running (PID $($running.Id -join ', ')). Close it and run this again." }
 
 # --- Checks -------------------------------------------------------------------
@@ -256,7 +256,7 @@ try {
         ($status | ConvertTo-Json -Compress)
 
     # A config of its own with another hotkey: the daemon holds the first one,
-    # and `trix replay` gives up when it cannot have its hotkey.
+    # and `trix-cli replay` gives up when it cannot have its hotkey.
     $cliHome = Join-Path $scratch 'cli'
     New-Item -ItemType Directory -Force (Join-Path $cliHome 'trix') | Out-Null
     "clip_dir = '$(Join-Path $cliHome 'clips')'`nclip_hotkey = ""ctrl+alt+shift+f7""" |
@@ -266,7 +266,7 @@ try {
     $cli = Start-Process -FilePath $CliPath -ArgumentList 'replay', '--exit-after', '5' -PassThru -WindowStyle Hidden `
         -RedirectStandardOutput $cliLog -RedirectStandardError "$cliLog.err"
     $holding = Wait-ForText { Get-Content -LiteralPath $cliLog -Raw -ErrorAction SilentlyContinue } 'replay buffer running' 20
-    if (-not $holding) { throw "trix replay did not start: $(Get-Content -LiteralPath "$cliLog.err" -Raw)" }
+    if (-not $holding) { throw "trix-cli replay did not start: $(Get-Content -LiteralPath "$cliLog.err" -Raw)" }
 
     $answer = Send-Command $run.Conn 'arm'
     Check 'arm says that another recording is running' ((Get-Error $answer) -match 'already running') (Get-Error $answer)

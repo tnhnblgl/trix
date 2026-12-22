@@ -4,8 +4,10 @@ version.workspace = true
 edition.workspace = true
 description = "Trix command-line interface"
 
+# Not `trix`: to Windows that is the same name as `Trix.exe`, and cargo puts both
+# into one folder.
 [[bin]]
-name = "trix"
+name = "trix-cli"
 path = "src/main.rs"
 
 [dependencies]

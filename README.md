@@ -9,7 +9,7 @@
 [![Version](https://img.shields.io/badge/version-1.6.1-2b7fff)](https://github.com/tnhnblgl/trix/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)](#requirements)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-CE422B)](https://www.rust-lang.org/)
-[![Tests](https://img.shields.io/badge/tests-1%2C171%20passing-3fb950)](#verification)
+[![Tests](https://img.shields.io/badge/tests-1%2C175%20passing-3fb950)](#verification)
 [![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
 
 </div>
@@ -221,8 +221,7 @@ cargo build --release -p trix-ui --features tauri/custom-protocol
 > `crates/trix-ui/Cargo.toml`; passing it to cargo directly touches no file.
 
 The app of 2.0 is being built beside this one. `powershell -File scripts/build-app.ps1` makes
-`target/app/Trix.exe`. Cargo itself calls it `trix-app.exe`, because Windows does not tell
-`Trix.exe` from the command line's `trix.exe`.
+`target/app/Trix.exe`.
 
 Release binaries land in `target/release/`. The release profile is hardened: `lto = "fat"`,
 `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`.
@@ -239,7 +238,7 @@ Release binaries land in `target/release/`. The release profile is hardened: `lt
 | [`trix-ui`](crates/trix-ui) | `trix-ui.exe` | Tauri v2 + Svelte 5 desktop app, on top of `trix-client`. |
 | [`trix-window`](crates/trix-window) | — | The window of 2.0, drawn with [gpui](https://crates.io/crates/gpui). Replaces `trix-ui` once it can do everything that one can. |
 | [`trix-app`](crates/trix-app) | `Trix.exe` | 2.0 as one program: `trix-window`, and behind `--background` the recorder of `trix-daemon`. |
-| [`trix-cli`](crates/trix-cli) | `trix.exe` | Command-line interface and the engine's verification harness. |
+| [`trix-cli`](crates/trix-cli) | `trix-cli.exe` | Command-line interface and the engine's verification harness. |
 
 `trix-ui`, `trix-window` and `trix-client` **deliberately do not depend on `trix-core`.** Every
 capability they have arrives over the control socket, which is the only thing that keeps that
@@ -253,7 +252,7 @@ runtime npm dependency (`@tauri-apps/api`). The frontend bundle is 120 KB of JS 
 
 ## Verification
 
-**1,171 tests pass, none fail** — 903 across the Rust workspace, 268 in the frontend.
+**1,175 tests pass, none fail** — 907 across the Rust workspace, 268 in the frontend.
 
 ```bash
 cargo test --workspace
@@ -271,15 +270,15 @@ Beyond unit tests, `scripts/` holds the hardware-in-the-loop gates that unit tes
 | `measure-window.ps1` | What the 2.0 window costs while it is open, against the limits in its spec |
 | `recorder-cost.ps1` | What recording costs: memory, CPU, lost frames |
 | `ui-isolation.ps1` | No window has grown a dependency on the engine, and 2.0 has none on the old UI toolkit |
-| `update-smoke.ps1` | The updater downloads, verifies and replaces correctly |
+| `update-rehearsal.ps1` | The updates, with the updater that is on users' computers: from 1.x to this build, from one 2.x to the next, and those that fail |
 | `daemon-smoke.ps1` | The daemon starts, arms, clips and shuts down cleanly |
 | `ship-zip.ps1` | A release zip is refusable — see below |
 
 `ship-zip.ps1` is mostly gates rather than packaging, because a release artifact is the one build
-nobody re-checks. It refuses to write a zip unless the working tree is clean, the version agrees
-across `Cargo.toml` and `tauri.conf.json`, the shipped README names the version being built, both
-test suites pass, and the staged binaries report the expected version from the staged folder rather
-than from `target/release`.
+nobody re-checks. It refuses to write a zip unless the working tree is clean, the shipped README
+names the version being built, `THIRD-PARTY-NOTICES.txt` names every library in the program, all
+tests pass, the staged program reports the expected version, and the zips hold what the updaters
+that read them ask for.
 
 The updater is treated as attack surface, since it downloads and executes code. Downloads are
 verified against a published `SHA256SUMS.txt`, and release URLs are validated against host

@@ -157,15 +157,18 @@ pub fn update_line(updating: &Entity<Updating>, cx: &App) -> Option<Stateful<Div
             let _ = updating.update(cx, what);
         }
     };
+    let (busy, failed) = (matches!(line, Line::Busy { .. }), matches!(line, Line::Failed { .. }));
     let (color, says, detail, part) = match line {
-        Line::Offer { version } => (ACCENT, format!("Trix {version} is available"), None, None),
-        Line::Busy { says, part } => (ACCENT, says, None, Some(part)),
+        Line::Offer { version } => {
+            // Trix records all the time, so whoever is waiting for something should know.
+            let costs = "Updating pauses recording for a few seconds.".to_string();
+            (ACCENT, format!("Trix {version} is available."), Some(costs), None)
+        }
+        Line::Busy { says, part } => (ACCENT, says, None, part),
         Line::Failed { why } => {
             (WARNING, "Trix could not be updated.".to_string(), Some(why), None)
         }
     };
-    let failed = detail.is_some();
-    let busy = part.is_some();
     let spoken = match &detail {
         Some(detail) => format!("{says} {detail}"),
         None => says.clone(),
@@ -173,6 +176,9 @@ pub fn update_line(updating: &Entity<Updating>, cx: &App) -> Option<Stateful<Div
     let words = div()
         .flex_1()
         .min_w_0()
+        .flex()
+        // Why it failed can be long, and has a line of its own.
+        .map(|words| if failed { words.flex_col() } else { words.flex_wrap().gap_x(px(S2)) })
         .child(div().font_weight(FontWeight::SEMIBOLD).child(says))
         .children(detail.map(|detail| div().text_color(DIM).child(detail)));
     let row = div()
@@ -193,7 +199,7 @@ pub fn update_line(updating: &Entity<Updating>, cx: &App) -> Option<Stateful<Div
         .child(icon(if failed { icons::ALERT } else { icons::DOWNLOAD }, 16.0, color))
         .child(words);
     // Downloaded so far, along the lower edge.
-    let progress = part.flatten().map(|part| {
+    let progress = part.map(|part| {
         let done = div().h_full().w(relative(part)).bg(ACCENT);
         div().absolute().left_0().bottom_0().w_full().h(px(2.0)).child(done)
     });

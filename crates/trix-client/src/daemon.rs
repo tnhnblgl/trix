@@ -217,13 +217,6 @@ fn terminate(pid: u32) -> Result<(), String> {
     }
 }
 
-/// Starts `trix-daemon.exe`, whatever else is going on. For the updater, which
-/// has just put a new one in place; everyone else goes through
-/// [`Supervisor::launch`].
-pub(crate) fn start_recorder() -> Result<(), String> {
-    RecorderProgram::beside_this_one()?.start().map(drop)
-}
-
 /// The program that records, and what makes it do that.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecorderProgram {
@@ -458,26 +451,24 @@ impl Supervisor {
     /// retry loop picks the socket up; this does not wait for it.
     ///
     /// Refused for the length of an install, and refused here rather than by
-    /// hiding a button. An update stops the daemon before it renames
-    /// `trix-daemon.exe`, and the window is told so the moment it happens -- so
-    /// for those few seconds it is showing spec §4.5's "not running" panel,
-    /// whose entire content is an offer to start the thing the updater just
-    /// stopped. Taking that offer launches the old daemon into the gap the
-    /// updater's `pipe_exists` guard just cleared, and Windows lets a running
-    /// executable be renamed: the swap would report success and leave the
-    /// previous build executing out of `trix-daemon.exe.old`, where the next
-    /// launch's cleanup cannot delete it either.
+    /// hiding a button. An update stops the recorder before it renames its
+    /// program, and the window is told so the moment it happens. One that
+    /// started a recorder right then would start the old one, and Windows lets
+    /// a running program be renamed: the update would report success and leave
+    /// the previous build running out of `Trix.exe.old`.
     ///
-    /// The updater puts the recorder back itself when it was the thing that
-    /// stopped it and the install left a `trix-daemon.exe` fit to run. It does
-    /// not always manage both -- an update that fails because the recorder will
-    /// not stop puts nothing back, and neither does one whose rollback strands
-    /// the daemon binary. This refusal ends with a failed install however it
-    /// failed, so the offer on that panel is live again by the time the user can
-    /// act on it. After one that worked there is nothing left to offer: this
-    /// process is about to exit.
+    /// The updater starts the recorder again itself if it has stopped it,
+    /// whether the update worked or not. This refusal ends with a failed
+    /// install however it failed. After one that worked there is nothing left to
+    /// start: this process is about to exit.
     pub fn launch(&self) -> Result<(), String> {
         refuse_during_an_install()?;
+        self.recorder()?.start().map(drop)
+    }
+
+    /// Starts it although an update is being installed. For the updater alone, which
+    /// has just put a new recorder in place, or the old one back.
+    pub(crate) fn start_during_an_install(&self) -> Result<(), String> {
         self.recorder()?.start().map(drop)
     }
 

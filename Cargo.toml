@@ -13,7 +13,7 @@ exclude = ["vendor/gpui_platform_windows"]
 # silently skip a test suite or a binary.
 
 [workspace.package]
-version = "1.6.1"
+version = "2.0.0-dev"
 edition = "2024"
 
 [workspace.dependencies]

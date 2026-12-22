@@ -1,4 +1,4 @@
-Trix 1.6.1
+Trix 2.0.0
 ==========
 
 A clip recorder for Windows, for people whose PC cannot spare the frames.
@@ -8,40 +8,61 @@ cost to your game is close to nothing, and the app itself stays out of the
 way while you play.
 
 
-NEW IN 1.6.1
+NEW IN 2.0.0
 ------------
 
-  * Microphones recover automatically after being unplugged and reconnected
-    while recording. You do not need to re-arm, and the replay buffer is
-    preserved. The input meter resumes when capture returns.
+  * One program instead of three. Trix.exe is all there is.
 
-  * Windows default uses the current default microphone when recovering.
-    A specifically selected microphone reconnects only to that device.
+  * A new window. Trix draws it itself now, without a browser inside, so it
+    opens faster and needs about a quarter of the memory.
+
+  * Ready as soon as it is open. There is no Start button any more. The top
+    right corner says whether Trix is recording; click it to pause.
+
+  * If recording ever stops, Trix says why, and goes back to it by itself.
+
+  * A setting counts as soon as you change it.
+
+
+COMING FROM 1.x
+---------------
+
+Your clips, screenshots and settings stay where they are.
+
+If Trix has updated itself, there is nothing left to do. The old programs go
+the first time the new window opens. Only trix-ui.exe stays: it opens
+Trix.exe now, so that old shortcuts go on working. If you have none, you can
+delete it.
+
+If you update by hand, unzip over your old folder or into a new one. Both
+work, and "Start with Windows" moves along by itself.
+
+The command-line tool of 1.x, trix.exe, is not in the download any more. It
+is called trix-cli now, and lives in the source repository.
 
 
 GETTING STARTED
 ---------------
 
-  1. Unzip everything into one folder and keep the files together.
-     The app looks for the recorder right beside itself.
+  1. Unzip the Trix folder to where you want to keep it.
 
-  2. Run  trix-ui.exe.  It starts the background recorder for you.
+  2. Run  Trix.exe.  The first time, it asks which screen you play on.
 
-  3. Press Start in the app. The tray icon shows when Trix is recording.
+  3. Press Alt+F10 during your game to save the last 15 seconds.
 
-  4. Press Alt+F10 during your game to save the last 15 seconds.
+Closing the window does not stop Trix. It goes on in the tray, beside the
+clock. Right-click its icon there and pick Quit to end it.
 
-Windows SmartScreen will probably warn you the first time, because these
-binaries are not code-signed. "More info" -> "Run anyway".
+Windows SmartScreen will probably warn you the first time, because Trix is
+not code-signed. "More info" -> "Run anyway".
 
 
 WHAT IS IN THIS FOLDER
 ----------------------
 
-  trix-ui.exe      The app: your clips, playback and settings.
-  trix-daemon.exe  The background recorder that lives in the tray. The app
-                   starts it, so you do not normally run this yourself.
-  trix.exe         A command-line interface, for scripting and diagnostics.
+  Trix.exe         Trix. While its window is open, Task Manager shows it
+                   twice: the window, and the recorder that stays when the
+                   window is closed.
   README.txt       This file.
 
 
@@ -58,19 +79,19 @@ No runtime to install. The Visual C++ libraries are linked in.
 DEFAULTS
 --------
 
-  Replay length     15 seconds
+  Replay buffer     15 seconds
   Frame rate        60 fps
   Bitrate           8000 kbps, variable
   Clip hotkey       Alt+F10
   Screenshot hotkey Alt+F8
   Clips folder      %USERPROFILE%\Videos\Trix
-  Library cap       off -- Trix never deletes a clip to save space
+  Library limit     off -- Trix never deletes a clip to save space
   GPU priority      low -- your game gets the GPU first
   PC sound          100  (0-200 -- above 100 amplifies)
   Microphone        100  (0-200 -- above 100 amplifies)
   Input device      Windows default
   Start with Windows  off
-  Arm when Trix starts  off
+  Be ready right after Windows starts  off
   Discord presence  on
 
 All of these are in Settings.
@@ -91,18 +112,19 @@ exists. It sends nothing about you -- no account, no identifier, no
 information about your clips or your PC.
 
 When there is one, a bar appears at the top of the window. Nothing is
-downloaded or installed until you click Update. Trix then replaces itself
-and restarts, keeping your settings and your clips.
+downloaded or installed until you click Update. Trix then stops recording
+for a few seconds, replaces itself and starts again, keeping your settings
+and your clips.
 
 To turn the check off:  Settings -> Updates -> Check for updates.
 
 Trix cannot update itself if you put it somewhere Windows protects, such as
 Program Files. It will say so and point you at the download page.
 
-If you ever update by unzipping into a *new* folder rather than letting Trix
+If you ever unzip a newer Trix 2 into a *new* folder rather than letting it
 update itself, check "Start with Windows" afterwards. Windows remembers the
-old folder, so it would go on starting the copy you replaced. Trix notices
-this and shows the setting as off; switching it back on points Windows here.
+old folder. Trix notices this and shows the setting as off; switching it
+back on points Windows here.
 
 
 SCREENSHOTS
@@ -114,15 +136,14 @@ the same time, so you can paste it straight into Discord or a chat window
 without going to find the file first.
 
 Trix has to be recording. The picture comes off the same live capture the
-clips come off, so with Trix stopped there is nothing to take a picture of,
-and the key says so rather than doing nothing. Press Start first.
+clips come off, so while Trix is paused there is nothing to take a picture
+of, and the key says so rather than doing nothing.
 
-The Screenshots tab shows everything you have taken. Click one to see it
-full size; copy, show in folder and delete are on the card.
+The Shots tab shows everything you have taken. Click one to see it large.
 
 A screenshot plays a different sound from a clip, so you can tell which key
 you hit without looking. Settings -> Trix has a switch for it, and the
-Screenshot hotkey is there too if something else on your PC already owns
+screenshot hotkey is there too if something else on your PC already owns
 Alt+F8.
 
 
@@ -141,41 +162,40 @@ moving or deleting the original later will not stop the sound.
 Reset puts Trix's own sound back. To turn the sound off entirely, use the
 Clip sound switch just above it.
 
-There is no volume slider. Use Windows' volume mixer to set how loud
-trix-daemon.exe is.
+There is no volume slider. Use Windows' volume mixer to set how loud Trix
+is.
 
 
 KNOWN LIMITS IN THIS RELEASE
 ----------------------------
 
-  * No installer yet. Unzip it where you want it; an MSI is planned. Trix
-    still updates itself in place, so you only download it by hand once.
+  * No installer yet. Unzip it where you want it. Trix updates itself in
+    place, so you only download it by hand once.
 
   * If Alt+F10 does nothing, something else already owns it -- the NVIDIA
-    overlay claims it on many machines. Settings -> Hotkey lets you pick
-    another combination, and the Test button there tells you whether Trix
-    actually received your key.
+    overlay claims it on many machines. Settings -> Trix -> Clip hotkey lets
+    you pick another combination, and the Test button beside it tells you
+    whether Trix actually received your key.
 
   * Trimming is fast mode only. The in point lands on the last keyframe at
     or before where you put it -- about a second's grain in clips Trix
     recorded, and possibly further back in an .mp4 from somewhere else.
     Frame-accurate trimming, for starting on an exact frame, is not in yet.
 
-  * Trix can only clip while the tray recorder is running, and opening the
-    app is what starts it. If you would rather have it ready at login
-    without opening the app, turn on "Start with Windows" in Settings --
-    that starts the tray recorder, not the window.
+  * Trix can only clip while it is running, and opening it is what starts
+    it. If you would rather have it ready at login, turn on "Start with
+    Windows" in Settings -> Trix. That starts the recorder, not the window.
 
-  * Messages from Trix -- a clip saved, an export finished, something
-    that went wrong -- are not drawn over a video playing fullscreen.
-    They clear themselves after a few seconds, so one raised while you
-    are fullscreen is missed rather than delayed.
+  * Messages from Trix -- an export finished, something that went wrong --
+    are not drawn over a video playing fullscreen. They clear themselves
+    after a few seconds, so one raised while you are fullscreen is missed
+    rather than delayed.
 
 
 LICENSE
 -------
 
 Trix is MIT licensed; the full text is in the source repository below.
-The icons come from Lucide, whose licence is at the end of this file.
+What it is built with, and under which licences, is at the end of this file.
 
 Source, issues and newer releases:  https://github.com/tnhnblgl/trix

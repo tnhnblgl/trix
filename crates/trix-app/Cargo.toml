@@ -4,20 +4,26 @@ version.workspace = true
 edition.workspace = true
 description = "Trix.exe: the window, and with --background the recorder"
 
+[[bin]]
+name = "Trix"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = { workspace = true }
+tracing = { workspace = true }
 trix-client = { path = "../trix-client" }
 trix-daemon = { path = "../trix-daemon" }
 trix-window = { path = "../trix-window" }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 # For examples/scaled.rs.
 [dev-dependencies]
-windows = { version = "0.62", features = [
-    "Win32_Foundation",
-    "Win32_System_Threading",
-    "Win32_UI_HiDpi",
-    "Win32_UI_WindowsAndMessaging",
-] }
+windows = { version = "0.62", features = ["Win32_UI_HiDpi"] }
 
 [build-dependencies]
 embed-resource = "3"

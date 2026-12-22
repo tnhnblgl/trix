@@ -21,6 +21,8 @@ mod views;
 mod windows_version;
 mod world;
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use futures::channel::mpsc;
@@ -39,11 +41,18 @@ use world::World;
 /// Opens the window and returns when it is closed, or at once if one is open
 /// already, which then comes to the front.
 ///
-/// `recorder` is what to start when no recorder is running.
-pub fn run(recorder: RecorderProgram) {
+/// `recorder` is what to start when no recorder is running. `opened` is called once
+/// somebody can see the window, on a thread of its own. If it could not be opened, that
+/// never happens, and the answer says why.
+pub fn run(
+    recorder: RecorderProgram,
+    opened: impl FnOnce() + Send + 'static,
+) -> Result<(), String> {
     let Some(instance) = Instance::claim() else {
-        return;
+        return Ok(());
     };
+    let trouble = Rc::new(RefCell::new(None));
+    let to_tell = Rc::clone(&trouble);
     gpui_platform::application().with_assets(Icons).run(move |cx: &mut App| {
         // Whoever pinned Trix to the taskbar keeps the pin, whatever the program
         // is called and wherever it lives.
@@ -61,7 +70,7 @@ pub fn run(recorder: RecorderProgram) {
             }),
             ..Default::default()
         };
-        let opened = cx.open_window(options, |window, cx| {
+        let opening = cx.open_window(options, |window, cx| {
             let (tell, told) = mpsc::unbounded();
             let supervisor = Supervisor::start_with(recorder, move |notice| {
                 // Nobody listens any more once the window has closed.
@@ -79,23 +88,33 @@ pub fn run(recorder: RecorderProgram) {
             cx.new(|cx| Shell::new(world, told, window, cx))
         });
         cx.spawn(async move |cx| {
-            let window = match opened.await {
-                Ok(opened) => opened.update(cx, |_, window, _| handle_of(window)).ok().flatten(),
-                Err(error) => {
-                    tracing::error!(%error, "the window did not open");
-                    None
-                }
+            let window = match opening.await {
+                Ok(opened) => match opened.update(cx, |_, window, _| handle_of(window)) {
+                    Ok(Some(window)) => Ok(window),
+                    _ => Err("it closed right away".to_string()),
+                },
+                Err(error) => Err(format!("{error:#}")),
             };
-            let Some(window) = window else {
-                cx.update(|cx| cx.quit());
-                return;
+            let window = match window {
+                Ok(window) => window,
+                Err(why) => {
+                    tracing::error!(%why, "the window did not open");
+                    *to_tell.borrow_mut() = Some(why);
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
             };
             opening::show(window);
             instance.show_on_request(window);
             cx.update(|cx| cx.on_window_closed(move |_, _| instance.window_closed()).detach());
+            if let Err(error) = std::thread::Builder::new().name("trix-opened".into()).spawn(opened)
+            {
+                tracing::warn!(%error, "nobody is told that the window is open");
+            }
         })
         .detach();
     });
+    trouble.take().map_or(Ok(()), Err)
 }
 
 /// What a click on the middle one of the three window buttons does. gpui can

@@ -1,27 +1,27 @@
-# Builds the release zip on a clean runner, from nothing but what is in this
-# repository, and drafts the GitHub release it belongs to.
+# Builds the files of a release on a clean runner, from nothing but what is in this
+# repository, and drafts the GitHub release they belong to.
 #
-# Where the tag comes from is unchanged: a draft release carries no tag, so
-# nothing exists publicly and nothing is tagged until the draft is published by
-# hand. This workflow never pushes a tag.
+# A draft carries no tag, so nothing exists publicly and nothing is tagged until it is
+# published by hand. This workflow never pushes a tag.
 #
-# The run comes apart in the middle for a reason that outlived its first cause.
-# A code-signing service will only certify binaries it can watch being built
-# from public source, which is why the build moved here; SignPath Foundation
-# turned the application down for now, wanting a more established project. The
-# seam is kept: signing rewrites the three .exe files, so it has to happen
-# between staging and packaging, and the gap is marked below.
+# The run comes apart in the middle so that the program can be signed there. SignPath
+# Foundation turned the application down for now, wanting a more established project.
 #
-# The gates are not reimplemented here. scripts\ship-zip.ps1 owns them, run in
-# its two halves, so CI and a hand-built zip are held to the same standard and
-# there is only one place to change it. It is run under `powershell` (5.1)
-# rather than the runner's default pwsh, because that is what it is run under
-# locally, and .NET Framework and .NET write zip entry names differently.
+# The checks are not repeated here. scripts\ship-zip.ps1 owns them, run in its two halves,
+# so that a zip built by hand is held to the same standard. It runs under `powershell`
+# (5.1) and not under the runner's pwsh, because that is what it is tried out with.
 
 name: Release zip
 
 on:
   workflow_dispatch:
+    inputs:
+      # Trix 1.x only knows a zip of its own kind. It goes once nobody uses 1.x any more:
+      # scripts\old-updates.ps1 says how many still do. Then make this `default: false`.
+      trix1:
+        description: Also attach the zip that Trix 1.x updates itself with
+        type: boolean
+        default: true
 
 # Write, because the last step creates a draft release. Nothing else in the
 # token's reach is needed.
@@ -31,7 +31,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    # The trix-ui link is fat LTO at codegen-units = 1, and a runner is slower
+    # The program is linked with fat LTO at codegen-units = 1, and a runner is slower
     # than the machine this normally runs on.
     timeout-minutes: 120
 
@@ -46,64 +46,48 @@ jobs:
           rustup toolchain install
           rustc --version
 
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: crates/trix-ui/web/package-lock.json
-
-      # ~/.cargo/bin carries cargo-tauri, so it is only compiled on a run whose
-      # key misses. The build directory is deliberately not cached: a release
-      # build's target\ is enormous, and caching it risks handing a release
-      # artifact stale object files.
+      # Only what is downloaded. A release build's target\ is enormous, and caching it
+      # risks handing a release stale object files.
       - name: Cache cargo
         uses: actions/cache@v6
         with:
           path: |
-            ~/.cargo/bin
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
 
-      - name: Install the tauri CLI
-        run: |
-          if (-not (Get-Command cargo-tauri -ErrorAction SilentlyContinue)) {
-            cargo install tauri-cli --version "^2" --locked
-          }
-
-      - name: Install frontend packages
-        working-directory: crates/trix-ui/web
-        run: npm ci
-
-      # Gates, both test suites, the release build, and the staging folder the
-      # zip is made of. Stops there.
       - name: Test, build and stage
         run: powershell -ExecutionPolicy Bypass -File scripts\ship-zip.ps1 -StageOnly -StageDir "${{ runner.temp }}\stage"
 
-      # SIGNING GOES HERE: submit ${{ runner.temp }}\stage\trix-v*-win-x64\*.exe
-      # to SignPath and write the signed files back over the staged ones.
+      # SIGNING GOES HERE: submit ${{ runner.temp }}\stage\Trix\Trix.exe to SignPath and
+      # write the signed file back over it. Both zips are made of that one.
 
       - name: Package
-        run: powershell -ExecutionPolicy Bypass -File scripts\ship-zip.ps1 -FromStage -StageDir "${{ runner.temp }}\stage" -OutDir "${{ runner.temp }}\out"
+        env:
+          TRIX1: ${{ inputs.trix1 }}
+        run: |
+          $options = @('-FromStage', '-StageDir', "${{ runner.temp }}\stage", '-OutDir', "${{ runner.temp }}\out")
+          if ($env:TRIX1 -ne 'true') { $options += '-WithoutTrix1' }
+          powershell -ExecutionPolicy Bypass -File scripts\ship-zip.ps1 @options
 
       # Kept alongside the release: an artifact survives a draft being deleted
       # and is what a failed publish falls back on.
-      - name: Upload the zip and its hash
+      - name: Upload the files
         uses: actions/upload-artifact@v7
         with:
-          name: trix-win-x64
+          name: trix-release
           path: ${{ runner.temp }}/out/*
           if-no-files-found: error
 
       # A draft, never a published release: publishing is what creates the tag,
-      # and that stays a decision made by a person. The version is read from the
-      # staging folder's release.json rather than typed here, so the tag cannot
-      # disagree with the binaries.
+      # and that stays a decision made by a person. The version comes out of the
+      # staging folder's release.json, so the tag cannot disagree with the program.
       - name: Draft the release
         env:
           GH_TOKEN: ${{ github.token }}
+          TRIX1: ${{ inputs.trix1 }}
         run: |
           # Explicit, because a native command's exit code is handled
           # differently across PowerShell versions, and this script reads
@@ -111,10 +95,12 @@ jobs:
           $ErrorActionPreference = 'Continue'
           $PSNativeCommandUseErrorActionPreference = $false
 
-          $manifest = Get-Content "${{ runner.temp }}\stage\release.json" -Raw | ConvertFrom-Json
-          $tag = "v$($manifest.version)"
-          $zip = "${{ runner.temp }}\out\$($manifest.name).zip"
-          $sums = "${{ runner.temp }}\out\SHA256SUMS.txt"
+          $version = (Get-Content "${{ runner.temp }}\stage\release.json" -Raw | ConvertFrom-Json).version
+          $tag = "v$version"
+          if ($version -match '-') {
+            Write-Host "::notice::Trix calls itself $version, so this was a trial. The files are attached to this run, and no release was drafted."
+            exit 0
+          }
 
           gh release view $tag 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
@@ -122,7 +108,14 @@ jobs:
             exit 1
           }
 
-          gh release create $tag --draft --title $tag --generate-notes --target $env:GITHUB_SHA $zip $sums
+          # Above the generated notes, because it is what most people come for. GitHub
+          # shows all files with the same weight, and one of them is for nobody to click.
+          $zip = "Trix-$version-Windows.zip"
+          $notes = "**Download [$zip](https://github.com/${{ github.repository }}/releases/download/$tag/$zip)**, unzip it and run Trix.exe."
+          if ($env:TRIX1 -eq 'true') { $notes += " The other zip is only there for Trix 1.x, which updates itself with it." }
+
+          $files = @(Get-ChildItem "${{ runner.temp }}\out" -File | ForEach-Object { $_.FullName })
+          gh release create $tag --draft --title $tag --generate-notes --notes $notes --target $env:GITHUB_SHA @files
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
-          Write-Host "::notice::Drafted $tag with the zip and SHA256SUMS.txt. The generated notes are a commit list -- rewrite them, then publish, which is what creates the tag."
+          Write-Host "::notice::Drafted $tag with $($files.Count) files. The generated notes are a commit list -- rewrite them, then publish, which is what creates the tag."

@@ -51,7 +51,7 @@ pub const RELEASES_URL: &str = concat!("https://github.com/", repo!(), "/release
 /// of a webview, and without this, anything with webview execution could
 /// name a `zip_url` and a matching `sums_url` in its own GitHub releases: the
 /// host allowlist passes, `verify::check` passes because the checksums file is
-/// theirs too, and `verify_payload_version` then *runs* the `trix.exe` inside.
+/// theirs too, and `verify_payload_version` then *runs* the `Trix.exe` inside.
 /// The trust anchor for this feature is this account's releases, and this is
 /// the constant that says so.
 pub const RELEASE_DOWNLOAD_PREFIX: &str =
@@ -64,7 +64,9 @@ pub const RELEASE_DOWNLOAD_PREFIX: &str =
 /// [`from_our_releases`] requires the sums URL to end in.
 const SUMS_NAME: &str = "SHA256SUMS.txt";
 
-/// The zip a release of `version` publishes.
+/// The zip a release of `version` publishes for new users and for this updater. The
+/// other one, `trix-v{version}-win-x64.zip`, is there for the updater of 1.x alone, and
+/// not for ever.
 ///
 /// One spelling, because three separate things key off it: the asset
 /// [`newer_release`] looks for, the final path segment the zip URL has to end
@@ -73,7 +75,7 @@ const SUMS_NAME: &str = "SHA256SUMS.txt";
 /// it out of a `version` that has not been through
 /// [`version_can_name_a_file`] first.
 fn zip_name(version: &str) -> String {
-    format!("trix-v{version}-win-x64.zip")
+    format!("Trix-{version}-Windows.zip")
 }
 
 /// GitHub rejects API requests that send no User-Agent.
@@ -219,7 +221,7 @@ impl Release {
 /// The last three go together. A final-segment rule is only worth anything
 /// while the end of the string is also the end of what gets fetched, and a
 /// query string or a fragment is exactly where that stops being true:
-/// `…/download/v0.3.0/trix-v0.3.0-win-x64.zip#/trix-v0.5.0-win-x64.zip` has no
+/// `…/download/v0.3.0/Trix-0.3.0-Windows.zip#/Trix-0.5.0-Windows.zip` has no
 /// `..`, no `%` and no `\`, starts with the prefix, ends in the name a 0.5.0
 /// release should carry — and fetches the 0.3.0 zip in front of the `#`.
 /// [`super::download::allowed`] already splits the host on `?` and `#` for the
@@ -309,7 +311,7 @@ mod tests {
             tag,
             &format!(
                 "{},{}",
-                asset("trix-v0.5.0-win-x64.zip", 3_400_000),
+                asset("Trix-0.5.0-Windows.zip", 3_400_000),
                 asset("SHA256SUMS.txt", 96)
             ),
         )
@@ -321,7 +323,7 @@ mod tests {
         let release = found.expect("0.5.0 is newer than 0.4.0");
         assert_eq!(release.version, "0.5.0", "the leading v is not part of the version");
         assert_eq!(release.size, 3_400_000);
-        assert!(release.zip_url.ends_with("trix-v0.5.0-win-x64.zip"));
+        assert!(release.zip_url.ends_with("Trix-0.5.0-Windows.zip"));
         assert!(release.sums_url.ends_with("SHA256SUMS.txt"));
     }
 
@@ -352,7 +354,7 @@ mod tests {
     fn a_release_whose_assets_are_still_uploading_is_not_an_update() {
         assert!(newer_release(&body("v0.5.0", ""), "0.4.0").expect("parses").is_none());
 
-        let zip_only = body("v0.5.0", &asset("trix-v0.5.0-win-x64.zip", 3_400_000));
+        let zip_only = body("v0.5.0", &asset("Trix-0.5.0-Windows.zip", 3_400_000));
         assert!(
             newer_release(&zip_only, "0.4.0").expect("parses").is_none(),
             "a zip with no SHA256SUMS.txt cannot be verified, so it is not offered"
@@ -366,7 +368,7 @@ mod tests {
     fn an_asset_named_for_a_different_version_is_refused() {
         let wrong = body(
             "v0.5.0",
-            &format!("{},{}", asset("trix-v0.4.9-win-x64.zip", 10), asset("SHA256SUMS.txt", 96)),
+            &format!("{},{}", asset("Trix-0.4.9-Windows.zip", 10), asset("SHA256SUMS.txt", 96)),
         );
         assert!(newer_release(&wrong, "0.4.0").expect("parses").is_none());
     }
@@ -416,7 +418,7 @@ mod tests {
             release
                 .asset_to_install("0.4.0")
                 .expect("a release built from this repository's feed must pass"),
-            "trix-v0.5.0-win-x64.zip",
+            "Trix-0.5.0-Windows.zip",
             "and it must hand back the filename the download, the checksum and the URL all key off"
         );
     }
@@ -470,8 +472,8 @@ mod tests {
     #[test]
     fn a_release_hosted_by_another_account_or_repository_is_refused() {
         for url in [
-            "https://github.com/attacker/trix/releases/download/v0.5.0/trix-v0.5.0-win-x64.zip",
-            "https://github.com/tnhnblgl/notes/releases/download/v0.5.0/trix-v0.5.0-win-x64.zip",
+            "https://github.com/attacker/trix/releases/download/v0.5.0/Trix-0.5.0-Windows.zip",
+            "https://github.com/tnhnblgl/notes/releases/download/v0.5.0/Trix-0.5.0-Windows.zip",
         ] {
             let error = release_with(url, url)
                 .asset_to_install("0.4.0")
@@ -515,11 +517,11 @@ mod tests {
     /// because the host really is `github.com` — so if the origin decodes
     /// before it normalises, this fetches an attacker's release, verifies it
     /// against the `SHA256SUMS.txt` they supplied beside it, and runs the
-    /// `trix.exe` inside. Blacklisting spellings is what this test exists to
+    /// `Trix.exe` inside. Blacklisting spellings is what this test exists to
     /// stop anyone going back to.
     #[test]
     fn a_percent_encoded_traversal_is_refused() {
-        const ENCODED: &str = "https://github.com/tnhnblgl/trix/releases/download/%2e%2e/%2e%2e/attacker/trix/releases/download/v0.5.0/trix-v0.5.0-win-x64.zip";
+        const ENCODED: &str = "https://github.com/tnhnblgl/trix/releases/download/%2e%2e/%2e%2e/attacker/trix/releases/download/v0.5.0/Trix-0.5.0-Windows.zip";
         assert!(
             !ENCODED.contains(".."),
             "the premise: the literal `..` rule sees nothing wrong with this URL"
@@ -541,9 +543,9 @@ mod tests {
     #[test]
     fn a_url_containing_a_backslash_is_refused() {
         const BACKSLASH: &str =
-            r"https://github.com/tnhnblgl/trix/releases/download/v0.5.0\x/trix-v0.5.0-win-x64.zip";
+            r"https://github.com/tnhnblgl/trix/releases/download/v0.5.0\x/Trix-0.5.0-Windows.zip";
         assert!(!BACKSLASH.contains("..") && !BACKSLASH.contains('%'), "the premise");
-        assert!(!from_our_releases(BACKSLASH, "trix-v0.5.0-win-x64.zip"));
+        assert!(!from_our_releases(BACKSLASH, "Trix-0.5.0-Windows.zip"));
     }
 
     /// The final-segment rule: a URL that resolves somewhere else has to name
@@ -556,14 +558,14 @@ mod tests {
     #[test]
     fn a_url_whose_last_segment_is_not_the_file_it_should_be_is_refused() {
         let wrong_zip =
-            release_with(&ours("0.5.0", "trix-v0.4.0-win-x64.zip"), &ours("0.5.0", SUMS_NAME));
+            release_with(&ours("0.5.0", "Trix-0.4.0-Windows.zip"), &ours("0.5.0", SUMS_NAME));
         let error = wrong_zip.asset_to_install("0.4.0").expect_err("a zip URL naming another file");
-        assert!(error.contains("trix-v0.4.0-win-x64.zip"), "{error}");
+        assert!(error.contains("Trix-0.4.0-Windows.zip"), "{error}");
 
         // The checksums half, which is the worse one to get wrong: the sums
         // file is what the zip is measured against.
         let wrong_sums = release_with(
-            &ours("0.5.0", "trix-v0.5.0-win-x64.zip"),
+            &ours("0.5.0", "Trix-0.5.0-Windows.zip"),
             &ours("0.5.0", "not-the-checksums.txt"),
         );
         let error =
@@ -579,10 +581,10 @@ mod tests {
     /// below are genuine releases of this repository up to the separator.
     #[test]
     fn a_url_that_names_one_asset_and_fetches_another_is_refused() {
-        const NAMED: &str = "trix-v0.5.0-win-x64.zip";
+        const NAMED: &str = "Trix-0.5.0-Windows.zip";
         for url in [
-            "https://github.com/tnhnblgl/trix/releases/download/v0.3.0/trix-v0.3.0-win-x64.zip#/trix-v0.5.0-win-x64.zip",
-            "https://github.com/tnhnblgl/trix/releases/download/v0.3.0/trix-v0.3.0-win-x64.zip?x=/trix-v0.5.0-win-x64.zip",
+            "https://github.com/tnhnblgl/trix/releases/download/v0.3.0/Trix-0.3.0-Windows.zip#/Trix-0.5.0-Windows.zip",
+            "https://github.com/tnhnblgl/trix/releases/download/v0.3.0/Trix-0.3.0-Windows.zip?x=/Trix-0.5.0-Windows.zip",
         ] {
             assert!(
                 !url.contains("..") && !url.contains('%') && !url.contains('\\'),
@@ -605,7 +607,7 @@ mod tests {
     #[test]
     fn the_checksums_url_is_checked_as_well_as_the_zip() {
         const OURS: &str =
-            "https://github.com/tnhnblgl/trix/releases/download/v0.5.0/trix-v0.5.0-win-x64.zip";
+            "https://github.com/tnhnblgl/trix/releases/download/v0.5.0/Trix-0.5.0-Windows.zip";
         const OUR_SUMS: &str =
             "https://github.com/tnhnblgl/trix/releases/download/v0.5.0/SHA256SUMS.txt";
         const THEIRS: &str =

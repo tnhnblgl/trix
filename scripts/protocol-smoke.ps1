@@ -28,7 +28,7 @@
     also the window.
 
 .PARAMETER TrixPath
-    Path to trix.exe. Defaults to target\release\trix.exe next to this
+    Path to trix-cli.exe. Defaults to target\release\trix-cli.exe next to this
     script's repo root.
 #>
 param(
@@ -47,7 +47,7 @@ if ([string]::IsNullOrEmpty($DaemonPath)) {
     $DaemonPath = Join-Path $RepoRoot 'target\release\trix-daemon.exe'
 }
 if ([string]::IsNullOrEmpty($TrixPath)) {
-    $TrixPath = Join-Path $RepoRoot 'target\release\trix.exe'
+    $TrixPath = Join-Path $RepoRoot 'target\release\trix-cli.exe'
 }
 $DaemonName = [System.IO.Path]::GetFileNameWithoutExtension($DaemonPath)
 
@@ -474,7 +474,7 @@ try {
     # Step 10 below ("replay exits 0 once the daemon has disarmed") was for a
     # long time the ONLY check anywhere for the coupling that `Armed { engine,
     # _slot }` and the drop ordering in state.rs::disarm exist to provide -- and
-    # on its own it could not fail. `trix.exe replay --exit-after 3` exits 0
+    # on its own it could not fail. `trix-cli.exe replay --exit-after 3` exits 0
     # whether or not the daemon ever held the single-instance mutex, so ripping
     # `_slot` out of `Armed` entirely left the gate fully green. That is a
     # paraphrase of the coupling, not the coupling.
@@ -504,7 +504,7 @@ try {
         $ErrorActionPreference = 'Stop'
     }
     $blocked | ForEach-Object { Write-Host "  | $_" }
-    Confirm-Check "trix.exe replay is refused while the daemon is armed" `
+    Confirm-Check "trix-cli.exe replay is refused while the daemon is armed" `
         (($blockedExit -ne 0) -and ("$blocked" -match 'already running')) `
         "exit=$blockedExit output=$blocked"
 
@@ -520,9 +520,9 @@ try {
     # Step 10 -- the single-instance slot must be free again. Meaningful only
     # because Step 8 proved it was held a moment ago: on its own this is an
     # exit-0 that would also hold for a daemon that never took the slot at all.
-    Write-Host "[10/11] Confirming the single-instance slot is free again (trix.exe replay --exit-after 3)..."
+    Write-Host "[10/11] Confirming the single-instance slot is free again (trix-cli.exe replay --exit-after 3)..."
     # With a config of its own and another hotkey, like in daemon-smoke.ps1: the
-    # daemon holds the clip hotkey for as long as it runs, and `trix replay`
+    # daemon holds the clip hotkey for as long as it runs, and `trix-cli replay`
     # gives up when it cannot have its hotkey.
     $cliAppData = Join-Path $env:TEMP "trix-protocol-smoke-cli-$PID"
     New-Item -ItemType Directory -Force (Join-Path $cliAppData 'trix') | Out-Null
@@ -538,7 +538,7 @@ try {
         Remove-Item -Recurse -Force $cliAppData -ErrorAction SilentlyContinue
     }
     $replayOutput | ForEach-Object { Write-Host "  | $_" }
-    Confirm-Check "trix.exe replay --exit-after 3 exits 0 now that the daemon has disarmed" `
+    Confirm-Check "trix-cli.exe replay --exit-after 3 exits 0 now that the daemon has disarmed" `
         ($replayExit -eq 0) "exit code=$replayExit"
 
     # Step 11 -- a recorder that leaves on purpose says so first. Without that

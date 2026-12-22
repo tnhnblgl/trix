@@ -482,10 +482,14 @@ mod tests {
             .nth(1)
             .and_then(|rest| rest.split('"').next())
             .expect("a tag_name in the feed");
-        let url = format!(
-            "{}{tag}/trix-{tag}-win-x64.zip",
-            crate::update::check::RELEASE_DOWNLOAD_PREFIX
-        );
+        // The name 2.x looks for, and the one every release before that has.
+        let version = tag.trim_start_matches('v');
+        let zip = if version.starts_with("1.") {
+            format!("trix-v{version}-win-x64.zip")
+        } else {
+            format!("Trix-{version}-Windows.zip")
+        };
+        let url = format!("{}{tag}/{zip}", crate::update::check::RELEASE_DOWNLOAD_PREFIX);
 
         let mut response = get(&url).expect("the release zip should be reachable");
         assert!(response.status().is_success(), "{url} answered {}", response.status());

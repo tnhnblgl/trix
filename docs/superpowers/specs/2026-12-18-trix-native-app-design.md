@@ -133,7 +133,7 @@ Single Cargo workspace on Rust 1.100.1, pinned with a root `rust-toolchain.toml`
   - `model`: state and rules in plain Rust, no gpui. Ported from `web/src/lib/*.ts` and `state.svelte.ts` (932 lines) with their tests: trim range and snapping, grid navigation, settings fields and validation, hotkeys, volume, audio input, capabilities, clips, shots, day grouping (new), RAM estimate (new), size and time text, and which key does what on which screen.
   - `views`: gpui screens and controls. The page of a clip has two halves: `views/clips` owns the library and draws the list, the head row and the details panel; `views/stage` owns the video with its controls, also in fullscreen. Own small set of controls (button, icon button, toggle, stepper, select, slider, menu, dialog, keycap input, text field). No `gpui-component`. The text field starts from gpui 0.3's `examples/input.rs` (IME, selection, clipboard).
   - `video`: Media Foundation playback (§7).
-- **`trix-app` (new program, `Trix.exe`)** — thin: chooses the role, answers `--version` and `restart-ui`, migrates from 1.x (§9). The only crate that links both halves. Windows sees no difference between `Trix.exe` and the CLI's `trix.exe`, so cargo builds it as `trix-app.exe` and `scripts/build-app.ps1` copies it to `target\app\Trix.exe`; step 7 gives the CLI another name.
+- **`trix-app` (new program, `Trix.exe`)** — thin: chooses the role, answers `--version` and `restart-ui`, migrates from 1.x (§9). The only crate that links both halves. Windows sees no difference between `Trix.exe` and `trix.exe`, so the CLI is called `trix-cli.exe` since step 7. Which part of Trix a start is, is decided by `role.rs`; what 1.x leaves behind goes in `leftovers.rs`.
 - gpui 0.3 from crates.io, with `[patch.crates-io] gpui_platform_windows` in the root `Cargo.toml` pointing at our patched copy (moved from `spike/native-ui/patches/`). Our changes were merged upstream on 2026-12-18 (zed-industries/gpui#757, `b2d67705`); crates.io was still at 0.3.0 that day. On 2026-12-19 there was still no newer release, so the copy stays in `vendor/`; use the first gpui release that contains our changes instead. The copy also got one of the two fixes a gpui maintainer added while merging: a failed `RedrawWindow` keeps its request (`registry.rs`). The other, for a frame request that arrives while the app is busy, is not needed here: gpui asks for a frame for every window that still needs one after each update, so a skipped one is made up for (checked with `frame_probe`, mode `reenter`). Keep its LICENSE-APACHE and mark changed files (Apache-2.0 §4).
 - gpui shows a window before drawing it, and before a screen reader can ask what it contains. One that asks in that moment is told "nothing" and does not ask again. So the window is opened hidden and shown by `trix-window/src/opening.rs` once it is complete. `activate_window()` is never used: it presses a made-up Alt key.
 - Update `THIRD-PARTY-NOTICES.txt` for gpui's dependencies.
@@ -240,11 +240,13 @@ Facts from the 1.x updater's code, which runs on users' PCs and cannot be change
 - It refuses while recording ("Stop recording before updating Trix.").
 - It renames the three programs to `.old`, moves the new ones in, starts `trix-daemon.exe` if the recorder was running, then runs `trix.exe restart-ui --wait-pid {pid}` and exits.
 
+The code is the same in every version from 0.5.3 to 1.6.1; before 1.4.0 it also copies a LICENSE. Older ones cannot update themselves.
+
 So every 2.x release has two zips:
 1. For new downloads and for 2.x's own updater: `Trix-{version}-Windows.zip` with `Trix.exe` and `README.txt` only.
-2. The bridge zip, named and shaped exactly like 1.6's: `trix.exe` is the new app; `trix-daemon.exe` and `trix-ui.exe` are copies of it, about 16 MB in all (estimate). Copies rather than small helper programs, so that there is one file for Defender to know. The release notes say this zip is for automatic updates. Someone who downloads it by hand still gets a working Trix.
+2. The bridge zip, named and shaped exactly like 1.6's: `trix.exe` is the new app; `trix-daemon.exe` and `trix-ui.exe` are copies of it, 18 MB in all (the first one: 6 MB). Copies rather than small helper programs, so that there is one file for Defender to know. The release notes say this zip is for automatic updates. Someone who downloads it by hand still gets a working Trix.
 
-The bridge zip ships with every 2.x release; without it, 1.x users who update later are never told. CI builds both zips.
+The bridge zip ships with every 2.x release for as long as anybody comes from 1.x; without it, 1.x users who update later are never told. The user decides when it goes (2026-12-22). Then a box in the workflow is unticked, and nothing else changes: 2.x never looks at that zip. GitHub counts its downloads, and `scripts/old-updates.ps1` shows them. CI builds both zips.
 
 `Trix.exe` behaviour by file name and arguments:
 - as `trix-daemon.exe`: start `Trix.exe --background` beside it and exit;
@@ -253,15 +255,19 @@ The bridge zip ships with every 2.x release; without it, 1.x users who update la
 - `restart-ui --wait-pid N`: wait for N to exit (bounded wait, as today), migrate, then open the window.
 
 **Migration, on first start, in this order:**
-1. If "Start with Windows" points at `trix-daemon.exe` in this folder, point it at `Trix.exe --background`.
+1. If "Start with Windows" points at a `trix-daemon.exe`, in whatever folder, point it at `Trix.exe --background`. (Changed 2026-12-22, it was "in this folder": a zip of 1.x unpacks into a folder with the version in its name, so whoever updates by hand has a new folder, and Windows would go on starting the old recorder.)
 2. Ask a running 1.x recorder to shut down and start our own (§3).
-3. If `trix-ui.exe` in this folder is older than 2.0, replace it with a copy of `Trix.exe`. This covers people who unzip 2.0 over their old folder by hand. It stays, so old shortcuts and taskbar pins still open Trix.
+3. If `trix-ui.exe` in this folder is of 1.x, replace it with a copy of `Trix.exe`. This covers people who unzip 2.0 over their old folder by hand. It stays, so old shortcuts and taskbar pins still open Trix.
 4. Delete `trix-daemon.exe`, the `.old` files and the staging folder.
 5. Delete the old window's browser data, `%LOCALAPPDATA%\dev.trix.desktop\EBWebView` (99 MB on this machine), and its parent folder if it is then empty.
 
-A step that fails is logged and tried again on the next start; it never stops Trix from opening. Clips, sidecars and `config.toml` stay where they are.
+All of this happens five seconds after the window came up, and not before (step 2 is the window's own and comes first). 2.0 draws its window in another way than 1.x, and if that fails on somebody's computer, the version they had must still be in the folder. A window that cannot open says so in a message box and names those files.
+
+A step that fails is logged and tried again on the next start; it never stops Trix from opening. Nothing is cleared away while an update is being installed: both use the same folder. Clips, sidecars and `config.toml` stay where they are.
 
 2.x's own updater swaps one file and stops recording itself for a few seconds after the user presses Update, then Trix is ready again. Asking the user to stop recording first would block every update now that Trix is always ready.
+
+**Rehearsal:** `scripts/update-rehearsal.ps1` runs the updater of 1.6.1 and of 1.3.0, taken out of git with nothing changed but the address, against a server on the same computer that answers like GitHub. All of it passed on 2026-12-22, a failed update and unzipping by hand included.
 
 **Release gate:** rehearse the whole 1.6.1 → 2.0 update with the 1.6.1 update code, changed only to point at a temporary GitHub repository the user creates. Also rehearse an older 1.x version, a failed and rolled-back update, and unzipping by hand over an old folder.
 
@@ -315,6 +321,10 @@ Then per-game settings and uploads, each with its own spec. The Tauri UI, its No
 ## 13. Release checklist
 
 - Submit every release's `Trix.exe` to Microsoft for false-positive review (the user does this; a Microsoft account is needed). Reason: on 2026-11-18 Defender quarantined `trix-ui.exe` on the user's machine as `Trojan:Win32/Bearfoos.A!ml`, and Trix is unsigned (SignPath declined). With one exe, a quarantine removes the whole app.
+- The version: `2.0.0-dev` becomes `2.0.0` in `Cargo.toml`. Delete `trix-ui` in the same commit (§12), and the `daemon-smoke`, `protocol-smoke` and `arm-cycle-leak` gates get `Trix.exe --background` instead of `trix-daemon.exe`.
+- `scripts/window-gates.ps1`: everything that needs the screen. Then once more the update from 1.6.1, by hand and through GitHub, from a temporary repository (§9).
+- A trial of the workflow on the branch before that: with `-dev` in the version it does everything but draft the release.
+- `docs/ship/README.txt` is written for 2.0 (2026-12-22). Check its "about a quarter of the memory" against the last measurement, and add per-game settings and uploads.
 - Decide about code signing before 2.0. Not part of this design; it is the user's decision and may cost money.
 - README: no more "run `trix-ui.exe`", new size (estimate 12 MB for the single exe; today the three programs are 8.7 MB), new measurements.
 - Both zips, `SHA256SUMS.txt` covering both, version info and icon in the exe.
