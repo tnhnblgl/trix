@@ -6,6 +6,8 @@
 //! keyframe flags) out. Enumeration is pinned to the capture adapter's LUID
 //! so hybrid-GPU machines encode where the frames already live.
 
+use std::time::{Duration, Instant};
+
 use anyhow::{Context as _, Result, anyhow, bail};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
@@ -16,20 +18,18 @@ use windows::Win32::Media::MediaFoundation::{
     MF_LOW_LATENCY, MF_MT_MPEG_SEQUENCE_HEADER, MF_TRANSFORM_ASYNC_UNLOCK, MFCreateAttributes,
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateSample, MFMediaType_Video,
     MFSampleExtension_CleanPoint, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnum2, MFVideoFormat_H264,
-    MFVideoFormat_NV12,
+    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MFTEnum2, MFVideoFormat_H264, MFVideoFormat_NV12,
 };
 use windows::core::Interface;
 
 use crate::blocked::Blocked;
 use crate::encode::mf::{
-    RecorderSettings, allocated_string, apply_rate_control, set_codec_u32, video_type,
+    RecorderSettings, apply_rate_control, mft_name, set_codec_u32, video_type,
 };
-use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVEncMPVGOPSize, ICodecAPI, MFT_FRIENDLY_NAME_Attribute,
-};
+use windows::Win32::Media::MediaFoundation::{CODECAPI_AVEncMPVGOPSize, ICodecAPI};
 
 /// Keyframe interval for the replay encoder, in frames — one second's worth.
 ///
@@ -53,12 +53,9 @@ pub struct EncodedPacket {
 }
 
 pub struct H264Encoder {
-    transform: IMFTransform,
+    // Before `mft`, whose end has to be the encoder's last reference.
     events: IMFMediaEventGenerator,
-    /// The activate that created `transform`, kept solely so [`Drop`] can call
-    /// `ShutdownObject` on it. See the `Drop` impl for why releasing the
-    /// transform is not enough.
-    activate: IMFActivate,
+    mft: Mft,
     /// NeedInput credits granted by the MFT that we haven't spent yet.
     input_credits: u32,
     /// The MFT's friendly name, e.g. "Intel® Quick Sync Video H.264 Encoder MFT".
@@ -69,6 +66,38 @@ pub struct H264Encoder {
 }
 
 impl Drop for H264Encoder {
+    /// Never shut it down with pictures inside. NVIDIA's encoder finishes them
+    /// on a thread of its own, which does not keep the encoder alive: when that
+    /// thread came back the encoder was gone, and the recorder crashed. It
+    /// happened about once in a hundred times that recording was stopped a
+    /// moment after it had begun. Telling the encoder to drain or to flush does
+    /// not help, because it answers before that thread is done.
+    fn drop(&mut self) {
+        if !self.finish() {
+            tracing::warn!(
+                pictures = self.frames_in.saturating_sub(self.packets_out),
+                "the encoder is shut down with pictures still inside"
+            );
+        }
+    }
+}
+
+/// How long the pictures inside an encoder may take to come out at its end.
+/// They need a few milliseconds; only a GPU that hangs needs more than this.
+const LONGEST_FINISH: Duration = Duration::from_millis(500);
+
+/// After this long it is told that no more pictures will come, for an encoder
+/// that keeps the last ones back until then.
+const PATIENCE: Duration = Duration::from_millis(100);
+
+/// The transform of a hardware encoder, and what made it.
+struct Mft {
+    transform: IMFTransform,
+    /// Kept solely for `ShutdownObject`.
+    activate: IMFActivate,
+}
+
+impl Drop for Mft {
     /// `IMFActivate::ActivateObject` must be paired with `ShutdownObject`.
     /// Dropping the `IMFTransform` only releases *our* reference: a hardware
     /// MFT keeps its D3D device reference, its async work queue and its driver
@@ -81,6 +110,9 @@ impl Drop for H264Encoder {
         if let Err(e) = unsafe { self.activate.ShutdownObject() } {
             tracing::warn!("encoder MFT ShutdownObject failed: {e}");
         }
+        // The thread that announced the last picture may still be on its way
+        // out of the encoder, and the last reference goes after this.
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -97,7 +129,9 @@ impl H264Encoder {
     ) -> Result<Self> {
         crate::encode::mf::ensure_mf_started()?;
         unsafe {
-            let (transform, activate, name) = activate_hardware_encoder(device)?;
+            // From here on every way out shuts it down, a failed start too.
+            let (mft, name) = activate_hardware_encoder(device)?;
+            let transform = &mft.transform;
 
             // Async MFTs refuse ProcessInput/Output until unlocked.
             let attrs = transform.GetAttributes().context("MFT attributes")?;
@@ -118,7 +152,7 @@ impl H264Encoder {
             // Force the rate-control mode + bitrate ceiling now, before
             // streaming — the media-type hint alone lets AMF overshoot ~4×,
             // which would also blow the replay ring's RAM budget.
-            apply_rate_control(&transform, settings);
+            apply_rate_control(transform, settings);
 
             // Pin the GOP to one second of frames (spec §6.3). Two things
             // depend on it: fast-mode trim snaps the in/out handles to
@@ -158,15 +192,7 @@ impl H264Encoder {
             let events: IMFMediaEventGenerator =
                 transform.cast().context("encoder MFT is not async")?;
 
-            Ok(Self {
-                transform,
-                events,
-                activate,
-                input_credits: 0,
-                name,
-                frames_in: 0,
-                packets_out: 0,
-            })
+            Ok(Self { events, mft, input_credits: 0, name, frames_in: 0, packets_out: 0 })
         }
     }
 
@@ -209,17 +235,38 @@ impl H264Encoder {
             sample.AddBuffer(&buffer)?;
             sample.SetSampleTime(pts_100ns)?;
             sample.SetSampleDuration(dur_100ns)?;
-            self.transform.ProcessInput(0, &sample, 0).context("encoder ProcessInput")?;
+            self.mft.transform.ProcessInput(0, &sample, 0).context("encoder ProcessInput")?;
         }
         self.input_credits = self.input_credits.saturating_sub(1);
         self.frames_in += 1;
         Ok(())
     }
 
+    /// Waits until every picture that went in has come out, and says whether
+    /// they all did. Nobody gets them any more.
+    fn finish(&mut self) -> bool {
+        let began = Instant::now();
+        let mut told = false;
+        while self.packets_out < self.frames_in {
+            // An encoder that reports an error gets the time to end its work
+            // as well.
+            let _ = self.pump(&mut |_| {});
+            if began.elapsed() > LONGEST_FINISH {
+                return false;
+            }
+            if !told && began.elapsed() > PATIENCE {
+                told = true;
+                let _ = unsafe { self.mft.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) };
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
     fn drain_one(&mut self) -> Result<Option<EncodedPacket>> {
         let mut buffers = [MFT_OUTPUT_DATA_BUFFER::default()];
         let mut status = 0u32;
-        let result = unsafe { self.transform.ProcessOutput(0, &mut buffers, &mut status) };
+        let result = unsafe { self.mft.transform.ProcessOutput(0, &mut buffers, &mut status) };
         let [buffer] = &mut buffers;
         let sample = unsafe { std::mem::ManuallyDrop::take(&mut buffer.pSample) };
         let events = unsafe { std::mem::ManuallyDrop::take(&mut buffer.pEvents) };
@@ -237,8 +284,8 @@ impl H264Encoder {
                 // sequence header). Accept it; the pending output will be
                 // re-announced with a fresh METransformHaveOutput event.
                 unsafe {
-                    let new_type = self.transform.GetOutputAvailableType(0, 0)?;
-                    self.transform.SetOutputType(0, &new_type, 0)?;
+                    let new_type = self.mft.transform.GetOutputAvailableType(0, 0)?;
+                    self.mft.transform.SetOutputType(0, &new_type, 0)?;
                 }
                 Ok(None)
             }
@@ -252,7 +299,7 @@ impl H264Encoder {
     /// for SPS/PPS if the MFT didn't publish the header on the type.
     pub fn mux_input_type(&self, first_keyframe: Option<&[u8]>) -> Result<IMFMediaType> {
         unsafe {
-            let current = self.transform.GetOutputCurrentType(0).context("output type")?;
+            let current = self.mft.transform.GetOutputCurrentType(0).context("output type")?;
             let copy = MFCreateMediaType()?;
             current.CopyAllItems(&copy).context("CopyAllItems")?;
             if copy.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER).unwrap_or(0) == 0 {
@@ -331,9 +378,8 @@ fn extract_sps_pps(au: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// Returns the transform *and* the activate that produced it — the caller owns
-/// both, because shutting the MFT down requires the activate, not the transform.
-fn activate_hardware_encoder(device: &ID3D11Device) -> Result<(IMFTransform, IMFActivate, String)> {
+/// The hardware encoder of the GPU that `device` belongs to, and its name.
+fn activate_hardware_encoder(device: &ID3D11Device) -> Result<(Mft, String)> {
     unsafe {
         // Pin enumeration to the capture adapter so hybrid-GPU machines
         // encode on the GPU that already holds the frames (no PCIe copies).
@@ -388,18 +434,27 @@ fn activate_hardware_encoder(device: &ID3D11Device) -> Result<(IMFTransform, IMF
         windows::Win32::System::Com::CoTaskMemFree(Some(activates as *const _));
         let activate = chosen.ok_or_else(|| anyhow!("null encoder activate"))?;
 
-        let name =
-            allocated_string(&activate.cast::<IMFAttributes>()?, &MFT_FRIENDLY_NAME_Attribute)
-                .unwrap_or_else(|| "<unnamed>".into());
+        let name = mft_name(&activate).unwrap_or_else(|| "<unnamed>".into());
         tracing::info!(encoder = %name, "hardware H.264 MFT activated");
 
         let transform = activate.ActivateObject::<IMFTransform>().context("ActivateObject")?;
-        Ok((transform, activate, name))
+        Ok((Mft { transform, activate }, name))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_RENDER_TARGET, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_DEFAULT, D3D11CreateDevice,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+
     use super::*;
 
     /// The keyframe interval must track the configured frame rate, because it
@@ -426,6 +481,53 @@ mod tests {
         assert_eq!(gop_size(0), 1);
     }
 
+    const SETTINGS: RecorderSettings = RecorderSettings {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        bitrate_bps: 20_000_000,
+        max_bitrate_bps: 30_000_000,
+        rate_control: crate::config::RateControl::PeakVbr,
+        with_audio: false,
+    };
+
+    /// A device on every GPU of this computer that has a hardware encoder.
+    fn gpus() -> Vec<(String, ID3D11Device)> {
+        crate::encode::mf::ensure_mf_started().expect("MFStartup");
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.expect("DXGI factory");
+        let adapters = (0..).map_while(|n| unsafe { factory.EnumAdapters1(n) }.ok());
+        let found: Vec<_> = adapters
+            .filter_map(|adapter| {
+                let mut device = None;
+                unsafe {
+                    D3D11CreateDevice(
+                        &adapter,
+                        D3D_DRIVER_TYPE_UNKNOWN,
+                        HMODULE::default(),
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                        None,
+                        D3D11_SDK_VERSION,
+                        Some(&mut device),
+                        None,
+                        None,
+                    )
+                }
+                .ok()?;
+                let device = device?;
+                let (_mft, encoder) = activate_hardware_encoder(&device).ok()?;
+                Some((encoder, device))
+            })
+            .collect();
+        assert!(!found.is_empty(), "this test needs a hardware encoder");
+        found
+    }
+
+    fn handles() -> u32 {
+        let mut n = 0u32;
+        unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut n) }.expect("handle count");
+        n
+    }
+
     /// Attribution probe for the per-cycle handle leak, not an assertion about
     /// behaviour: it activates and shuts down the hardware MFT with *nothing*
     /// else attached — no D3D manager, no media types, no streaming messages,
@@ -437,56 +539,71 @@ mod tests {
     #[test]
     #[ignore = "needs a real encoder; run with --ignored"]
     fn bare_mft_activation_cycles() {
-        use windows::Win32::Foundation::HMODULE;
-        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
-        use windows::Win32::Graphics::Direct3D11::{
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
-        };
-        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
-
-        crate::encode::mf::ensure_mf_started().expect("MFStartup");
-        let mut device: Option<ID3D11Device> = None;
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                None,
-            )
+        for (name, device) in gpus() {
+            let mut samples = Vec::new();
+            for _ in 0..8 {
+                drop(activate_hardware_encoder(&device).expect("hardware encoder"));
+                std::thread::sleep(Duration::from_millis(500));
+                samples.push(handles());
+            }
+            println!("\n[bare MFT activation: {name}]");
+            for (i, n) in samples.iter().enumerate() {
+                println!("  after cycle {:<2} handles {n}", i + 1);
+            }
+            let span = (samples.len() - 1) as f64;
+            println!(
+                "  bare activation slope: {:.2} handles/cycle (excluding the first)",
+                (f64::from(samples[samples.len() - 1]) - f64::from(samples[0])) / span
+            );
         }
-        .expect("D3D11 device");
-        let device = device.expect("D3D11 device");
+    }
 
-        let handles = || {
-            let mut n = 0u32;
-            unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut n) }.expect("handle count");
-            n
-        };
+    /// Lets go of encoders that still have pictures inside, the way a pause a
+    /// moment after recording began does. What it guards against ends the
+    /// whole test program, not this test: see `H264Encoder`'s `Drop`.
+    ///
+    /// `TRIX_ENCODERS` says how many. Without the wait in `Drop` the first
+    /// fifty were always enough.
+    #[test]
+    #[ignore = "needs a real encoder; run with --ignored"]
+    fn an_encoder_can_be_let_go_at_any_moment() {
+        let encoders = std::env::var("TRIX_ENCODERS").ok().and_then(|n| n.parse().ok());
+        for (name, device) in gpus() {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: SETTINGS.width,
+                Height: SETTINGS.height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            };
+            let mut picture = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut picture)) }.expect("picture");
+            let picture = picture.expect("picture");
 
-        let mut samples = Vec::new();
-        for _ in 0..8 {
-            let (transform, activate, _name) =
-                activate_hardware_encoder(&device).expect("hardware encoder");
-            // The teardown H264Encoder::drop performs, and nothing more.
-            unsafe { activate.ShutdownObject() }.expect("ShutdownObject");
-            drop(transform);
-            drop(activate);
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            samples.push(handles());
+            let mut longest = Duration::ZERO;
+            for n in 0..encoders.unwrap_or(300u64) {
+                let manager = crate::encode::mf::create_device_manager(&device).expect("manager");
+                let mut encoder = H264Encoder::new(&device, &manager, &SETTINGS).expect("encoder");
+                while encoder.frames_in < n % 13 {
+                    encoder.pump(&mut |_| {}).expect("pump");
+                    if encoder.ready_for_input() {
+                        let pts = encoder.frames_in as i64 * 166_667;
+                        encoder.encode(&picture, pts, 166_667).expect("encode");
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+                std::thread::sleep(Duration::from_micros(n * 337 % 4_000));
+                let began = Instant::now();
+                drop(encoder);
+                longest = longest.max(began.elapsed());
+            }
+            println!("{name}: the longest goodbye took {longest:?}");
+            assert!(longest < LONGEST_FINISH, "{name} kept a picture: {longest:?}");
         }
-        println!("\n[bare MFT activation]");
-        for (i, n) in samples.iter().enumerate() {
-            println!("  after cycle {:<2} handles {n}", i + 1);
-        }
-        let span = (samples.len() - 1) as f64;
-        println!(
-            "  bare activation slope: {:.2} handles/cycle (excluding the first)",
-            f64::from(samples[samples.len() - 1] - samples[0]) / span
-        );
     }
 }

@@ -19,7 +19,6 @@
 //! stuck disk the way `Daemon::clip`/`arm` can — it is a mailbox drop, not a
 //! multi-second operation with a lock held across it.
 
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -34,9 +33,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
 use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, WM_APP, WM_CLOSE, WM_HOTKEY,
-    WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetMessageW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, WM_APP,
+    WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::HSTRING;
 
@@ -45,7 +45,7 @@ use crate::hook;
 use crate::state::Daemon;
 use crate::tray::{self, Tray};
 
-/// What the tray icon is currently showing, and what the menu's first item
+/// What the tray icon is currently showing, and what the menu's recording item
 /// goes by. The pump reads this instead of asking `Daemon` — whose lock is held
 /// across engine startup and teardown, and blocking the pump on it is exactly
 /// what this module's comment forbids. This one is only ever held for a copy.
@@ -134,15 +134,15 @@ pub enum Action {
     /// The screenshot hotkey was pressed. Like [`Self::Clip`] this has no tray
     /// menu item, so `WM_HOTKEY` is the only thing that produces it.
     Screenshot,
-    /// Tray menu's first item. Which of the two it produces is decided where
+    /// Tray menu's recording item. Which of the two it produces is decided where
     /// the menu is built, from the same read that chose the item's label (see
     /// [`toggle_item`]) -- there is deliberately no "toggle" variant, because
     /// one would have to read the state again on the worker thread and could
     /// then act on one the user never saw.
     Arm,
     Disarm,
-    /// Tray menu's "Open Trix" and a left click on the icon: launch the
-    /// desktop app, or fall back to the clips folder if it is not installed.
+    /// Tray menu's "Open Trix" and a left click on the icon: open the window, or
+    /// the clips folder if there is no window program.
     OpenApp,
     OpenClipsFolder,
     /// Pick a new clips folder — the tray menu, or the settings page over
@@ -408,8 +408,8 @@ pub fn publish_state(report: &StateReport, notify: bool) {
     }
 }
 
-/// The tray menu's first item in each state: what it says, and what a click on
-/// it does.
+/// The tray menu's recording item in each state: what it says, and what a click
+/// on it does.
 fn toggle_item(state: RecorderState) -> (&'static str, Action) {
     match state {
         RecorderState::Idle => ("Start recording", Action::Arm),
@@ -658,7 +658,7 @@ unsafe extern "system" fn wnd_proc(
     // `RegisterWindowMessageW` and match patterns must be constants.
     if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) {
         TRAY.with(|t| {
-            if let Some(tray) = t.borrow().as_ref() {
+            if let Some(tray) = t.borrow_mut().as_mut() {
                 tray.readd();
             }
         });
@@ -769,6 +769,16 @@ unsafe extern "system" fn wnd_proc(
                 });
             }
             LRESULT(0)
+        }
+        // Broadcast for many settings, the colour and the scale of the taskbar
+        // among them. Looking at those two is cheaper than knowing which it was.
+        WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            TRAY.with(|t| {
+                if let Some(tray) = t.borrow_mut().as_mut() {
+                    tray.suit_taskbar();
+                }
+            });
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_TRIX_QUIT => {
             unsafe { PostQuitMessage(0) };
@@ -1052,44 +1062,30 @@ fn open_clips_folder(daemon: &Arc<Daemon>) {
     tracing::debug!(dir = %dir.display(), "opened the clips folder");
 }
 
-/// Where `trix-ui.exe` lives, given the daemon's own path: beside it, the way
-/// spec §8's MSI installs all three binaries and the way cargo builds them.
-///
-/// Returns `None` when `daemon_exe` has no real parent directory — either
-/// because `Path::parent` returns `None` outright (a root or a prefix), or
-/// because it returns `Some("")`, which is what a bare relative filename like
-/// `trix-daemon.exe` produces. An empty parent still joins into a path
-/// (`"" .join("trix-ui.exe")` is `"trix-ui.exe"`), but that bare relative path
-/// is exactly what must not reach `Command::spawn`: it would be resolved
-/// against the daemon's *current working directory*, which for a process
-/// started from the autostart registry entry, a smoke script, or an arbitrary
-/// shell is not where the binaries actually live. Treating an empty parent
-/// the same as no parent is what makes the caller fall back to opening the
-/// clips folder instead of launching whatever happens to sit in the cwd.
-fn ui_path_beside(daemon_exe: &Path) -> Option<PathBuf> {
-    let parent = daemon_exe.parent()?;
-    if parent.as_os_str().is_empty() {
-        return None;
-    }
-    Some(parent.join("trix-ui.exe"))
-}
-
-/// Opens the desktop app, or the clips folder if it is not installed.
+/// Opens the window, or the clips folder if there is none.
 ///
 /// The fallback is not politeness: `trix-daemon.exe` is a supported thing to
 /// run on its own (it is what the autostart entry runs, and what the smoke
 /// scripts drive), so "Open Trix" has to do something useful on a machine that
-/// has the daemon and no app. The app's own single-instance plugin handles the
-/// second click — this side always just runs the exe.
+/// has the daemon and no app. A second click is the window's own business: the
+/// program that is already open comes to the front and the new one leaves. This
+/// side always just runs the exe.
 fn open_app(daemon: &Arc<Daemon>) {
-    let ui = std::env::current_exe().ok().and_then(|exe| ui_path_beside(&exe));
-    let Some(ui) = ui.filter(|path| path.exists()) else {
+    let Some(window) = daemon.programs().window().filter(|path| path.exists()) else {
         open_clips_folder(daemon);
         return;
     };
-    if let Err(error) = std::process::Command::new(&ui).spawn() {
-        tracing::warn!(path = %ui.display(), %error, "could not start the Trix app");
-        open_clips_folder(daemon);
+    match std::process::Command::new(window).spawn() {
+        // Windows lets only the program that was just clicked put a window in
+        // front. That is this one, so it hands the right over. A refusal costs
+        // nothing but a window that opens behind another.
+        Ok(child) => unsafe {
+            let _ = AllowSetForegroundWindow(child.id());
+        },
+        Err(error) => {
+            tracing::warn!(path = %window.display(), %error, "could not start the Trix app");
+            open_clips_folder(daemon);
+        }
     }
 }
 
@@ -1257,7 +1253,7 @@ mod tests {
     /// The item must say what it is about to do. Nothing else tells a user
     /// whether the click starts a recording or ends one.
     #[test]
-    fn the_first_menu_item_does_what_it_says() {
+    fn the_recording_item_does_what_it_says() {
         for (state, label, action) in [
             (RecorderState::Idle, "Start recording", Action::Arm),
             (RecorderState::Ready, "Pause", Action::Disarm),
@@ -1298,23 +1294,6 @@ mod tests {
         let (tx, rx) = sync_channel::<Action>(ACTION_QUEUE_DEPTH);
         drop(rx);
         assert!(!offer(&tx, Action::Quit));
-    }
-
-    /// Both the menu item and a left click open the app now. Until this task
-    /// they opened the clips folder, which was the right placeholder for a
-    /// daemon with no app and is the wrong behaviour for one that has it.
-    #[test]
-    fn opening_trix_launches_the_app_beside_the_daemon() {
-        let daemon = Path::new(r"C:\Program Files\Trix\trix-daemon.exe");
-        assert_eq!(
-            ui_path_beside(daemon),
-            Some(PathBuf::from(r"C:\Program Files\Trix\trix-ui.exe"))
-        );
-        // A bare filename has no real parent directory (`Path::parent`
-        // returns `Some("")`, not `None`), so this must fall back rather than
-        // hand back a bare `trix-ui.exe` for `Command::spawn` to resolve
-        // against the daemon's current working directory.
-        assert_eq!(ui_path_beside(Path::new("trix-daemon.exe")), None);
     }
 
     /// A hotkey the user changes in settings has to work now, not after a
@@ -1592,7 +1571,7 @@ mod tests {
         assert_eq!(event.data.get("cmd").and_then(Value::as_str), Some("screenshot"));
         assert_eq!(
             event.data.get("error").and_then(Value::as_str),
-            Some("not armed — arm Trix to take a screenshot")
+            Some("Trix is not recording, so there is no picture to save")
         );
 
         std::fs::remove_dir_all(&dir).unwrap();

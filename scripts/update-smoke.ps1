@@ -4,7 +4,7 @@
     filesystem behaviour the whole update swap depends on.
 
 .DESCRIPTION
-    swap_in (crates\trix-ui\src\update\swap.rs) renames each binary aside
+    swap_in (crates\trix-client\src\update\swap.rs) renames each binary aside
     rather than deleting or overwriting it, because Windows will not let a
     running executable be deleted, but will let one be renamed. That is not
     an implementation detail -- it is the entire reason the swap is shaped
@@ -13,9 +13,9 @@
     refusal and a false assumption that merely compiles look identical to
     them.
 
-    This script cannot call swap_in itself and does not pretend to. trix-ui
-    is a binary-only crate with no lib.rs, so there is no code path here for
-    a PowerShell script to reach. An earlier version of this test worked
+    This script cannot call swap_in itself and does not pretend to. It is a
+    private Rust function, so there is no code path here for a PowerShell
+    script to reach. An earlier version of this test worked
     around that by re-implementing the moves with Move-Item and asserting
     that PowerShell had done what PowerShell had just done -- which would
     stay green forever regardless of what swap_in, or Windows, actually

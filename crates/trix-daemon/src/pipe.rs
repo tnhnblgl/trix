@@ -7,13 +7,16 @@
 //! connects to a named pipe in one line. See spec §4.1.
 
 use std::io::{BufReader, Read, Write};
-use std::os::windows::io::FromRawHandle;
-use std::sync::Arc;
+use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use trix_pipe::{ReadHalf, WriteHalf};
 use trix_proto::{MAX_LINE_BYTES, RESERVED_ID, Response, decode_request, encode_line};
-use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE, LocalFree};
+use windows::Win32::Foundation::{HANDLE, LocalFree};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -21,10 +24,12 @@ use windows::Win32::Security::{
     GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
     TokenUser,
 };
-use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, PeekNamedPipe,
+    CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{HSTRING, PWSTR};
@@ -48,17 +53,6 @@ const PIPE_MODE: windows::Win32::System::Pipes::NAMED_PIPE_MODE =
         PIPE_TYPE_BYTE.0 | PIPE_READMODE_BYTE.0 | PIPE_WAIT.0 | PIPE_REJECT_REMOTE_CLIENTS.0,
     );
 
-/// How often an idle connection wakes to flush queued events. A UI blocked in
-/// `read_line_capped` cannot be written to — a synchronous pipe serializes I/O
-/// on the file object — so the loop must never park indefinitely.
-///
-/// 25 ms is below the threshold where a person perceives a UI as lagging, and
-/// costs one `PeekNamedPipe` per connection per interval: a few dozen cheap
-/// syscalls a second against a 60 fps hardware encode. The alternative,
-/// overlapped I/O, buys latency nobody can perceive for a few hundred lines of
-/// unsafe FFI in the one place where a bug is a hang or an abort.
-const EVENT_POLL_MS: u64 = 25;
-
 /// How long the accept loop waits before retrying after a failure that is not
 /// the first-instance bind. Long enough that a persistently failing
 /// `CreateNamedPipeW`/`ConnectNamedPipe` cannot spin a core at 100% emitting a
@@ -78,18 +72,19 @@ fn current_user_sid_string() -> Result<String> {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
             .context("OpenProcessToken")?;
-        let token = OwnedHandle(token);
+        // Closes it, however this ends.
+        let _token = OwnedHandle::from_raw_handle(token.0.cast());
 
         let mut needed = 0u32;
         // First call is expected to fail with ERROR_INSUFFICIENT_BUFFER; it is
         // how the required size is learned.
-        let _ = GetTokenInformation(token.0, TokenUser, None, 0, &mut needed);
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
         if needed == 0 {
             bail!("GetTokenInformation reported a zero-length TokenUser");
         }
         let mut buffer = vec![0u8; needed as usize];
         GetTokenInformation(
-            token.0,
+            token,
             TokenUser,
             Some(buffer.as_mut_ptr().cast()),
             needed,
@@ -120,18 +115,6 @@ impl Drop for LocalSecurityDescriptor {
     }
 }
 
-/// A `HANDLE` closed on drop. Used for the process token handle obtained in
-/// `current_user_sid_string`.
-struct OwnedHandle(HANDLE);
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
-
 fn user_only_security_descriptor() -> Result<LocalSecurityDescriptor> {
     let sid = current_user_sid_string()?;
     let sddl = HSTRING::from(sddl_for(&sid));
@@ -155,7 +138,7 @@ fn create_instance(
     name: &str,
     security: &LocalSecurityDescriptor,
     first: bool,
-) -> Result<std::fs::File> {
+) -> Result<OwnedHandle> {
     // `CreateNamedPipeW`'s last parameter is `Option<*const SECURITY_ATTRIBUTES>`
     // (a borrow, not an out-param), so `attributes` is never mutated after
     // construction — no `mut` binding, matching the project's zero-warnings bar.
@@ -164,8 +147,11 @@ fn create_instance(
         lpSecurityDescriptor: security.0.0,
         bInheritHandle: false.into(),
     };
-    let open_mode =
-        PIPE_ACCESS_DUPLEX | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { Default::default() };
+    // Overlapped, so that a client can be told something while its next request
+    // is being waited for. `trix-pipe` has the long version.
+    let open_mode = PIPE_ACCESS_DUPLEX
+        | FILE_FLAG_OVERLAPPED
+        | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { Default::default() };
 
     let handle = unsafe {
         CreateNamedPipeW(
@@ -193,7 +179,7 @@ fn create_instance(
         }
         return Err(anyhow!("CreateNamedPipeW: {error}"));
     }
-    Ok(unsafe { std::fs::File::from_raw_handle(handle.0.cast()) })
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle.0.cast()) })
 }
 
 /// Why a read ended.
@@ -242,102 +228,82 @@ pub fn read_line_capped<R: Read>(source: &mut R, line: &mut String) -> Result<bo
     Ok(true)
 }
 
-/// One raw HANDLE value, viewed from a `&File` for the duration of one call.
-/// `File` owns and closes the underlying handle; this just borrows its value
-/// for Win32 calls (`ConnectNamedPipe`) that take a bare `HANDLE` rather than
-/// a `File`.
-fn handle_of(file: &std::fs::File) -> *mut std::ffi::c_void {
-    use std::os::windows::io::AsRawHandle;
-    file.as_raw_handle().cast()
+/// A claimed pipe name.
+///
+/// Claiming it and answering on it are two steps, because claiming is also how a
+/// second recorder is refused (`FILE_FLAG_FIRST_PIPE_INSTANCE`), and that has to
+/// be settled before a recorder shows a tray icon or takes the hotkeys. A client
+/// that connects in between is kept waiting, not turned away.
+pub struct Listener {
+    name: String,
+    security: LocalSecurityDescriptor,
+    first: OwnedHandle,
 }
 
-/// True when the client has sent at least one byte *that the OS still holds*,
-/// so a read will not block. `Err` means the pipe is gone — the caller ends the
-/// session.
-///
-/// Only ever a partial answer: this peeks the OS pipe buffer, and the session
-/// reads through a `BufReader` that drains that buffer wholesale on its first
-/// read. Bytes already sitting in the reader are invisible here, which is why
-/// `serve_one` checks `BufReader::buffer()` before it calls this at all.
-///
-/// The `Err` case is narrower than it looks, and that was measured rather than
-/// assumed: with a request written and the client handle then closed,
-/// `PeekNamedPipe` still reports the queued bytes (`Ok`, `available = 25` for a
-/// 25-byte request) and only fails with `ERROR_BROKEN_PIPE` once they have been
-/// read. So a closing client's last command is not lost to this call — `Err`
-/// means the pipe is both broken *and* drained.
-fn request_pending(instance: &std::fs::File) -> Result<bool, windows::core::Error> {
-    let mut available = 0u32;
-    unsafe {
-        PeekNamedPipe(HANDLE(handle_of(instance)), None, 0, None, Some(&mut available), None)?;
+impl Listener {
+    /// Claims `name`, or fails if somebody has it. Anything but [`PIPE_NAME`] is
+    /// for tests.
+    pub fn bind(name: &str) -> Result<Self> {
+        let security = user_only_security_descriptor()?;
+        let first = create_instance(name, &security, true)?;
+        tracing::info!("listening on {name}");
+        Ok(Self { name: name.to_string(), security, first })
     }
-    Ok(available > 0)
+
+    /// Accepts clients forever, handing each to `handler` on threads of its own.
+    ///
+    /// Two threads per client, which sleep almost all of the time: a control
+    /// socket sees a handful of connections.
+    pub fn serve<H>(self, handler: Arc<H>) -> !
+    where
+        H: ClientHandler + Send + Sync + 'static,
+    {
+        let Self { name, security, first } = self;
+        accept_forever(&name, &security, first, handler)
+    }
 }
 
-/// Accepts clients forever on the published [`PIPE_NAME`], handing each to
-/// `handler` on its own thread. Thin delegation to [`serve_at`] — production
-/// callers want this one.
-///
-/// One thread per client, blocking IO: a control socket sees a handful of
-/// connections, and overlapped IO would be a large amount of unsafe code
-/// bought for nothing.
-pub fn serve<H>(handler: Arc<H>) -> Result<()>
-where
-    H: ClientHandler + Send + Sync + 'static,
-{
-    serve_at(PIPE_NAME, handler)
-}
-
-/// Accepts clients forever on `name`, handing each to `handler` on its own
-/// thread.
-///
-/// Exists as a separate entry point so tests can bind a private pipe name
-/// instead of claiming the live [`PIPE_NAME`] — production callers want
-/// [`serve`].
+/// [`Listener::bind`] and [`Listener::serve`] in one, for tests with a pipe name
+/// of their own.
 pub fn serve_at<H>(name: &str, handler: Arc<H>) -> Result<()>
 where
     H: ClientHandler + Send + Sync + 'static,
 {
-    let security = user_only_security_descriptor()?;
-    let mut first = true;
-    let retry = std::time::Duration::from_millis(ACCEPT_RETRY_MS);
+    Listener::bind(name)?.serve(handler)
+}
+
+fn accept_forever<H>(
+    name: &str,
+    security: &LocalSecurityDescriptor,
+    first: OwnedHandle,
+    handler: Arc<H>,
+) -> !
+where
+    H: ClientHandler + Send + Sync + 'static,
+{
+    let mut first = Some(first);
+    let retry = Duration::from_millis(ACCEPT_RETRY_MS);
     loop {
-        // Only the *first* instance failing is fatal: that is the
-        // single-instance check (`FILE_FLAG_FIRST_PIPE_INSTANCE`), and another
-        // daemon owning the name must abort startup. Every later failure is
-        // transient by nature — handle exhaustion, nonpaged pool pressure — and
-        // propagating it would return out of `serve`, out of `main`, and
-        // terminate a process that may be holding a live replay ring. Losing
-        // the user's next clip because one `CreateNamedPipeW` blipped is not a
-        // trade worth making; log it, wait, and try again.
-        let instance = match create_instance(name, &security, first) {
+        // A failure here is transient by nature — handle exhaustion, nonpaged
+        // pool pressure — and giving up over it would end a process that may be
+        // holding a live replay ring. Losing the user's next clip because one
+        // `CreateNamedPipeW` blipped is not a trade worth making; log it, wait,
+        // and try again.
+        let next = first.take().map_or_else(|| create_instance(name, security, false), Ok);
+        let instance = match next {
             Ok(instance) => instance,
-            Err(e) if first => return Err(e),
             Err(e) => {
                 tracing::warn!(error = %format!("{e:#}"), "could not create a pipe instance, retrying");
                 std::thread::sleep(retry);
                 continue;
             }
         };
-        // Logged here, after the first instance is actually bound, rather
-        // than by the caller before calling `serve` — `FILE_FLAG_FIRST_PIPE_INSTANCE`
-        // makes that first `create_instance` the single-instance check, and a
-        // second daemon must not claim to be listening right before failing it.
-        if first {
-            tracing::info!("listening on {name}");
-        }
-        first = false;
 
-        // ERROR_PIPE_CONNECTED means the client connected between creation and
-        // this call — already connected, not an error.
-        let connected = unsafe { ConnectNamedPipe(HANDLE(handle_of(&instance)), None) };
-        if let Err(e) = connected
-            && e.code() != ERROR_PIPE_CONNECTED.to_hresult()
-        {
+        if let Err(e) = trix_pipe::accept(&instance) {
             // The same sleep closes the other half of the problem: without it,
-            // a persistently failing `ConnectNamedPipe` spins this loop at full
-            // CPU emitting one `warn!` per iteration.
-            tracing::warn!(error = %e, "ConnectNamedPipe failed, retrying");
+            // a persistently failing `accept` spins this loop at full CPU
+            // emitting one `warn!` per iteration.
+            tracing::warn!(error = %e, "could not wait for a client, retrying");
             std::thread::sleep(retry);
             continue;
         }
@@ -352,7 +318,7 @@ where
 
         let handler = Arc::clone(&handler);
         let spawned = std::thread::Builder::new().name("trix-client".into()).spawn(move || {
-            if let Err(e) = serve_one(instance, handler) {
+            if let Err(e) = serve_one(instance, &*handler) {
                 tracing::debug!(error = %format!("{e:#}"), "client session ended");
             }
         });
@@ -375,17 +341,19 @@ pub trait ClientHandler {
     /// broadcast that overflows it drops the client rather than the daemon's
     /// memory. See [`crate::clients::OUTBOUND_QUEUE_DEPTH`].
     fn client_connected(&self, out: std::sync::mpsc::SyncSender<String>) -> u64;
+    /// Has to let go of the queue, if that has not happened yet. The thread that
+    /// writes what is in it ends with it.
     fn client_disconnected(&self, client: u64);
     fn dispatch(&self, client: u64, request: &trix_proto::Request) -> trix_proto::Response;
 
     /// This client's eviction flag, if the handler keeps one. Set by the
     /// registry when a broadcast overflows the client's queue and its entry is
-    /// dropped (`clients::Clients::send_to`), and polled by [`serve_one`] so
+    /// dropped (`clients::Clients::send_to`), and looked at by [`serve_one`] so
     /// the *connection* ends too.
     ///
     /// Without it, eviction stops the daemon's memory growing and nothing
-    /// else: the socket stays open, the session thread keeps answering
-    /// requests when it unparks, and the client is permanently event-deaf and
+    /// else: the socket stays open, requests are answered again as soon as the
+    /// client reads again, and it is permanently event-deaf and
     /// never told why. A UI that stalled for a moment would come back
     /// answering `status` correctly while silently missing every `clip_saved`.
     /// A closed connection is the honest outcome — the client sees the
@@ -404,173 +372,143 @@ pub trait ClientHandler {
     fn eviction_flag(&self, client: u64) -> Option<Arc<AtomicBool>>;
 }
 
-/// One connected client: read a line, dispatch it, write the response —
-/// sequentially, on a single thread.
+/// One connected client, served by two threads: this one answers its requests,
+/// the other one tells it what happens meanwhile (`Clients::broadcast`).
 ///
-/// The brief's design put the write on a *second* thread, fed by a channel,
-/// reasoning that "an event broadcast to every client never blocks behind
-/// one slow reader." That does not work on a synchronous named pipe: a pipe
-/// instance created without `FILE_FLAG_OVERLAPPED` allows only one *pending*
-/// I/O operation against its underlying file object at a time, even across
-/// duplicated handles on different threads. Verified empirically — with a
-/// read blocked on one thread, a write attempted from a second thread never
-/// even starts completing (not "slow": the daemon's own `write_all` sat
-/// pending for the client's full 30 s test timeout, every time, only
-/// returning once the client gave up and the OS reported the pipe broken).
-/// Moving the write onto the reading thread — same handles, same data, only
-/// the thread changed — fixed it instantly and reproducibly. Real concurrent
-/// read+write needs overlapped I/O, which the brief itself rules out as
-/// unwarranted complexity for this transport ("a large amount of unsafe code
-/// bought for nothing"); the same tradeoff applies here, more so, since a
-/// hand-rolled `OVERLAPPED` read/write pair is a bigger undertaking than the
-/// accept loop the brief was talking about. A single thread doing read then
-/// write has no such contention and is what this function does instead.
+/// While a request is being worked on, nothing else is written. An event that
+/// the request causes therefore comes after the answer, which is the order
+/// clients are used to from the single thread that did both until 2.0. The other
+/// side of it is the same as then, too: a client that waits for a slow answer
+/// hears of nothing else until it has it.
 ///
-/// `out_tx`/`out_rx` carry the event broadcast (`clients::Clients::broadcast`)
-/// to this thread, and anything queued on them is drained and written out
-/// before the loop waits for the next request.
-///
-/// Task 4 left one gap in that, which this task closes. Draining before a
-/// *blocking* read is not enough once something actually broadcasts: a UI
-/// sitting idle is parked inside `read_line_capped`, so an event queued on its
-/// channel would not be delivered until that UI happened to send its next
-/// command — and spec §4.4 requires unsolicited events. The loop therefore
-/// polls (every [`EVENT_POLL_MS`]) instead of blocking indefinitely, and only
-/// enters `read_line_capped` once there is a byte to read.
-///
-/// "Is there a byte to read" is deliberately two questions. [`request_pending`]
-/// peeks the *OS* buffer, but the session reads through a `BufReader` that
-/// empties that buffer on its first read — so a client that writes two complete
-/// request lines in one `write_all` leaves the second one in the reader, where
-/// the peek cannot see it. The reader's own buffer is therefore checked first
-/// and the OS is consulted only when it is empty. Getting that backwards is a
-/// hang, not a slowdown: the client waits forever for a reply to a request the
-/// daemon is holding but never looks at.
-///
-/// What the poll does *not* bound is a half-written line. Once one byte has
-/// arrived, `read_line_capped` blocks until the newline does, so a client that
-/// sends `{` and then stops parks this thread — and this thread alone —
-/// indefinitely; it also stops flushing that client's events, which are its
-/// own. [`MAX_LINE_BYTES`] bounds the memory such a client can cost, nothing
-/// bounds the time. Fixing that needs a read deadline, which on a synchronous
-/// pipe means overlapped I/O — the unsafe complexity this transport is
-/// explicitly not paying for. The failure is self-inflicted and confined to the
-/// connection that caused it.
-fn serve_one<H: ClientHandler>(instance: std::fs::File, handler: Arc<H>) -> Result<()> {
-    let (out_tx, out_rx) =
-        std::sync::mpsc::sync_channel::<String>(crate::clients::OUTBOUND_QUEUE_DEPTH);
-    // Cloned before `client_connected` registers this connection: if either
-    // `try_clone` fails, the `?` below must return without ever having
-    // registered a client, or the registry would keep a live entry for a
-    // connection that never actually started (nothing would call
-    // `client_disconnected` to remove it).
-    let mut writer = instance.try_clone().context("cloning the pipe handle")?;
-    let mut reader = BufReader::new(instance.try_clone().context("cloning the pipe handle")?);
-    let client = handler.client_connected(out_tx.clone());
-    // Taken once, right after registration, while the entry certainly exists —
-    // eviction drops that entry, so asking later could not find it.
-    let evicted = handler.eviction_flag(client);
-    let mut line = String::new();
-
-    // Writes `text` to the pipe. `flush()` is unconditionally `Ok(())` for a
-    // `File` on Windows (std never calls `FlushFileBuffers`), so it cannot by
-    // itself report anything; it stays in the chain only so a failure from
-    // either call is what makes `send` return `false`.
-    let mut send = |text: &str| -> bool {
-        writer.write_all(text.as_bytes()).is_ok() && writer.flush().is_ok()
+/// A client that sends half a line and then nothing is waited for without end.
+/// [`MAX_LINE_BYTES`] bounds the memory that can cost, nothing bounds the time.
+/// The failure is self-inflicted, it costs two sleeping threads, and nobody but
+/// that client notices.
+fn serve_one<H: ClientHandler>(pipe: OwnedHandle, handler: &H) -> Result<()> {
+    // Before `client_connected`: if this fails, nothing would ever call
+    // `client_disconnected`, and the registry would keep an entry for a
+    // connection that never started.
+    let (read, write) = trix_pipe::split(pipe).context("splitting the pipe")?;
+    let (out, events) = sync_channel(crate::clients::OUTBOUND_QUEUE_DEPTH);
+    let client = handler.client_connected(out);
+    let session = &Session {
+        client,
+        writer: Mutex::new(write),
+        // Taken once, right after registration, while the entry certainly
+        // exists — eviction drops that entry, so asking later could not find it.
+        evicted: handler.eviction_flag(client),
+        over: AtomicBool::new(false),
     };
 
-    'session: loop {
-        // Evicted for not draining its events (see `ClientHandler::eviction_flag`).
-        // Checked first, and before the drain: the registry entry is already
-        // gone, so what is left in the queue is a backlog for a client that has
-        // been given up on. Ending the connection here is what makes eviction
-        // visible to that client — it unparks, sees the disconnect, reconnects.
-        if evicted.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            tracing::debug!(client, "closing an evicted client's connection");
-            break 'session;
+    std::thread::scope(|scope| {
+        let telling = std::thread::Builder::new()
+            .name("trix-client-events".into())
+            .spawn_scoped(scope, move || session.tell(events));
+        if telling.is_ok() {
+            session.answer(read, handler);
         }
+        session.over.store(true, Ordering::Release);
+        // The end of the queue is the end of the other thread.
+        handler.client_disconnected(client);
+        telling.map(drop).context("starting the thread that writes events")
+    })
+    // Deliberately no `DisconnectNamedPipe` here. It is documented to discard
+    // what the client has not read yet, and that includes the one answer this
+    // design most wants a client to receive before the connection ends, the
+    // `LineError::TooLong` diagnostic. Closing the pipe leaves those bytes for
+    // the client, which then sees a clean end-of-stream once it has read them.
+}
 
-        // Anything a broadcast queued while this client was idle.
-        while let Ok(text) = out_rx.try_recv() {
-            if !send(&text) {
-                break 'session;
-            }
-        }
+struct Session {
+    client: u64,
+    writer: Mutex<WriteHalf>,
+    evicted: Option<Arc<AtomicBool>>,
+    /// No more requests are read.
+    over: AtomicBool,
+}
 
-        // The OS is asked only when the reader has nothing of its own. A
-        // `BufReader` drains the whole pipe buffer on its first read, so after
-        // a client writes two requests in one `write_all` the second one lives
-        // in `reader` and `PeekNamedPipe` — correctly — reports zero bytes
-        // available. Peeking unconditionally would park this loop in its 25 ms
-        // sleep forever while holding a request it had already been given.
-        if reader.buffer().is_empty() {
-            match request_pending(&instance) {
+impl Session {
+    /// Reads requests and answers them, one after the other, until the client
+    /// leaves or is given up on.
+    fn answer(&self, read: ReadHalf, handler: &impl ClientHandler) {
+        let mut reader = BufReader::new(read);
+        let mut line = String::new();
+        while !self.is_evicted() {
+            match read_line_capped(&mut reader, &mut line) {
+                Ok(false) => break, // clean EOF
                 Ok(true) => {}
-                Ok(false) => {
-                    std::thread::sleep(std::time::Duration::from_millis(EVENT_POLL_MS));
-                    continue 'session;
+                Err(LineError::TooLong) => {
+                    // The one case where a bad line does close the connection:
+                    // past the cap the remaining bytes cannot be resynchronized
+                    // to a frame boundary, so there is nothing to recover to.
+                    let response =
+                        Response::err(RESERVED_ID, format!("line exceeded {MAX_LINE_BYTES} bytes"));
+                    if let Ok(text) = encode_line(&response) {
+                        let _ = self.writer().write_all(text.as_bytes());
+                    }
+                    break;
                 }
-                Err(e) => {
-                    tracing::debug!(error = %e, "peek failed; client is gone");
-                    break 'session;
-                }
-            }
-        }
-
-        match read_line_capped(&mut reader, &mut line) {
-            Ok(false) => break, // clean EOF
-            Ok(true) => {}
-            Err(LineError::TooLong) => {
-                // The one case where a bad line does close the connection:
-                // past the cap the remaining bytes cannot be resynchronized to
-                // a frame boundary, so there is nothing to recover to.
-                let response =
-                    Response::err(RESERVED_ID, format!("line exceeded {MAX_LINE_BYTES} bytes"));
-                if let Ok(text) = encode_line(&response) {
-                    send(&text);
-                }
-                break;
-            }
-            Err(LineError::Io(e)) => {
-                tracing::debug!(error = %e, "client read failed");
-                break;
-            }
-        }
-
-        if line.trim().is_empty() {
-            continue; // a blank keepalive line is not a request
-        }
-
-        let response = match decode_request(&line) {
-            Ok(request) => handler.dispatch(client, &request),
-            // No id could be recovered, so the reply carries the reserved one.
-            Err(e) => Response::err(RESERVED_ID, e),
-        };
-        match encode_line(&response) {
-            Ok(text) => {
-                if !send(&text) {
+                Err(LineError::Io(e)) => {
+                    tracing::debug!(client = self.client, error = %e, "client read failed");
                     break;
                 }
             }
-            Err(e) => tracing::error!(error = %e, "could not serialize a response"),
+
+            if line.trim().is_empty() {
+                continue; // a blank keepalive line is not a request
+            }
+
+            // From here until the answer is out, events wait.
+            let mut writer = self.writer();
+            let response = match decode_request(&line) {
+                Ok(request) => handler.dispatch(self.client, &request),
+                // No id could be recovered, so the reply carries the reserved one.
+                Err(e) => Response::err(RESERVED_ID, e),
+            };
+            match encode_line(&response) {
+                Ok(text) => {
+                    if writer.write_all(text.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => tracing::error!(error = %e, "could not serialize a response"),
+            }
         }
     }
 
-    handler.client_disconnected(client);
-    drop(out_tx);
-    // Deliberately no `DisconnectNamedPipe` call here. `write_all` only
-    // copies bytes into the pipe's output buffer, and `File::flush` is a
-    // no-op on Windows (std does not call `FlushFileBuffers`), so bytes
-    // written by `send` just above — including the one response this design
-    // most wants a client to receive before the connection ends, the
-    // `LineError::TooLong` diagnostic — can still be sitting unread.
-    // `DisconnectNamedPipe` is documented to discard exactly that: data the
-    // client has not yet read. Letting `instance` (and its clones `writer`/
-    // `reader`) close on drop instead leaves those bytes in the pipe for the
-    // client to read; the client then sees a clean end-of-stream once it has
-    // drained them, rather than a broken-pipe error in place of the message.
-    Ok(())
+    /// Writes what is queued for the client as it comes, until the queue ends.
+    fn tell(&self, events: Receiver<String>) {
+        for event in events {
+            // What is left in the queue then is a backlog for a client that has
+            // been given up on.
+            if self.is_evicted() {
+                break;
+            }
+            // The client is gone, which the other thread notices by itself.
+            if self.writer().write_all(event.as_bytes()).is_err() {
+                return;
+            }
+        }
+        // Ending the connection is what makes eviction visible to the client: it
+        // has started to read again, or this would not be reached, sees the
+        // disconnect and reconnects. More than once, because the other thread
+        // may be just about to start the read that has to be interrupted.
+        while self.is_evicted() && !self.over.load(Ordering::Acquire) {
+            tracing::debug!(client = self.client, "closing an evicted client's connection");
+            self.writer().interrupt_read();
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Given up on for not reading its events (see [`ClientHandler::eviction_flag`]).
+    fn is_evicted(&self) -> bool {
+        self.evicted.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn writer(&self) -> MutexGuard<'_, WriteHalf> {
+        self.writer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[cfg(test)]
@@ -659,6 +597,7 @@ mod tests {
 
     #[test]
     fn the_live_pipe_carries_the_user_only_dacl() {
+        use std::os::windows::io::AsRawHandle as _;
         use windows::Win32::Foundation::ERROR_SUCCESS;
         use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
         use windows::Win32::Security::DACL_SECURITY_INFORMATION;
@@ -674,7 +613,7 @@ mod tests {
         let mut live = PSECURITY_DESCRIPTOR::default();
         let status = unsafe {
             GetSecurityInfo(
-                HANDLE(handle_of(&instance)),
+                HANDLE(instance.as_raw_handle().cast()),
                 SE_KERNEL_OBJECT,
                 DACL_SECURITY_INFORMATION,
                 None,
@@ -742,6 +681,18 @@ mod tests {
             PIPE_MODE.0, PIPE_REJECT_REMOTE_CLIENTS.0,
             "the mode word changed; the session loop assumes a blocking byte stream (spec §4.1)"
         );
+    }
+
+    /// Two recorders would record twice and show two tray icons. The second one
+    /// has to be refused before it shows anything, so a name is taken from the
+    /// moment it is claimed, not from the first client on.
+    #[test]
+    fn a_claimed_name_is_refused_to_the_next_recorder() {
+        let name = format!(r"\\.\pipe\trix-test-claimed-{}", std::process::id());
+        let first = Listener::bind(&name).expect("nobody has it yet");
+        assert!(Listener::bind(&name).is_err(), "a second recorder would have started");
+        drop(first);
+        assert!(Listener::bind(&name).is_ok(), "it is free once the first one is gone");
     }
 
     #[test]

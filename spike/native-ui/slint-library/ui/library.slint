@@ -1,0 +1,569 @@
+// Phase 0 spike: Trix's library screen in direction A ("Studio"), in Slint.
+// Same layout, palette, spacing scale and type scale as the gpui spike.
+
+import { ListView } from "std-widgets.slint";
+
+export struct Card {
+    title: string,
+    meta: string,
+    duration: string,
+    favorite: bool,
+    thumb: image,
+}
+
+// One line of the list. kind: 0 hero, 1 day heading, 2 cards, 3 end.
+export struct Row {
+    kind: int,
+    label: string,
+    detail: string,
+    eyebrow: string,
+    encoder: string,
+    first: bool,
+    cards: [Card],
+}
+
+global T {
+    // Palette, direction A.
+    out property <color> bg: #0D0E11;
+    out property <color> surface: #14161A;
+    out property <color> raised: #1B1E24;
+    out property <color> raised-hover: #232730;
+    out property <color> text: #F2F4F7;
+    out property <color> dim: #A0A7B4;
+    out property <color> faint: #8A93A3;
+    out property <color> accent: #3D8BFF;
+    out property <color> accent-hover: #5C9DFF;
+    out property <color> on-accent: #06122B;
+    out property <color> live: #0AE7FB;
+    out property <color> live-text: #9FF6FF;
+    out property <color> fav: #F5C451;
+    out property <color> close-hover: #C42B1C;
+    out property <color> line: #FFFFFF0F;
+    out property <color> edge: #FFFFFF17;
+    out property <color> wash: #FFFFFF14;
+    // Spacing: every gap and padding is one of these.
+    out property <length> s0: 2px;
+    out property <length> s1: 4px;
+    out property <length> s2: 8px;
+    out property <length> s3: 12px;
+    out property <length> s4: 16px;
+    out property <length> s6: 24px;
+    out property <length> s8: 32px;
+    // Type: five sizes.
+    out property <length> t-meta: 12px;
+    out property <length> t-body: 13px;
+    out property <length> t-label: 14px;
+    out property <length> t-head: 18px;
+    out property <length> t-hero: 28px;
+    out property <string> display-font: "Segoe UI Variable Display";
+}
+
+component Icon inherits Image {
+    in property <color> tint;
+    colorize: tint;
+    image-fit: contain;
+}
+
+component DurationBadge inherits Rectangle {
+    in property <string> text;
+    border-radius: 6px;
+    background: #0000009E;
+    width: label.preferred-width + 2 * T.s2;
+    height: label.preferred-height + 2 * T.s0;
+    label := Text {
+        text: root.text;
+        font-size: T.t-meta;
+        color: #FFFFFF;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component Button inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> primary;
+    height: 36px;
+    border-radius: 8px;
+    background: primary ? (ta.has-hover ? T.accent-hover : T.accent) : (ta.has-hover ? T.raised-hover : T.raised);
+    border-width: primary ? 0 : 1px;
+    border-color: T.edge;
+    HorizontalLayout {
+        padding-left: T.s3;
+        padding-right: T.s4;
+        spacing: T.s2;
+        Icon {
+            source: root.icon;
+            tint: root.primary ? T.on-accent : T.text;
+            width: 16px;
+        }
+        Text {
+            text: root.text;
+            color: root.primary ? T.on-accent : T.text;
+            font-weight: root.primary ? 600 : 400;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea { mouse-cursor: pointer; }
+}
+
+component GhostButton inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> icon-after;
+    height: 28px;
+    border-radius: 8px;
+    background: ta.has-hover ? #FFFFFF0A : transparent;
+    HorizontalLayout {
+        padding-left: T.s2;
+        padding-right: T.s2;
+        spacing: T.s1;
+        if !root.icon-after: Icon {
+            source: root.icon;
+            tint: ta.has-hover ? T.text : T.dim;
+            width: 16px;
+        }
+        Text {
+            text: root.text;
+            color: ta.has-hover ? T.text : T.dim;
+            vertical-alignment: center;
+        }
+        if root.icon-after: Icon {
+            source: root.icon;
+            tint: ta.has-hover ? T.text : T.dim;
+            width: 14px;
+        }
+    }
+    ta := TouchArea { mouse-cursor: pointer; }
+}
+
+component Tab inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    border-radius: 8px;
+    background: active ? T.wash : (ta.has-hover ? #FFFFFF0A : transparent);
+    width: label.preferred-width + 2 * T.s3;
+    height: 32px;
+    label := Text {
+        text: root.text;
+        color: root.active || ta.has-hover ? T.text : T.dim;
+        font-weight: root.active ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea { mouse-cursor: pointer; }
+}
+
+// Replay-buffer state. Static in the spike: the real one follows the
+// daemon's stats events.
+component Capsule inherits Rectangle {
+    height: 28px;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: #0AE7FB52;
+    background: #0AE7FB14;
+    // A row lays its children out top-aligned; the small dot and bar each sit
+    // in a column of their own to be centred vertically.
+    HorizontalLayout {
+        padding-left: T.s3;
+        padding-right: T.s3;
+        spacing: T.s2;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: T.live;
+            }
+        }
+        Text {
+            text: "Armed";
+            font-size: T.t-meta;
+            font-weight: 600;
+            color: T.live-text;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 48px;
+                height: T.s1;
+                border-radius: 2px;
+                background: #0AE7FB33;
+                Rectangle {
+                    x: 0;
+                    width: parent.width * 0.68;
+                    border-radius: 2px;
+                    background: T.live;
+                }
+            }
+        }
+        Text {
+            text: "10.2 / 15 s";
+            font-size: T.t-meta;
+            color: T.live-text;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component CaptionButton inherits Rectangle {
+    in property <image> icon;
+    in property <bool> close;
+    callback clicked();
+    width: 46px;
+    background: ta.has-hover ? (close ? T.close-hover : T.wash) : transparent;
+    Icon {
+        source: root.icon;
+        tint: ta.has-hover ? #FFFFFF : T.dim;
+        width: 10px;
+        height: 10px;
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+// A region of the title bar that moves the window.
+component DragArea inherits TouchArea {
+    callback start-drag();
+    callback toggle-maximize();
+    pointer-event(e) => {
+        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+            root.start-drag();
+        }
+    }
+    double-clicked => { root.toggle-maximize(); }
+}
+
+component TitleBar inherits Rectangle {
+    in property <bool> maximized;
+    callback start-drag();
+    callback toggle-maximize();
+    callback minimize();
+    callback close();
+    height: 48px;
+    HorizontalLayout {
+        Rectangle {
+            HorizontalLayout {
+                padding-left: T.s4;
+                padding-right: T.s4;
+                spacing: T.s2;
+                VerticalLayout {
+                    alignment: center;
+                    Image {
+                        source: @image-url("icons/logo.svg");
+                        width: 22.75px;
+                        height: 20px;
+                    }
+                }
+                Text {
+                    text: "Trix";
+                    font-size: 15px;
+                    font-weight: 600;
+                    color: T.text;
+                    vertical-alignment: center;
+                }
+            }
+            DragArea {
+                start-drag => { root.start-drag(); }
+                toggle-maximize => { root.toggle-maximize(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: T.s0;
+            // Centres the 32 px tabs in the 48 px bar.
+            padding-top: 8px;
+            padding-bottom: 8px;
+            Tab { text: "Clips"; active: true; }
+            Tab { text: "Shots"; }
+            Tab { text: "Settings"; }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            DragArea {
+                start-drag => { root.start-drag(); }
+                toggle-maximize => { root.toggle-maximize(); }
+            }
+        }
+        VerticalLayout {
+            // Without this the capsule shares the spare width with the drag
+            // area beside it and stretches across the bar.
+            horizontal-stretch: 0;
+            alignment: center;
+            Capsule { }
+        }
+        Rectangle {
+            width: T.s3;
+            DragArea {
+                start-drag => { root.start-drag(); }
+                toggle-maximize => { root.toggle-maximize(); }
+            }
+        }
+        CaptionButton {
+            icon: @image-url("icons/minimize.svg");
+            clicked => { root.minimize(); }
+        }
+        CaptionButton {
+            icon: root.maximized ? @image-url("icons/restore.svg") : @image-url("icons/maximize.svg");
+            clicked => { root.toggle-maximize(); }
+        }
+        CaptionButton {
+            icon: @image-url("icons/close.svg");
+            close: true;
+            clicked => { root.close(); }
+        }
+    }
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: T.line;
+    }
+}
+
+component Thumb inherits Rectangle {
+    in property <image> source;
+    in property <string> duration;
+    in property <length> radius;
+    in property <length> badge-inset;
+    border-radius: radius;
+    background: T.surface;
+    clip: true;
+    Image {
+        source: root.source;
+        image-fit: cover;
+    }
+    Rectangle {
+        border-radius: root.radius;
+        border-width: 2px;
+        border-color: ta.has-hover ? #3D8BFFB3 : transparent;
+    }
+    badge := DurationBadge {
+        text: root.duration;
+        x: parent.width - self.width - root.badge-inset;
+        y: parent.height - self.height - root.badge-inset;
+    }
+    ta := TouchArea { mouse-cursor: pointer; }
+}
+
+component CardView inherits VerticalLayout {
+    in property <Card> card;
+    in property <length> card-w;
+    width: card-w;
+    spacing: T.s2;
+    Thumb {
+        height: root.card-w / 1.6;
+        source: root.card.thumb;
+        duration: root.card.duration;
+        radius: 10px;
+        badge-inset: T.s2;
+    }
+    VerticalLayout {
+        HorizontalLayout {
+            spacing: T.s1;
+            if root.card.favorite: Icon {
+                source: @image-url("icons/star.svg");
+                tint: T.fav;
+                width: 13px;
+            }
+            Text {
+                text: root.card.title;
+                font-size: T.t-label;
+                font-weight: 600;
+                color: T.text;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+        }
+        Text {
+            text: root.card.meta;
+            font-size: T.t-meta;
+            color: T.faint;
+        }
+    }
+}
+
+component HeroRow inherits VerticalLayout {
+    in property <Row> item;
+    padding-left: T.s8;
+    padding-right: T.s8;
+    padding-top: T.s8;
+    HorizontalLayout {
+            spacing: T.s8;
+            padding-bottom: T.s8;
+            alignment: start;
+            Rectangle {
+                width: 448px;
+                height: 280px;
+                Thumb {
+                    source: root.item.cards[0].thumb;
+                    duration: root.item.cards[0].duration;
+                    radius: 12px;
+                    badge-inset: T.s3;
+                }
+                Rectangle {
+                    width: 56px;
+                    height: 56px;
+                    border-radius: 28px;
+                    background: #FFFFFFF0;
+                    Icon {
+                        source: @image-url("icons/play.svg");
+                        tint: T.bg;
+                        width: 24px;
+                        height: 24px;
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                spacing: T.s2;
+                horizontal-stretch: 1;
+                Text {
+                    text: root.item.eyebrow;
+                    font-size: T.t-meta;
+                    font-weight: 600;
+                    color: T.faint;
+                }
+                Text {
+                    text: root.item.label;
+                    font-family: T.display-font;
+                    font-size: T.t-hero;
+                    font-weight: 600;
+                    color: T.text;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.item.detail;
+                    font-size: T.t-label;
+                    color: T.dim;
+                }
+                HorizontalLayout {
+                    spacing: T.s2;
+                    alignment: start;
+                    Icon {
+                        source: @image-url("icons/chip.svg");
+                        tint: T.faint;
+                        width: 16px;
+                    }
+                    Text {
+                        text: root.item.encoder;
+                        color: T.faint;
+                        vertical-alignment: center;
+                    }
+                }
+                HorizontalLayout {
+                    padding-top: T.s2;
+                    spacing: T.s2;
+                    alignment: start;
+                    Button { text: "Play"; icon: @image-url("icons/play.svg"); primary: true; }
+                    Button { text: "Trim"; icon: @image-url("icons/trim.svg"); }
+                    Button { text: "Show in folder"; icon: @image-url("icons/folder.svg"); }
+                    Rectangle {
+                        width: 36px;
+                        height: 36px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: T.edge;
+                        background: more-ta.has-hover ? T.raised-hover : T.raised;
+                        Icon {
+                            source: @image-url("icons/more.svg");
+                            tint: T.text;
+                            width: 16px;
+                            height: 16px;
+                        }
+                        more-ta := TouchArea { mouse-cursor: pointer; }
+                    }
+                }
+            }
+    }
+    Rectangle {
+        height: 1px;
+        background: T.line;
+    }
+}
+
+component DayRow inherits HorizontalLayout {
+    in property <Row> item;
+    padding-left: T.s8;
+    padding-right: T.s8;
+    padding-top: T.s6;
+    padding-bottom: T.s3;
+    spacing: T.s3;
+    Text {
+        text: root.item.label;
+        font-size: T.t-head;
+        font-weight: 600;
+        color: T.text;
+        vertical-alignment: center;
+    }
+    Text {
+        text: root.item.detail;
+        font-size: T.t-meta;
+        color: T.faint;
+        vertical-alignment: center;
+    }
+    Rectangle { horizontal-stretch: 1; }
+    if root.item.first: GhostButton { text: "Select"; icon: @image-url("icons/select.svg"); }
+    if root.item.first: GhostButton { text: "Newest first"; icon: @image-url("icons/chevron-down.svg"); icon-after: true; }
+}
+
+component CardsRow inherits HorizontalLayout {
+    in property <Row> item;
+    in property <length> card-w;
+    padding-left: T.s8;
+    padding-right: T.s8;
+    padding-bottom: T.s6;
+    spacing: T.s4;
+    alignment: start;
+    for card in root.item.cards: CardView {
+        card: card;
+        card-w: root.card-w;
+    }
+}
+
+component RowView inherits VerticalLayout {
+    in property <Row> item;
+    in property <length> card-w;
+    if root.item.kind == 0: HeroRow { item: root.item; }
+    if root.item.kind == 1: DayRow { item: root.item; }
+    if root.item.kind == 2: CardsRow { item: root.item; card-w: root.card-w; }
+    if root.item.kind == 3: Rectangle { height: T.s8; }
+}
+
+export component LibraryWindow inherits Window {
+    in property <[Row]> rows;
+    in property <int> columns: 4;
+    in property <bool> win-maximized;
+    callback start-drag();
+    callback toggle-maximize();
+    callback minimize-window();
+    callback close-window();
+    callback width-changed(length);
+
+    title: "Trix";
+    no-frame: true;
+    preferred-width: 1180px;
+    preferred-height: 760px;
+    min-width: 880px;
+    min-height: 560px;
+    background: T.bg;
+    default-font-family: "Segoe UI Variable Text";
+    default-font-size: T.t-body;
+
+    changed width => { root.width-changed(self.width); }
+
+    VerticalLayout {
+        TitleBar {
+            maximized: root.win-maximized;
+            start-drag => { root.start-drag(); }
+            toggle-maximize => { root.toggle-maximize(); }
+            minimize => { root.minimize-window(); }
+            close => { root.close-window(); }
+        }
+        list := ListView {
+            for row in root.rows: RowView {
+                item: row;
+                card-w: (list.visible-width - 2 * T.s8 - (root.columns - 1) * T.s4) / root.columns;
+            }
+        }
+    }
+}

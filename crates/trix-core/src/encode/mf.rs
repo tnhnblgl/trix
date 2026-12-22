@@ -483,14 +483,23 @@ fn configure_video_transform(
             tracing::info!("video encoder MFT active (no attributes exposed)");
             return;
         };
-        let name = allocated_string(&attrs, &MFT_FRIENDLY_NAME_Attribute)
-            .unwrap_or_else(|| "<unnamed>".into());
+        let name = mft_name(&attrs).unwrap_or_else(|| "<unnamed>".into());
         let hardware = allocated_string(&attrs, &MFT_ENUM_HARDWARE_URL_Attribute).is_some();
         tracing::info!(encoder = %name, hardware, "sink writer video encoder");
     }
 }
 
-pub(crate) fn allocated_string(attrs: &IMFAttributes, key: &GUID) -> Option<String> {
+/// What an encoder or decoder calls itself.
+pub(crate) fn mft_name(attrs: &IMFAttributes) -> Option<String> {
+    allocated_string(attrs, &MFT_FRIENDLY_NAME_Attribute).map(|name| readable(&name))
+}
+
+/// Intel's driver registers its names with the registered sign decoded wrongly.
+fn readable(name: &str) -> String {
+    name.replace("\u{c2}\u{ae}", "\u{ae}")
+}
+
+fn allocated_string(attrs: &IMFAttributes, key: &GUID) -> Option<String> {
     let mut value = PWSTR::null();
     let mut length = 0u32;
     unsafe {
@@ -501,5 +510,20 @@ pub(crate) fn allocated_string(attrs: &IMFAttributes, key: &GUID) -> Option<Stri
         let s = value.to_string().ok();
         CoTaskMemFree(Some(value.as_ptr() as *const _));
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_shown_the_way_they_were_meant() {
+        // As Intel's driver registers it, letter for letter.
+        let registered = "Intel\u{c2}\u{ae} Quick Sync Video H.264 Encoder MFT";
+        assert_eq!(readable(registered), "Intel® Quick Sync Video H.264 Encoder MFT");
+        for fine in ["Intel® Quick Sync Video H.264 Encoder MFT", "NVIDIA H.264 Encoder MFT"] {
+            assert_eq!(readable(fine), fine);
+        }
     }
 }

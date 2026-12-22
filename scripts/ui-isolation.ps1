@@ -1,4 +1,8 @@
-# Spec 3.2: trix-ui must not depend on trix-core, directly or transitively.
+# Spec 3.2: no window may depend on trix-core, directly or transitively: neither
+# trix-ui, nor trix-window, which replaces it in 2.0, nor the trix-client under
+# both. trix-window may not depend on trix-daemon either. The two end up in one
+# program, so nothing but this keeps them apart. And what 2.0 is built on may not
+# depend on Tauri, or it would carry a second UI toolkit along.
 #
 # This is the only automated thing standing between the published control
 # protocol and a first-party UI that quietly grows privileged access. Once the
@@ -12,26 +16,41 @@ $ErrorActionPreference = 'Stop'
 
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
-    # -e no-dev: a dev-dependency on the engine in a test would be a different
-    # (and much smaller) problem than the shipped binary linking it.
-    $tree = & cargo tree -p trix-ui -e no-dev 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "FAIL: cargo tree failed"
-        $tree | ForEach-Object { Write-Host "  $_" }
-        exit 1
-    }
+    $rules = @(
+        @{ Crate = 'trix-ui'; Forbidden = 'trix-core' }
+        @{ Crate = 'trix-client'; Forbidden = 'trix-core' }
+        @{ Crate = 'trix-client'; Forbidden = 'tauri' }
+        @{ Crate = 'trix-window'; Forbidden = 'trix-core' }
+        @{ Crate = 'trix-window'; Forbidden = 'trix-daemon' }
+        @{ Crate = 'trix-window'; Forbidden = 'tauri' }
+    )
+    $broken = $false
+    foreach ($rule in $rules) {
+        # -e no-dev: a dev-dependency on the engine in a test would be a
+        # different (and much smaller) problem than the shipped binary linking it.
+        #
+        # No `2>&1`: under 'Stop', PowerShell 5.1 turns anything cargo says on
+        # stderr into a failure, and an editor running cargo at the same moment
+        # is enough to make it say "waiting for file lock". Unredirected, it
+        # goes to the console, where a real error is wanted anyway.
+        $tree = & cargo tree -p $rule.Crate -e no-dev --prefix none
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "FAIL: cargo tree failed for $($rule.Crate)"
+            exit 1
+        }
 
-    $offenders = @($tree | Where-Object { $_ -match '\btrix-core\b' })
-    if ($offenders.Count -gt 0) {
-        Write-Host "FAIL: trix-ui depends on trix-core (spec 3.2)"
-        # ForEach-Object rather than .Trim() over the array: under
-        # Set-StrictMode member enumeration on an empty array is an error, and
-        # this branch is one edit away from being reachable with none.
-        $offenders | ForEach-Object { Write-Host "  $($_.Trim())" }
-        exit 1
+        # The whole package name, so that `tauri` is not found in `tauri-utils`.
+        $offenders = @($tree | Where-Object { $_ -match "^$([regex]::Escape($rule.Forbidden)) v" } | Select-Object -Unique)
+        if ($offenders.Count -gt 0) {
+            Write-Host "FAIL: $($rule.Crate) depends on $($rule.Forbidden) (spec 3.2)"
+            $offenders | ForEach-Object { Write-Host "  $_" }
+            $broken = $true
+        }
+        else {
+            Write-Host "OK: $($rule.Crate) does not depend on $($rule.Forbidden)"
+        }
     }
-
-    Write-Host "OK: trix-ui does not depend on trix-core"
+    if ($broken) { exit 1 }
     exit 0
 }
 finally {

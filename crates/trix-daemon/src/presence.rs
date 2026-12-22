@@ -231,10 +231,9 @@ fn read_frame(reader: &mut impl Read) -> Result<(u32, Vec<u8>)> {
 /// Strictly one thread, and strictly write-then-read. That is not a
 /// simplification, it is the requirement: the pipe is opened without
 /// `FILE_FLAG_OVERLAPPED`, so a blocking read parked on this handle would stall
-/// a write issued from anywhere else — the same trap `trix-ui`'s
-/// `pipe_reader.rs` exists to work around on the control socket. Here there is
-/// nothing to work around, because there is never more than one operation in
-/// flight.
+/// a write issued from anywhere else — the same trap `trix-pipe` exists to work
+/// around on the control socket. Here there is nothing to work around, because
+/// there is never more than one operation in flight.
 ///
 /// The cost of that simplicity is the one caveat worth stating plainly: a
 /// Discord that accepts a frame and then never answers parks this thread

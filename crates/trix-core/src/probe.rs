@@ -17,9 +17,8 @@ use windows::{
         Media::MediaFoundation::{
             IMFActivate, MF_API_VERSION, MF_SDK_VERSION, MFMediaType_Video, MFSTARTUP_NOSOCKET,
             MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
-            MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
-            MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264,
-            MFVideoFormat_HEVC,
+            MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
+            MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
         },
         System::{
             Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
@@ -27,9 +26,11 @@ use windows::{
             SystemInformation::OSVERSIONINFOW,
         },
     },
-    core::{GUID, PWSTR, s, w},
+    core::{GUID, s, w},
 };
 use windows_capture::monitor::Monitor;
+
+use crate::encode::mf::mft_name;
 
 pub fn run() -> Result<()> {
     println!("trix probe — platform capability report");
@@ -405,29 +406,13 @@ fn enum_encoders(
         // Take ownership so the interface is released when dropped.
         let activate = unsafe { std::ptr::read(activates.add(i)) };
         if let Some(activate) = activate {
-            names.push(friendly_name(&activate));
+            names.push(mft_name(&activate).unwrap_or_else(|| "<unnamed encoder>".into()));
         }
     }
     if !activates.is_null() {
         unsafe { CoTaskMemFree(Some(activates as *const _)) };
     }
     Ok(names)
-}
-
-fn friendly_name(activate: &IMFActivate) -> String {
-    let mut value = PWSTR::null();
-    let mut length = 0u32;
-    let result = unsafe {
-        activate.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut value, &mut length)
-    };
-    match result {
-        Ok(()) if !value.is_null() => {
-            let name = unsafe { value.to_string() }.unwrap_or_else(|_| "<invalid utf-16>".into());
-            unsafe { CoTaskMemFree(Some(value.as_ptr() as *const _)) };
-            name
-        }
-        _ => "<unnamed encoder>".into(),
-    }
 }
 
 #[cfg(test)]

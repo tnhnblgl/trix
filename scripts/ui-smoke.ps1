@@ -87,7 +87,7 @@ clip_hotkey = "ctrl+alt+shift+f7"
 # stdout and stderr redirected to separate files and diffing them; every line
 # it prints, including "client connected", landed in stdout. Both streams are
 # still captured and searched below so this check does not silently start
-# failing if a future change to init_tracing (crates/trix-daemon/src/main.rs)
+# failing if a future change to init_tracing (crates/trix-daemon/src/run.rs)
 # moves the writer.
 $daemonOutLog = Join-Path $scratch 'daemon.out.log'
 $daemonErrLog = Join-Path $scratch 'daemon.err.log'
@@ -166,7 +166,7 @@ try {
             Start-Sleep -Milliseconds 250
         }
         Check 'the app reconnects on its own once a daemon exists' $connected `
-            "no 'client connected' in $daemonOutLog or $daemonErrLog within 10s -- the backoff loop in daemon.rs"
+            "no 'client connected' in $daemonOutLog or $daemonErrLog within 10s -- the backoff loop in trix-client's daemon.rs"
     }
     else {
         Check 'the app reconnects on its own once a daemon exists' $false "trix-daemon.exe was not built; see above"

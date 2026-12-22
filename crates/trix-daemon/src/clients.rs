@@ -22,7 +22,7 @@ pub type ClientId = u64;
 ///
 /// 256 is chosen against the fastest stream this protocol has: `stats` at
 /// 1 Hz (spec §4.4) plus the occasional `clip_saved`/`armed`. A healthy client
-/// drains every `EVENT_POLL_MS` (25 ms, `pipe.rs`), so 256 queued lines is
+/// is sent each of them at once, so 256 queued lines is
 /// roughly four minutes of backlog — far past any transient scheduling hiccup,
 /// GC pause, or debugger breakpoint, and comfortably short of the burst a
 /// genuinely stuck client produces. The memory bound it buys is what matters:
@@ -64,8 +64,8 @@ impl Clients {
         id
     }
 
-    /// A clone of `id`'s eviction flag, for that client's session thread to
-    /// poll. `None` once the client is gone from the registry — callers ask
+    /// A clone of `id`'s eviction flag, for that client's session to look at.
+    /// `None` once the client is gone from the registry — callers ask
     /// immediately after [`Self::register`], while the entry certainly exists.
     pub fn eviction_flag(&self, id: ClientId) -> Option<Arc<AtomicBool>> {
         self.lock().iter().find(|c| c.id == id).map(|c| Arc::clone(&c.evicted))

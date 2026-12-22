@@ -1,0 +1,19 @@
+[package]
+name = "trix-pipe"
+version.workspace = true
+edition.workspace = true
+description = "Both ends of Trix's control pipe, read and written side by side"
+
+[dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+# `QueryThreadCycleTime`, with which the tests check what waiting costs.
+[dev-dependencies]
+windows = { version = "0.62", features = ["Win32_System_WindowsProgramming"] }

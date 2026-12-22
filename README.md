@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/logo-transparent.png" width="112" alt="Trix logo">
+<img src="assets/logo-transparent.png" width="80" alt="Trix logo">
 
 # Trix
 
@@ -9,7 +9,7 @@
 [![Version](https://img.shields.io/badge/version-1.6.1-2b7fff)](https://github.com/tnhnblgl/trix/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)](#requirements)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-CE422B)](https://www.rust-lang.org/)
-[![Tests](https://img.shields.io/badge/tests-693%20passing-3fb950)](#verification)
+[![Tests](https://img.shields.io/badge/tests-1%2C171%20passing-3fb950)](#verification)
 [![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
 
 </div>
@@ -220,6 +220,10 @@ cargo build --release -p trix-ui --features tauri/custom-protocol
 > `cargo tauri` CLI reaches the same feature by injecting a `[features]` block into
 > `crates/trix-ui/Cargo.toml`; passing it to cargo directly touches no file.
 
+The app of 2.0 is being built beside this one. `powershell -File scripts/build-app.ps1` makes
+`target/app/Trix.exe`. Cargo itself calls it `trix-app.exe`, because Windows does not tell
+`Trix.exe` from the command line's `trix.exe`.
+
 Release binaries land in `target/release/`. The release profile is hardened: `lto = "fat"`,
 `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`.
 
@@ -229,22 +233,27 @@ Release binaries land in `target/release/`. The release profile is hardened: `lt
 | --- | --- | --- |
 | [`trix-core`](crates/trix-core) | — | The engine: capture, encode, replay ring, mux. No CLI, no argument parsing. |
 | [`trix-proto`](crates/trix-proto) | — | Wire types only — `Request`/`Response`/`Event`, `ClipMeta`. serde only, no `windows-rs`, no `unsafe`. |
+| [`trix-pipe`](crates/trix-pipe) | — | The named pipe under the protocol, for both ends: waiting for one side never holds up the other, and costs nothing. |
 | [`trix-daemon`](crates/trix-daemon) | `trix-daemon.exe` | Control socket, arm/disarm/clip, clip library, config, hotkeys, tray. |
-| [`trix-ui`](crates/trix-ui) | `trix-ui.exe` | Tauri v2 + Svelte 5 desktop app. |
+| [`trix-client`](crates/trix-client) | — | Everything a window needs besides being one: finding, starting and talking to the daemon, and updating Trix. |
+| [`trix-ui`](crates/trix-ui) | `trix-ui.exe` | Tauri v2 + Svelte 5 desktop app, on top of `trix-client`. |
+| [`trix-window`](crates/trix-window) | — | The window of 2.0, drawn with [gpui](https://crates.io/crates/gpui). Replaces `trix-ui` once it can do everything that one can. |
+| [`trix-app`](crates/trix-app) | `Trix.exe` | 2.0 as one program: `trix-window`, and behind `--background` the recorder of `trix-daemon`. |
 | [`trix-cli`](crates/trix-cli) | `trix.exe` | Command-line interface and the engine's verification harness. |
 
-`trix-ui` **deliberately does not depend on `trix-core`.** Every capability it has arrives over the
-control socket, which is the only thing that keeps that socket good enough for a third-party UI to
-use. `scripts/ui-isolation.ps1` enforces it. For the same reason `trix-cli` depends on the engine
-*directly* rather than through the daemon — it is the ground-truth harness, and putting it behind
-the daemon would put the thing under test behind the thing under test.
+`trix-ui`, `trix-window` and `trix-client` **deliberately do not depend on `trix-core`.** Every
+capability they have arrives over the control socket, which is the only thing that keeps that
+socket good enough for a third-party UI to use. `scripts/ui-isolation.ps1` enforces it. For the
+same reason `trix-cli` depends on the engine *directly* rather than through the daemon — it is the
+ground-truth harness, and putting it behind the daemon would put the thing under test behind the
+thing under test.
 
 Roughly 25,600 lines of Rust and 7,400 of TypeScript/Svelte, against 307 crates and exactly one
 runtime npm dependency (`@tauri-apps/api`). The frontend bundle is 120 KB of JS and 23 KB of CSS.
 
 ## Verification
 
-**693 tests pass, none fail** — 425 across the Rust workspace, 268 in the frontend.
+**1,171 tests pass, none fail** — 903 across the Rust workspace, 268 in the frontend.
 
 ```bash
 cargo test --workspace
@@ -257,7 +266,11 @@ Beyond unit tests, `scripts/` holds the hardware-in-the-loop gates that unit tes
 | --- | --- |
 | `arm-cycle-leak.ps1` | Repeated arm/disarm cycles do not leak memory or handles |
 | `protocol-smoke.ps1` | The control socket honours its documented contract |
-| `ui-isolation.ps1` | `trix-ui` has not grown a dependency on the engine |
+| `recorder-states-smoke.ps1` | The recorder says when it is not recording and why, and goes back to it by itself |
+| `app-smoke.ps1` | The 2.0 app with its real window: first run, pill, keyboard, second start, crashes, quitting, everything that can be done with clips, on the page of one and with screenshots, settings and how a recording takes them up, another recorder in the way |
+| `measure-window.ps1` | What the 2.0 window costs while it is open, against the limits in its spec |
+| `recorder-cost.ps1` | What recording costs: memory, CPU, lost frames |
+| `ui-isolation.ps1` | No window has grown a dependency on the engine, and 2.0 has none on the old UI toolkit |
 | `update-smoke.ps1` | The updater downloads, verifies and replaces correctly |
 | `daemon-smoke.ps1` | The daemon starts, arms, clips and shuts down cleanly |
 | `ship-zip.ps1` | A release zip is refusable — see below |

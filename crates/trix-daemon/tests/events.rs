@@ -1,20 +1,15 @@
-//! The unsolicited-event path (`pipe.rs`'s `serve_one`): a client that
-//! connects and never sends a byte must still receive a broadcast.
-//!
-//! This is the whole reason the session loop polls with `PeekNamedPipe` every
-//! `EVENT_POLL_MS` instead of blocking in `read_line_capped`. A synchronous
-//! named pipe serializes I/O on the file object, so a client parked in a read
-//! cannot be written to from another thread — an idle UI would not see
-//! `clip_saved` until it happened to send its next command, which spec §4.4
-//! forbids. Only a real pipe can exercise that, hence an integration test.
+//! What `pipe.rs` tells a client unasked: at once, even if the client never sends
+//! a byte, after the answer to a request that caused it, and only for as long as
+//! somebody reads it. Only a real pipe shows any of that.
 
-use std::io::Read;
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{Sender, SyncSender};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel};
 use std::time::{Duration, Instant};
 
-use trix_daemon::clients::Clients;
+use serde_json::{Value, json};
+use trix_daemon::clients::{Clients, OUTBOUND_QUEUE_DEPTH};
 use trix_daemon::pipe::{self, ClientHandler};
 use trix_proto::{Event, Request, Response};
 
@@ -37,9 +32,11 @@ impl ClientHandler for EventHandler {
         self.clients.unregister(client);
     }
 
-    /// Never called in this test: the client under test sends nothing at all.
+    /// Every request changes something that all clients are told about, as `arm`
+    /// does.
     fn dispatch(&self, _client: u64, request: &Request) -> Response {
-        Response::ok(request.id, serde_json::Value::Null)
+        self.clients.broadcast(&Event::new("armed", Value::Null));
+        Response::ok(request.id, Value::Null)
     }
 
     /// Forwarded to the registry, exactly as the production handler
@@ -57,14 +54,48 @@ impl ClientHandler for EventHandler {
     }
 }
 
+/// Serves on a private name and connects one client to it.
+///
+/// Not `pipe::PIPE_NAME`: binding the real production pipe here would race an
+/// actually-running `trix-daemon.exe` for `FILE_FLAG_FIRST_PIPE_INSTANCE` and,
+/// if that daemon won, a test would silently exercise its already-built binary
+/// instead of this crate's code — passing either way. The pid also keeps this
+/// from colliding with the other test binaries under a parallel runner.
+fn one_client(test: &str) -> (Arc<EventHandler>, u64, std::fs::File) {
+    let name = format!(r"\\.\pipe\trix-events-{test}-test-{}", std::process::id());
+
+    // `serve_at` only returns on error — it loops forever on success — so
+    // anything arriving on `failed` always means the bind/serve failed.
+    // Sending it turns that failure into a loud assertion instead of a silent
+    // fallthrough to whatever else happens to be listening on the name.
+    let (failure, failed) = channel::<anyhow::Error>();
+    let (connected_tx, connected) = channel::<u64>();
+    let handler = Arc::new(EventHandler { clients: Clients::default(), connected: connected_tx });
+
+    let serve_name = name.clone();
+    let serve_handler = Arc::clone(&handler);
+    // The test process exiting tears this thread down; there is nothing to join.
+    std::thread::spawn(move || {
+        if let Err(e) = pipe::serve_at(&serve_name, serve_handler) {
+            let _ = failure.send(e);
+        }
+    });
+
+    let client = connect_client(&name, &failed);
+    // Wait for the *server* to have registered the connection. Opening the file
+    // only proves the client end exists; broadcasting before `client_connected`
+    // ran would send to an empty registry and prove nothing.
+    let id = connected
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the server should register the connection");
+    (handler, id, client)
+}
+
 /// Connects a client to `name`, retrying briefly while the background thread
 /// reaches its first `CreateNamedPipeW`. Polls `serve_failure` on every retry
 /// so a bind failure is reported directly instead of as a generic timeout.
 /// Same shape as `over_cap_error_survives_close.rs`'s helper.
-fn connect_client(
-    name: &str,
-    serve_failure: &std::sync::mpsc::Receiver<anyhow::Error>,
-) -> std::fs::File {
+fn connect_client(name: &str, serve_failure: &Receiver<anyhow::Error>) -> std::fs::File {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match std::fs::OpenOptions::new().read(true).write(true).open(name) {
@@ -80,75 +111,93 @@ fn connect_client(
     }
 }
 
+/// The lines the client gets, read on a thread of its own so that one that never
+/// comes is a timeout and does not hang the suite. The channel ends when the
+/// connection does.
+fn lines_of(client: std::fs::File) -> Receiver<String> {
+    let (line_tx, lines) = channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(client).lines().map_while(Result::ok) {
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    lines
+}
+
+/// This is why an answer and an event are written by two threads: the one that
+/// answers is waiting for a request that an idle window has no reason to send.
+/// Spec §4.4 wants `clip_saved` to arrive all the same.
 #[test]
 fn an_idle_client_that_never_sends_a_request_still_receives_an_event() {
-    // A private name, not `pipe::PIPE_NAME`: binding the real production pipe
-    // here would race an actually-running `trix-daemon.exe` for
-    // `FILE_FLAG_FIRST_PIPE_INSTANCE` and, if that daemon won, this test would
-    // silently exercise its already-built binary instead of this crate's code —
-    // passing either way. The pid also keeps this from colliding with the
-    // over-cap test under a parallel runner.
-    let name = format!(r"\\.\pipe\trix-events-test-{}", std::process::id());
+    let (handler, _, client) = one_client("idle");
+    let lines = lines_of(client);
 
-    // `serve_at` only returns on error — it loops forever on success — so
-    // anything arriving on `result_rx` always means the bind/serve failed.
-    // Sending it turns that failure into a loud assertion instead of a silent
-    // fallthrough to whatever else happens to be listening on the name.
-    let (result_tx, result_rx) = std::sync::mpsc::channel::<anyhow::Error>();
-    let (connected_tx, connected_rx) = std::sync::mpsc::channel::<u64>();
-    let handler = Arc::new(EventHandler { clients: Clients::default(), connected: connected_tx });
+    // The client has not written a single byte, and never will.
+    handler.clients.broadcast(&Event::new("clip_saved", Value::Null));
 
-    let serve_name = name.clone();
-    let serve_handler = Arc::clone(&handler);
-    std::thread::Builder::new()
-        .name("test-pipe-serve".into())
-        .spawn(move || {
-            // The test process exiting tears this thread down; `serve_at`
-            // loops forever on success, so there is nothing to join.
-            if let Err(e) = pipe::serve_at(&serve_name, serve_handler) {
-                let _ = result_tx.send(e);
-            }
-        })
-        .expect("failed to spawn the serve thread");
-
-    let mut client = connect_client(&name, &result_rx);
-
-    // Wait for the *server* to have registered the connection. Opening the file
-    // only proves the client end exists; broadcasting before `client_connected`
-    // ran would send to an empty registry and prove nothing.
-    connected_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("the server should register the connection");
-
-    // Read on its own thread so a failure to deliver shows up as a 2 s timeout
-    // rather than hanging the suite forever on a blocking pipe read.
-    let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
-    std::thread::Builder::new()
-        .name("test-event-reader".into())
-        .spawn(move || {
-            let mut bytes = Vec::new();
-            let mut byte = [0u8; 1];
-            while let Ok(1) = client.read(&mut byte) {
-                if byte[0] == b'\n' {
-                    break;
-                }
-                bytes.push(byte[0]);
-            }
-            let _ = line_tx.send(String::from_utf8_lossy(&bytes).into_owned());
-        })
-        .expect("failed to spawn the reader thread");
-
-    // The client above has not written a single byte, and never will.
-    handler.clients.broadcast(&Event::new("clip_saved", serde_json::Value::Null));
-
-    let text = line_rx.recv_timeout(Duration::from_secs(2)).expect(
-        "an idle client must receive a broadcast without sending a request first — a timeout \
-         here means the session loop is parked in a blocking read",
-    );
-
+    let text = lines
+        .recv_timeout(Duration::from_secs(2))
+        .expect("an idle client must receive a broadcast without sending a request first");
     // Asserted on the decoded `event` field rather than the raw bytes: this
     // test is about delivery, not about JSON key order.
     let event: Event = serde_json::from_str(&text)
         .unwrap_or_else(|e| panic!("event line did not decode as JSON: {e}\nline: {text}"));
     assert_eq!(event.event, "clip_saved");
+}
+
+/// The order clients are used to. An answer says what things are like now; an
+/// event that overtook it would be applied first and then be undone by it.
+#[test]
+fn an_event_that_a_request_causes_comes_after_the_answer() {
+    let (_handler, _, client) = one_client("order");
+    let mut asks = client.try_clone().expect("a second handle");
+    let mut hears = BufReader::new(client);
+
+    // Often, because the wrong order would not show up every time.
+    for id in 1..=200u64 {
+        asks.write_all(format!("{{\"id\":{id},\"cmd\":\"arm\"}}\n").as_bytes()).expect("ask");
+        let mut read = || {
+            let mut line = String::new();
+            hears.read_line(&mut line).expect("the recorder is still there");
+            serde_json::from_str::<Value>(&line).expect("a line is JSON")
+        };
+        let (first, second) = (read(), read());
+        assert_eq!(first["id"], json!(id), "the answer comes first: {first} {second}");
+        assert_eq!(second["event"], json!("armed"), "then what it caused: {first} {second}");
+    }
+}
+
+/// Dropping a client that does not read keeps the recorder's memory bounded.
+/// The client must also learn of it, or it would go on as a window that looks
+/// fine and never hears of another clip.
+#[test]
+fn a_client_that_was_given_up_on_is_disconnected_once_it_reads_again() {
+    let (handler, id, client) = one_client("evicted");
+
+    // Large enough to fill the pipe after a few dozen, then the queue.
+    let event = Event::new("stats", json!({ "filler": "x".repeat(1024) }));
+    let mut sent = 0;
+    while handler.clients.eviction_flag(id).is_some() {
+        handler.clients.broadcast(&event);
+        sent += 1;
+        assert!(sent < 10 * OUTBOUND_QUEUE_DEPTH, "nobody reads, so this has to end");
+    }
+
+    // The window comes back. It never sends anything, so the recorder is waiting
+    // for a request at this moment, and has to give that up as well.
+    let lines = lines_of(client);
+    let mut heard = 0;
+    let ended = loop {
+        match lines.recv_timeout(Duration::from_secs(5)) {
+            Ok(line) => {
+                serde_json::from_str::<Event>(&line).expect("no line is cut off");
+                heard += 1;
+            }
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(ended, std::sync::mpsc::RecvTimeoutError::Disconnected, "still connected");
+    assert!(heard < sent, "the backlog of a client that was given up on is not sent");
 }

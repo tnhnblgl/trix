@@ -60,14 +60,26 @@ impl Reason {
             Self::Capture => "capture",
         }
     }
+
+    /// The same thing in one sentence, for a person. The recorder's tray icon
+    /// and the window both say it, so they say it in the same words.
+    pub const fn sentence(self) -> &'static str {
+        match self {
+            Self::ClipDir => "The clips folder can't be used.",
+            Self::Monitor => "The chosen monitor isn't connected.",
+            Self::Encoder => "This graphics card has no video encoder Trix can use.",
+            Self::Busy => "Another Trix recording is running.",
+            Self::Capture => "The screen can't be captured right now.",
+        }
+    }
 }
 
 /// What stands in the way of a recording.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Problem {
     pub reason: Reason,
-    /// The recorder's own full words, for a log or a details line. Windows and
-    /// notifications put each [`Reason`] into their own.
+    /// The recorder's own full words, for a log or a details line. What a person
+    /// reads first is [`Reason::sentence`].
     pub message: String,
 }
 

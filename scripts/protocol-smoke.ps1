@@ -3,7 +3,8 @@
     Stage 2 gate for the Trix control protocol (spec §10, item 2 and 3):
     drives a scripted client through arm -> status -> clip -> library.list ->
     disarm over the \\.\pipe\trix-control named pipe, then confirms the CLI's
-    single-instance slot comes back. Exits nonzero on any failure.
+    single-instance slot comes back and that the recorder says goodbye when it
+    is asked to leave. Exits nonzero on any failure.
 
 .DESCRIPTION
     This script does not build anything and does not hand-verify playback —
@@ -22,12 +23,17 @@
     Path to trix-daemon.exe. Defaults to target\release\trix-daemon.exe next
     to this script's repo root.
 
+.PARAMETER DaemonArgs
+    What the daemon is started with. `--background` with Trix.exe, which is
+    also the window.
+
 .PARAMETER TrixPath
     Path to trix.exe. Defaults to target\release\trix.exe next to this
     script's repo root.
 #>
 param(
     [string]$DaemonPath,
+    [string[]]$DaemonArgs = @(),
     [string]$TrixPath
 )
 
@@ -43,6 +49,7 @@ if ([string]::IsNullOrEmpty($DaemonPath)) {
 if ([string]::IsNullOrEmpty($TrixPath)) {
     $TrixPath = Join-Path $RepoRoot 'target\release\trix.exe'
 }
+$DaemonName = [System.IO.Path]::GetFileNameWithoutExtension($DaemonPath)
 
 # --- Bookkeeping --------------------------------------------------------------
 
@@ -256,7 +263,7 @@ try {
     # still exits 0 with a one-frame clip -- this is not optional, so it goes
     # through Confirm-Check like every other check rather than a bare throw,
     # so it shows up in the SUMMARY receipt too.
-    Write-Host "[1/10] Checking the session is not locked..."
+    Write-Host "[1/11] Checking the session is not locked..."
     $logonUiRunning = [bool](Get-Process -Name 'LogonUI' -ErrorAction SilentlyContinue)
     Confirm-Check "session is not locked (LogonUI is not running)" (-not $logonUiRunning) `
         "Windows Graphics Capture stops delivering frames on a locked desktop and this run would silently produce a bogus one-frame clip -- unlock the session and re-run"
@@ -271,17 +278,17 @@ try {
     # Only (b) used to be asked. (a) is the one that catches plain
     # `cargo build --release` having skipped trix-daemon: a week-old binary,
     # freshly launched, passes (b) with room to spare.
-    Write-Host "[2/10] Ensuring trix-daemon is running..."
+    Write-Host "[2/11] Ensuring trix-daemon is running..."
     if (-not (Test-Path $DaemonPath)) { throw "daemon binary not found: $DaemonPath" }
     if (-not (Test-Path $TrixPath)) { throw "trix binary not found: $TrixPath" }
 
     $newestSource = Get-NewestSourceFile -RepoRoot $RepoRoot
     $daemonWrite = (Get-Item $DaemonPath).LastWriteTime
-    Confirm-Check "trix-daemon.exe ($daemonWrite) is newer than the newest source file ($($newestSource.Name), $($newestSource.LastWriteTime))" `
+    Confirm-Check "$DaemonName.exe ($daemonWrite) is newer than the newest source file ($($newestSource.Name), $($newestSource.LastWriteTime))" `
         ($daemonWrite -gt $newestSource.LastWriteTime) `
         "rebuild with 'cargo build --release --workspace' -- this gate would otherwise report on a binary that is not the checked-out code"
 
-    $existing = Get-Process -Name 'trix-daemon' -ErrorAction SilentlyContinue
+    $existing = Get-Process -Name $DaemonName -ErrorAction SilentlyContinue
     if ($existing) {
         $procs = @($existing)
         $pids = ($procs | ForEach-Object { $_.Id }) -join ','
@@ -308,8 +315,12 @@ try {
         $errLog = Join-Path $env:TEMP 'trix-daemon-smoke.err.log'
         if (Test-Path $outLog) { Remove-Item $outLog -Force }
         if (Test-Path $errLog) { Remove-Item $errLog -Force }
-        $daemonProcess = Start-Process -FilePath $DaemonPath -PassThru -WindowStyle Hidden `
-            -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+        $start = @{
+            FilePath = $DaemonPath; PassThru = $true; WindowStyle = 'Hidden'
+            RedirectStandardOutput = $outLog; RedirectStandardError = $errLog
+        }
+        if ($DaemonArgs.Count -gt 0) { $start.ArgumentList = $DaemonArgs }
+        $daemonProcess = Start-Process @start
         $startedDaemon = $true
 
         $ready = $false
@@ -333,7 +344,7 @@ try {
     }
 
     # Step 3 -- connect, arm, assert ok:true and a non-empty encoder name.
-    Write-Host "[3/10] Connecting and arming..."
+    Write-Host "[3/11] Connecting and arming..."
     $conn = Connect-TrixControl
     $armTime = Get-Date
     $armResp = Send-TrixCommand -Conn $conn -Cmd 'arm' -TimeoutMs 15000
@@ -360,7 +371,7 @@ try {
     Write-Host "  armed. encoder = $encoder, clip_dir = $clipDir, ring_seconds_total = $ringSecondsTotal"
 
     # Step 4 -- wait for the ring to fill, then check status.
-    Write-Host "[4/10] Waiting 10s for the replay ring to fill..."
+    Write-Host "[4/11] Waiting 10s for the replay ring to fill..."
     Start-Sleep -Seconds 10
     $statusResp = Send-TrixCommand -Conn $conn -Cmd 'status'
     Confirm-Check "status returns ok:true" ([bool]$statusResp.ok) (Get-JsonProp $statusResp 'error')
@@ -407,7 +418,7 @@ try {
         ($ringUsed -ge ($ringSecondsTotal * 0.9))
 
     # Step 5 -- clip.
-    Write-Host "[5/10] Requesting a clip..."
+    Write-Host "[5/11] Requesting a clip..."
     $clipResp = Send-TrixCommand -Conn $conn -Cmd 'clip' -TimeoutMs 15000
     Confirm-Check "clip returns ok:true" ([bool]$clipResp.ok) (Get-JsonProp $clipResp 'error')
     $clipId = $clipResp.data.id
@@ -415,7 +426,7 @@ try {
     Write-Host "  clip id = $clipId"
 
     # Step 6 -- the clip on disk: mp4 size, sidecar keys, duration, encoder.
-    Write-Host "[6/10] Verifying the clip on disk..."
+    Write-Host "[6/11] Verifying the clip on disk..."
     $mp4Path = Join-Path $clipDir "$clipId.mp4"
     $jsonPath = Join-Path $clipDir "$clipId.json"
 
@@ -449,7 +460,7 @@ try {
         ($sidecar.encoder -eq $encoder)
 
     # Step 7 -- library.list: the new clip present and first (newest-first).
-    Write-Host "[7/10] Checking library.list..."
+    Write-Host "[7/11] Checking library.list..."
     $listResp = Send-TrixCommand -Conn $conn -Cmd 'library.list' -Arguments @{ offset = 0; limit = 50 }
     Confirm-Check "library.list returns ok:true" ([bool]$listResp.ok) (Get-JsonProp $listResp 'error')
     $clips = @($listResp.data.clips)
@@ -473,7 +484,7 @@ try {
     # by name. Delete the slot from `Armed` and this check fails immediately.
     # With both halves the pair is falsifiable in both directions, and it costs
     # about a second.
-    Write-Host "[8/10] Confirming the armed daemon holds the single-instance slot..."
+    Write-Host "[8/11] Confirming the armed daemon holds the single-instance slot..."
     $blocked = $null
     $blockedExit = 0
     try {
@@ -498,7 +509,7 @@ try {
         "exit=$blockedExit output=$blocked"
 
     # Step 9 -- disarm.
-    Write-Host "[9/10] Disarming..."
+    Write-Host "[9/11] Disarming..."
     $disarmResp = Send-TrixCommand -Conn $conn -Cmd 'disarm'
     Confirm-Check "disarm returns ok:true" ([bool]$disarmResp.ok) (Get-JsonProp $disarmResp 'error')
     $didDisarm = $true
@@ -509,7 +520,7 @@ try {
     # Step 10 -- the single-instance slot must be free again. Meaningful only
     # because Step 8 proved it was held a moment ago: on its own this is an
     # exit-0 that would also hold for a daemon that never took the slot at all.
-    Write-Host "[10/10] Confirming the single-instance slot is free again (trix.exe replay --exit-after 3)..."
+    Write-Host "[10/11] Confirming the single-instance slot is free again (trix.exe replay --exit-after 3)..."
     # With a config of its own and another hotkey, like in daemon-smoke.ps1: the
     # daemon holds the clip hotkey for as long as it runs, and `trix replay`
     # gives up when it cannot have its hotkey.
@@ -529,6 +540,30 @@ try {
     $replayOutput | ForEach-Object { Write-Host "  | $_" }
     Confirm-Check "trix.exe replay --exit-after 3 exits 0 now that the daemon has disarmed" `
         ($replayExit -eq 0) "exit code=$replayExit"
+
+    # Step 11 -- a recorder that leaves on purpose says so first. Without that
+    # word a window takes it for a crash and starts the next one.
+    Write-Host "[11/11] Asking the daemon to leave..."
+    if ($startedDaemon) {
+        $conn = Connect-TrixControl -TimeoutMs 5000
+        $shutdownResp = Send-TrixCommand -Conn $conn -Cmd 'shutdown'
+        Confirm-Check "shutdown returns ok:true" ([bool]$shutdownResp.ok) (Get-JsonProp $shutdownResp 'error')
+        $lastWords = @()
+        while ($true) {
+            $readTask = $conn.Reader.ReadLineAsync()
+            if (-not $readTask.Wait(5000)) { throw "the pipe is still open 5 s after shutdown" }
+            if ($null -eq $readTask.Result) { break }
+            $lastWords += Get-JsonProp ($readTask.Result | ConvertFrom-Json) 'event'
+        }
+        $didDisarm = $true
+        Confirm-Check "it says 'quitting' before the pipe closes" `
+            ($lastWords -contains 'quitting') "events after shutdown: $($lastWords -join ', ')"
+        Confirm-Check "and then it ends by itself" ($daemonProcess.WaitForExit(5000))
+        Disconnect-TrixControl -Conn $conn
+        $conn = $null
+    } else {
+        Write-Host "  skipped: this script did not start it, so it does not end it either"
+    }
 
     $exitCode = 0
 }

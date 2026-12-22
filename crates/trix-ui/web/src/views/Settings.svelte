@@ -134,7 +134,7 @@
    *
    * Renders from `update_check`'s return value, never from the `trix-update`
    * channel: that channel stays deliberately silent while an install is in
-   * flight (see `update/mod.rs`'s `emit_check`), so a channel-driven button
+   * flight (see `trix-client`'s `unless_installing`), so a channel-driven button
    * would go dead with no feedback the moment it mattered most.
    */
   async function checkNow() {

@@ -31,27 +31,33 @@ pub(crate) const FIRST_RETRY: Duration = Duration::from_secs(10);
 /// The longest of those waits.
 pub(crate) const LONGEST_RETRY: Duration = Duration::from_secs(60);
 
-/// What a recording opened, independent of subsequently saved settings.
-pub(crate) struct InputSelection {
-    device: String,
-    enabled: bool,
-}
+/// How long the settings must have been left alone before a recording is
+/// started anew for them. Each start empties the buffer, so one has to do for
+/// five clicks on the same button.
+pub(crate) const SETTLE: Duration = Duration::from_secs(1);
 
-impl InputSelection {
-    pub(crate) fn from_config(config: &Config) -> Self {
-        Self { device: config.mic_device.clone(), enabled: config.mic_volume > 0 }
-    }
-
-    pub(crate) fn pending(&self, config: &Config) -> Vec<&'static str> {
-        let mut keys = Vec::new();
-        if self.device != config.mic_device {
-            keys.push("mic_device");
-        }
-        if self.enabled != (config.mic_volume > 0) {
-            keys.push("mic_volume");
-        }
-        keys
-    }
+/// The settings in which `now` asks for another recording than `then` did. All
+/// the others are read afresh while a recording runs.
+///
+/// [`crate::state::REQUIRES_REARM`] names the same ones to clients; a test in
+/// `state.rs` keeps the two in step.
+pub(crate) fn outdated(then: &Config, now: &Config) -> Vec<&'static str> {
+    let differing = [
+        ("fps", then.fps != now.fps),
+        ("bitrate_kbps", then.bitrate_kbps != now.bitrate_kbps),
+        ("max_bitrate_kbps", then.max_bitrate_kbps != now.max_bitrate_kbps),
+        ("rate_control", then.rate_control != now.rate_control),
+        ("replay_seconds", then.replay_seconds != now.replay_seconds),
+        ("monitor_index", then.monitor_index != now.monitor_index),
+        ("gpu_priority", then.gpu_priority != now.gpu_priority),
+        ("capture_method", then.capture_method != now.capture_method),
+        ("mic_device", then.mic_device != now.mic_device),
+        // Levels count at once, except zero: that is no quiet level but a
+        // stream that is never opened.
+        ("system_volume", (then.system_volume == 0) != (now.system_volume == 0)),
+        ("mic_volume", (then.mic_volume == 0) != (now.mic_volume == 0)),
+    ];
+    differing.into_iter().filter_map(|(key, differs)| differs.then_some(key)).collect()
 }
 
 /// A running engine and the recording slot it holds, opened and closed as one.
@@ -61,7 +67,8 @@ pub(crate) struct Session {
     /// back only when the encoder is free. `None` in tests, which must not take
     /// the one real slot.
     slot: Option<SingleInstance>,
-    input: InputSelection,
+    /// The settings it was opened with, whatever has been saved since.
+    config: Config,
 }
 
 impl Session {
@@ -74,21 +81,28 @@ impl Session {
     /// failed start never locks the CLI out.
     pub(crate) fn open(config: Config, gains: Arc<AudioGains>) -> Result<Self> {
         let slot = control::acquire_single_instance()?;
-        let input = InputSelection::from_config(&config);
+        let opened_with = config.clone();
         // Returns only once the first capture session is live, so a hardware
         // failure arrives here verbatim instead of being lost on the engine
         // thread. Deliberately without a timeout: an honest start takes
         // seconds, and there is no safe way to interrupt one.
         let engine = EngineHandle::spawn(config, gains)?;
-        Ok(Self { engine, slot: Some(slot), input })
+        Ok(Self { engine, slot: Some(slot), config: opened_with })
     }
 
     pub(crate) fn engine(&self) -> &EngineHandle {
         &self.engine
     }
 
-    pub(crate) fn input(&self) -> &InputSelection {
-        &self.input
+    /// The settings `config` has changed that this recording cannot take up.
+    pub(crate) fn outdated(&self, config: &Config) -> Vec<&'static str> {
+        outdated(&self.config, config)
+    }
+
+    /// For recordings that a test has made up.
+    #[cfg(test)]
+    pub(crate) fn opened_with(self, config: Config) -> Self {
+        Self { config, ..self }
     }
 
     /// Stops capture, waits for the encoder, then hands the slot back. Returns
@@ -106,16 +120,17 @@ enum Phase {
     Idle,
     /// The user stopped it, so nothing else may start it.
     Paused,
-    Running(Session),
+    Running(Box<Session>),
     /// There should be a recording and there is none.
     Failed(Problem),
 }
 
 pub(crate) struct Recorder {
     phase: Phase,
-    /// When to try again. Only looked at in [`Phase::Failed`], where `None`
-    /// means that waiting will not help.
-    retry_at: Option<Instant>,
+    /// When to start a recording by itself: another attempt in
+    /// [`Phase::Failed`], a fresh one instead of an outdated one in
+    /// [`Phase::Running`]. `None` leaves things as they are.
+    again_at: Option<Instant>,
     /// How long the next failure has to wait.
     delay: Duration,
     /// Whether any recording has worked since Trix started.
@@ -124,7 +139,7 @@ pub(crate) struct Recorder {
 
 impl Default for Recorder {
     fn default() -> Self {
-        Self { phase: Phase::Idle, retry_at: None, delay: FIRST_RETRY, worked: false }
+        Self { phase: Phase::Idle, again_at: None, delay: FIRST_RETRY, worked: false }
     }
 }
 
@@ -154,9 +169,10 @@ impl Recorder {
         self.report(now).state == RecorderState::Ready
     }
 
-    /// Whether it is time for another attempt.
+    /// Whether it is time to start a recording that nobody asks for.
     pub(crate) fn due(&self, now: Instant) -> bool {
-        matches!(self.phase, Phase::Failed(_)) && self.retry_at.is_some_and(|at| at <= now)
+        matches!(self.phase, Phase::Failed(_) | Phase::Running(_))
+            && self.again_at.is_some_and(|at| at <= now)
     }
 
     /// Why there is no footage to save. `idle` is the answer while nobody has
@@ -168,17 +184,17 @@ impl Recorder {
         }
     }
 
-    /// Closes an engine that is still trying to get its screen back, to make
-    /// room for a new one. The caller reports what became of that with
-    /// [`Self::started`] or [`Self::failed`].
+    /// Closes an engine that is still trying to get its screen back, or that
+    /// records with outdated settings, to make room for a new one. The caller
+    /// reports what became of that with [`Self::started`] or [`Self::failed`].
     pub(crate) fn release(&mut self) {
         self.leave_for(Phase::Idle);
     }
 
     /// A recording runs.
     pub(crate) fn started(&mut self, session: Session) {
-        self.leave_for(Phase::Running(session));
-        self.retry_at = None;
+        self.leave_for(Phase::Running(Box::new(session)));
+        self.again_at = None;
         self.delay = FIRST_RETRY;
         self.worked = true;
     }
@@ -188,7 +204,7 @@ impl Recorder {
         // Waiting does not add hardware. A driver update, though, takes the
         // encoder away for a moment, and then this machine has shown it has one.
         let hopeless = problem.reason == Reason::Encoder && !self.worked;
-        self.retry_at = (!hopeless).then(|| now + self.delay);
+        self.again_at = (!hopeless).then(|| now + self.delay);
         self.delay = (self.delay * 2).min(LONGEST_RETRY);
         self.leave_for(Phase::Failed(problem));
     }
@@ -223,8 +239,19 @@ impl Recorder {
         // An engine still looking for its screen does so with the settings it
         // was started with. It has to go for new ones to count.
         self.leave_for(Phase::Failed(problem));
-        self.retry_at = Some(now);
+        self.again_at = Some(now);
         self.delay = FIRST_RETRY;
+    }
+
+    /// Someone wants the settings, now `config`, to count for the recording
+    /// that runs. If it cannot take them up it is started anew once they have
+    /// been left alone for a moment. A setting that is put back in the
+    /// meantime costs nobody their last seconds.
+    pub(crate) fn settle(&mut self, config: &Config, now: Instant) {
+        if let Phase::Running(session) = &self.phase {
+            let outdated = !session.outdated(config).is_empty();
+            self.again_at = outdated.then(|| now + SETTLE);
+        }
     }
 
     /// [`Self::enter`] for when the engine's last words change nothing.
@@ -266,7 +293,7 @@ pub(crate) mod fake {
         body: impl FnOnce(Receiver<EngineCommand>) -> Result<()> + Send + 'static,
     ) -> Session {
         let engine = EngineHandle::start_with(Arc::clone(status), body).expect("a thread");
-        Session { engine, slot: None, input: InputSelection::from_config(&Config::default()) }
+        Session { engine, slot: None, config: Config::default() }
     }
 
     /// Runs until it is told to stop, as an engine with a screen does.
@@ -317,7 +344,7 @@ mod tests {
         let mut recorder = Recorder::default();
         let wait = |recorder: &mut Recorder| {
             recorder.failed(problem(Reason::Monitor), now);
-            recorder.retry_at.expect("it is tried again").duration_since(now).as_secs()
+            recorder.again_at.expect("it is tried again").duration_since(now).as_secs()
         };
         let waits: Vec<u64> = (0..5).map(|_| wait(&mut recorder)).collect();
         assert_eq!(waits, [10, 20, 40, 60, 60]);

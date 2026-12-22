@@ -362,9 +362,9 @@ mod tests {
     /// an updated install and no running app.
     ///
     /// The other half of the pair is `restart_args` in
-    /// `crates/trix-ui/src/update/mod.rs`, pinned there by
+    /// `crates/trix-client/src/update/mod.rs`, pinned there by
     /// `the_relaunch_sends_the_command_line_trix_exe_parses`. Nothing links the
-    /// two crates -- `trix-ui` must not depend on `trix-core`, and so cannot
+    /// two crates -- `trix-client` must not depend on `trix-core`, and so cannot
     /// depend on this one -- so the names have to be changed in both places or
     /// in neither, and both suites stay green either way. Changing this test is
     /// the moment to go and change that one.

@@ -1,13 +1,9 @@
 //! The `stats` event's timing loop.
 //!
-//! In the library half rather than in `main.rs`, where it started, for the
-//! reason `main.rs`'s own doc comment already gives about the payload: a bin
-//! target's code is not reachable by `cargo test`, and this is a timing loop —
-//! two gates, a deadline, a reset branch and an overflow guard — which is
-//! exactly the shape of code that needs exercising rather than reading. The
-//! poll interval is a parameter so a test can run the whole loop in
-//! milliseconds; `main.rs` passes [`STATS_POLL`] and nothing about production
-//! changes.
+//! A timing loop — two gates, a deadline, a reset branch and an overflow guard —
+//! is exactly the shape of code that needs exercising rather than reading, so
+//! the poll interval is a parameter: a test runs the whole loop in milliseconds,
+//! and `run.rs` passes [`STATS_POLL`].
 
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -50,7 +46,7 @@ pub const STATS_POLL: Duration = Duration::from_millis(250);
 /// interval the client could not have been served during.
 ///
 /// The thread runs for the life of the process and is never joined — like the
-/// shutdown watcher in `main.rs`, `std::process::exit` takes it with us. It
+/// shutdown watcher in `run.rs`, `std::process::exit` takes it with us. It
 /// holds only a `Weak<Daemon>`, takes the `clients` and `recorder` locks briefly
 /// and one at a time, and cannot deadlock against a broadcast: it never holds
 /// one while taking the other.

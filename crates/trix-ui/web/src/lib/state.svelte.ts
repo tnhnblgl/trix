@@ -609,7 +609,7 @@ export function wireDaemon() {
       // regardless of who sent it; refreshing `status` here picks up the new
       // `clip_dir` the same way `armed`/`disarmed` do. The Rust side grants
       // the new directory to the asset scope off this same event (see
-      // `daemon.rs`), so the two together are what makes a folder change work
+      // `notices.rs`), so the two together are what makes a folder change work
       // in an already-open window.
       case 'config_changed': {
         // Refreshing status is enough for a folder that moved *underneath* the
@@ -875,7 +875,7 @@ export class UpdateStore {
     // `installInFlight` resets in `finally`, unlike `installTriggered` --
     // a retry after a genuine failure (checksum mismatch, dropped
     // connection, a disk that was full a moment ago) must actually invoke
-    // again. Rust makes that safe: `install()` in `update/mod.rs` clears the
+    // again. Rust makes that safe: `trix-client`'s `install` clears the
     // staging directory and re-downloads from scratch, so a retry never
     // reuses a consumed payload, and `InstallGuard` still serialises
     // concurrent installs regardless.

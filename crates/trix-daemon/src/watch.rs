@@ -45,15 +45,17 @@ mod tests {
     use anyhow::{anyhow, bail};
     use serde_json::{Map, Value};
     use trix_core::{blocked::Blocked, config::Config};
-    use trix_proto::{Event, Reason, RecorderState};
+    use trix_proto::{Event, Reason, RecorderState, Request};
 
     use super::*;
-    use crate::recorder::{FIRST_RETRY, GRACE, Session, fake};
+    use crate::pipe::ClientHandler as _;
+    use crate::recorder::{FIRST_RETRY, GRACE, SETTLE, Session, fake};
 
     const A_DAY: Duration = Duration::from_secs(24 * 3600);
 
     /// A daemon with a config file and a clips folder of its own, whose
-    /// recordings come from a closure that is told how many came before.
+    /// recordings come from a closure that is told how many came before. Each
+    /// knows the settings it was opened with, as a real one does.
     struct Rig {
         daemon: Arc<Daemon>,
         opened: Arc<AtomicUsize>,
@@ -77,7 +79,10 @@ mod tests {
             let opened = Arc::new(AtomicUsize::new(0));
             let count = Arc::clone(&opened);
             let daemon = Daemon::new_at(config, Some(dir.join("config.toml"))).with_open(
-                move |config, _gains| open(count.fetch_add(1, Ordering::SeqCst), &config),
+                move |config, _gains| {
+                    let session = open(count.fetch_add(1, Ordering::SeqCst), &config)?;
+                    Ok(session.opened_with(config))
+                },
             );
             let (tx, events) = sync_channel(64);
             daemon.clients.register(tx);
@@ -94,6 +99,20 @@ mod tests {
 
         fn reason(&self) -> Option<Reason> {
             self.daemon.status().report.problem.map(|problem| problem.reason)
+        }
+
+        /// Changes one setting the way a client does, asking for it to count
+        /// or not.
+        fn set(&self, key: &str, value: impl Into<Value>, restart: bool) {
+            let mut args = Map::new();
+            args.insert(
+                "values".to_string(),
+                Value::Object(Map::from_iter([(key.to_string(), value.into())])),
+            );
+            args.insert("restart".to_string(), Value::Bool(restart));
+            let request = Request { id: 1, cmd: "config.set".to_string(), args };
+            let answer = self.daemon.dispatch(1, &request);
+            assert!(answer.ok, "{key} was refused: {:?}", answer.error);
         }
 
         /// The events since the last call, `state_changed` with its state.
@@ -225,6 +244,108 @@ mod tests {
         set(0);
         rig.daemon.watch_at(Instant::now());
         assert_eq!(rig.state(), RecorderState::Ready);
+    }
+
+    /// Five clicks on a button are one change, and the user hears of it once.
+    #[test]
+    fn a_running_recording_restarts_once_the_settings_are_left_alone() {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let fps = Arc::clone(&seen);
+        let rig = Rig::new("restart", move |_, config| {
+            fps.store(config.fps as usize, Ordering::SeqCst);
+            healthy()
+        });
+        rig.daemon.arm().unwrap();
+        rig.events();
+
+        let start = Instant::now();
+        rig.set("fps", 90, true);
+        rig.daemon.watch_at(start);
+        rig.set("fps", 120, true);
+        rig.daemon.watch_at(start + SETTLE);
+        assert_eq!(rig.opened(), 1, "the user is still at it");
+        assert_eq!(rig.events(), ["config_changed", "config_changed"]);
+
+        rig.daemon.watch_at(start + SETTLE * 2);
+        assert_eq!((rig.opened(), seen.load(Ordering::SeqCst)), (2, 120));
+        assert_eq!(rig.events(), ["restarted"], "it was never paused, so nobody hears so");
+        assert!(rig.daemon.status().armed());
+
+        rig.daemon.watch_at(start + A_DAY);
+        assert_eq!(rig.opened(), 2, "once is enough");
+    }
+
+    /// Each restart empties the buffer. None of these is worth that.
+    #[test]
+    fn a_change_that_makes_no_difference_restarts_nothing() {
+        let rig = Rig::new("no-difference", |_, _| healthy());
+        rig.daemon.arm().unwrap();
+        let start = Instant::now();
+        let after = |seconds: u32| {
+            rig.daemon.watch_at(start + SETTLE * seconds);
+            rig.daemon.watch_at(start + SETTLE * (seconds + 1));
+        };
+
+        rig.set("replay_seconds", 60, true);
+        rig.daemon.watch_at(start);
+        rig.set("replay_seconds", 15, true);
+        after(1);
+        assert_eq!(rig.opened(), 1, "it was put back in time");
+
+        rig.set("system_volume", 40, true);
+        rig.set("clip_sound", false, true);
+        after(3);
+        assert_eq!(rig.opened(), 1, "these apply at once");
+
+        rig.set("fps", 30, false);
+        after(5);
+        assert_eq!(rig.opened(), 1, "nobody asked for it");
+        rig.set("clip_sound", true, true);
+        after(7);
+        assert_eq!(rig.opened(), 1, "nor does the sound switch ask for the frame rate");
+
+        rig.set("system_volume", 0, true);
+        after(9);
+        assert_eq!(rig.opened(), 2, "silence is a stream that is never opened");
+    }
+
+    /// The state is what the user made it. A setting is no reason to record.
+    #[test]
+    fn a_paused_or_idle_recorder_is_not_started_by_a_setting() {
+        let rig = Rig::new("paused-setting", |_, _| healthy());
+        rig.set("fps", 30, true);
+        rig.daemon.watch_at(Instant::now() + A_DAY);
+        assert_eq!((rig.state(), rig.opened()), (RecorderState::Idle, 0));
+
+        rig.daemon.arm().unwrap();
+        rig.set("fps", 60, true);
+        rig.daemon.watch_at(Instant::now());
+        rig.daemon.disarm().unwrap();
+        rig.daemon.watch_at(Instant::now() + A_DAY);
+        assert_eq!((rig.state(), rig.opened()), (RecorderState::Paused, 1));
+        assert!(!rig.events().contains(&"restarted".to_string()));
+    }
+
+    /// The new settings may be ones the hardware cannot do.
+    #[test]
+    fn a_restart_that_fails_says_so_and_is_repaired() {
+        let rig = Rig::new("bad-setting", |n, _| match n {
+            1 => Err(anyhow!("the encoder refused 480 frames a second")),
+            _ => healthy(),
+        });
+        rig.daemon.arm().unwrap();
+        rig.events();
+        rig.set("fps", 480, true);
+        rig.events();
+
+        let start = Instant::now();
+        rig.daemon.watch_at(start);
+        rig.daemon.watch_at(start + SETTLE);
+        assert_eq!(rig.events(), ["disarmed", "-> not_recording"]);
+
+        rig.set("fps", 60, true);
+        rig.daemon.watch_at(start + SETTLE * 2);
+        assert_eq!(rig.events(), ["config_changed", "armed", "-> ready"]);
     }
 
     /// Checked before anything is opened, because it is the one failure that

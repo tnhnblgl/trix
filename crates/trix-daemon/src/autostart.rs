@@ -22,14 +22,16 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// The Run value name. Also what the user sees in Task Manager's Startup tab.
 pub const VALUE_NAME: &str = "Trix";
 
-/// True if the daemon is registered to start at login.
-pub fn is_enabled() -> bool {
-    is_enabled_at(RUN_KEY, VALUE_NAME)
+/// True if Windows runs `command` at login. The command is the recorder's own
+/// ([`Programs::at_login`](crate::programs::Programs::at_login)), and one function
+/// writes it and compares it, so the two can never disagree about its shape.
+pub fn is_enabled(command: &str) -> bool {
+    is_enabled_at(RUN_KEY, VALUE_NAME, command)
 }
 
 /// Adds or removes the Run entry. Idempotent in both directions.
-pub fn set_enabled(enabled: bool) -> Result<()> {
-    set_enabled_at(RUN_KEY, VALUE_NAME, enabled)
+pub fn set_enabled(command: &str, enabled: bool) -> Result<()> {
+    set_enabled_at(RUN_KEY, VALUE_NAME, command, enabled)
 }
 
 /// An open handle that closes itself. `set_enabled_at` has several failure
@@ -84,19 +86,6 @@ fn win32(status: WIN32_ERROR) -> windows::core::Error {
     windows::core::Error::from(status.to_hresult())
 }
 
-/// The Run value this daemon would write: its own path, quoted.
-///
-/// One function so the check and the write can never disagree about the shape
-/// of the string — comparing an unquoted path against the quoted value we
-/// actually store would report every install as stale.
-///
-/// Quoted because a path with spaces (`C:\Program Files\...`) in an unquoted
-/// Run value is parsed as a command plus arguments.
-fn run_command() -> Result<String> {
-    let exe = std::env::current_exe().context("resolving the daemon path")?;
-    Ok(format!("\"{}\"", exe.display()))
-}
-
 /// Reads the value as a string, or `None` if it is missing or unreadable.
 fn read_sz(key: &Key, name: &str) -> Option<String> {
     let name = HSTRING::from(name);
@@ -140,23 +129,22 @@ fn read_sz(key: &Key, name: &str) -> Option<String> {
 /// nothing at all once that folder was deleted, and the settings toggle looked
 /// correct, so there was nothing to act on. Reading as off instead makes the
 /// toggle the repair: switching it on rewrites the entry with this exe's path.
-fn is_enabled_at(key_path: &str, name: &str) -> bool {
+fn is_enabled_at(key_path: &str, name: &str, command: &str) -> bool {
     let Ok(key) = open_key(key_path, KEY_READ) else { return false };
     let Some(stored) = read_sz(&key, name) else { return false };
-    let Ok(want) = run_command() else { return false };
     // Case-insensitive because Windows paths are, and trimmed because a value
     // edited by hand in regedit can pick up surrounding whitespace.
-    stored.trim().eq_ignore_ascii_case(want.trim())
+    stored.trim().eq_ignore_ascii_case(command.trim())
 }
 
-fn set_enabled_at(key_path: &str, name: &str, enabled: bool) -> Result<()> {
+fn set_enabled_at(key_path: &str, name: &str, command: &str, enabled: bool) -> Result<()> {
     if !enabled {
         // Nothing to remove from a key that is not there. Opening for write
         // would create nothing and fail, and a user who cleaned out the entry
         // by hand must still be able to toggle the setting off.
         let key = match open_key(key_path, KEY_WRITE) {
             Ok(key) => key,
-            Err(_) if !is_enabled_at(key_path, name) => return Ok(()),
+            Err(_) if !is_enabled_at(key_path, name, command) => return Ok(()),
             Err(e) => return Err(e),
         };
         let status = unsafe { RegDeleteValueW(key.0, &HSTRING::from(name)) };
@@ -166,7 +154,7 @@ fn set_enabled_at(key_path: &str, name: &str, enabled: bool) -> Result<()> {
         };
     }
 
-    write_sz(key_path, name, &run_command()?)
+    write_sz(key_path, name, command)
 }
 
 /// Writes a REG_SZ value, creating the key if it is not there.
@@ -206,6 +194,8 @@ fn delete_key(path: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    const OURS: &str = r#""D:\My Games\Trix\Trix.exe" --background"#;
+
     /// Removes the scratch key on the way out **including when an assertion
     /// panics**. Without this, every failing run leaves an orphan key behind —
     /// which is exactly what happened while this test was being falsified.
@@ -241,20 +231,23 @@ mod tests {
         let scratch = Scratch(key.clone());
         let _ = delete_key(&key);
 
-        assert!(!is_enabled_at(&key, VALUE_NAME), "a key that does not exist yet reads as off");
+        assert!(
+            !is_enabled_at(&key, VALUE_NAME, OURS),
+            "a key that does not exist yet reads as off"
+        );
 
-        set_enabled_at(&key, VALUE_NAME, true).expect("writing the Run value");
-        assert!(is_enabled_at(&key, VALUE_NAME), "must read back as on");
+        set_enabled_at(&key, VALUE_NAME, OURS, true).expect("writing the Run value");
+        assert!(is_enabled_at(&key, VALUE_NAME, OURS), "must read back as on");
 
-        set_enabled_at(&key, VALUE_NAME, false).expect("removing the value");
-        assert!(!is_enabled_at(&key, VALUE_NAME), "must read as off once removed");
+        set_enabled_at(&key, VALUE_NAME, OURS, false).expect("removing the value");
+        assert!(!is_enabled_at(&key, VALUE_NAME, OURS), "must read as off once removed");
 
         // A user who deleted the entry by hand with regedit must still be able
         // to toggle the setting off without being shown a failure.
-        set_enabled_at(&key, VALUE_NAME, false).expect("removing twice is not an error");
+        set_enabled_at(&key, VALUE_NAME, OURS, false).expect("removing twice is not an error");
 
         drop(scratch);
-        assert!(!is_enabled_at(&key, VALUE_NAME), "the scratch key is gone");
+        assert!(!is_enabled_at(&key, VALUE_NAME, OURS), "the scratch key is gone");
     }
 
     /// A Run entry naming a different binary reads as off, so the settings
@@ -270,19 +263,19 @@ mod tests {
         let scratch = Scratch(key.clone());
         let _ = delete_key(&key);
 
-        set_enabled_at(&key, VALUE_NAME, true).expect("writing the Run value");
-        assert!(is_enabled_at(&key, VALUE_NAME), "this daemon's own path reads as on");
+        set_enabled_at(&key, VALUE_NAME, OURS, true).expect("writing the Run value");
+        assert!(is_enabled_at(&key, VALUE_NAME, OURS), "this recorder's own command reads as on");
 
         write_sz(&key, VALUE_NAME, r#""C:\Program Files\Trix\trix-daemon.exe""#)
             .expect("writing a foreign path");
         assert!(
-            !is_enabled_at(&key, VALUE_NAME),
+            !is_enabled_at(&key, VALUE_NAME, OURS),
             "an entry starting someone else's binary must not report as this daemon's autostart"
         );
 
         // And the toggle is the repair: switching it on rewrites the entry.
-        set_enabled_at(&key, VALUE_NAME, true).expect("rewriting the Run value");
-        assert!(is_enabled_at(&key, VALUE_NAME), "turning it on must fix a stale entry");
+        set_enabled_at(&key, VALUE_NAME, OURS, true).expect("rewriting the Run value");
+        assert!(is_enabled_at(&key, VALUE_NAME, OURS), "turning it on must fix a stale entry");
 
         drop(scratch);
     }
@@ -295,9 +288,8 @@ mod tests {
         let scratch = Scratch(key.clone());
         let _ = delete_key(&key);
 
-        let shouted = run_command().expect("this exe's path").to_uppercase();
-        write_sz(&key, VALUE_NAME, &shouted).expect("writing the recased path");
-        assert!(is_enabled_at(&key, VALUE_NAME), "case alone must not read as stale");
+        write_sz(&key, VALUE_NAME, &OURS.to_uppercase()).expect("writing the recased path");
+        assert!(is_enabled_at(&key, VALUE_NAME, OURS), "case alone must not read as stale");
 
         drop(scratch);
     }

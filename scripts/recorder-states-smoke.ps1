@@ -18,10 +18,15 @@
 
     Requires a freshly built workspace:
         cargo build --release --workspace
+
+.PARAMETER DaemonArgs
+    What the recorder is started with. `--background` with Trix.exe, which is
+    also the window.
 #>
 [CmdletBinding()]
 param(
     [string]$DaemonPath,
+    [string[]]$DaemonArgs = @(),
     [string]$CliPath
 )
 
@@ -52,7 +57,7 @@ foreach ($exe in @($DaemonPath, $CliPath)) {
 }
 $newestSource = Get-NewestSourceFile -RepoRoot $RepoRoot
 if ((Get-Item -LiteralPath $DaemonPath).LastWriteTime -lt $newestSource.LastWriteTime) {
-    throw "trix-daemon.exe is older than $($newestSource.Name).`nRun: cargo build --release --workspace"
+    throw "$(Split-Path -Leaf $DaemonPath) is older than $($newestSource.Name). Build it again."
 }
 # Refused rather than killed: it may be recording for someone.
 $running = @(Get-Process -Name 'trix-daemon', 'trix' -ErrorAction SilentlyContinue)
@@ -96,7 +101,7 @@ function Receive-Message {
     if ($null -eq $task.Result) { return $null }
     $message = $task.Result | ConvertFrom-Json
     if ($message.PSObject.Properties['event']) {
-        if ($message.event -in 'armed', 'disarmed') { $script:Events.Add($message.event) }
+        if ($message.event -in 'armed', 'disarmed', 'restarted') { $script:Events.Add($message.event) }
         if ($message.event -eq 'state_changed') {
             $problem = $message.data.problem
             $script:Events.Add("-> $($message.data.state)$(if ($problem) { " ($($problem.reason))" })")
@@ -170,7 +175,7 @@ $Settings
 "@ | Out-File -FilePath (Join-Path $home_ 'trix\config.toml') -Encoding utf8
     $log = Join-Path $home_ 'daemon.log'
     $env:APPDATA = $home_
-    $process = Start-Process -FilePath $DaemonPath -ArgumentList '-v' -PassThru -WindowStyle Hidden `
+    $process = Start-Process -FilePath $DaemonPath -ArgumentList ($DaemonArgs + '-v') -PassThru -WindowStyle Hidden `
         -RedirectStandardOutput $log -RedirectStandardError "$log.err"
     # Keeps the handle, without which .NET forgets the exit code.
     $null = $process.Handle

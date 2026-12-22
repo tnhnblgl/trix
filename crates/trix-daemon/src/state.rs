@@ -35,6 +35,7 @@ use trix_core::{
 use trix_proto::{ClipMeta, Event, Problem, Reason, RecorderState, ShotMeta, StateReport};
 
 use crate::clients::Clients;
+use crate::programs::Programs;
 use crate::recorder::{Recorder, Session};
 
 /// What `status` answers with, and the payload of the `armed` event.
@@ -82,6 +83,10 @@ pub struct DaemonStatus {
     /// can lose to a different program, so a single flag could only ever say
     /// which is *worse*, and the settings page has to mark one row.
     pub screenshot_hotkey_bound: Option<bool>,
+    /// False until the first setting is saved, which is what "first run" means.
+    /// `config.get` says so too, but a window has to know before it asks for a
+    /// recording: during its first run it must not.
+    pub config_file_exists: bool,
 }
 
 impl DaemonStatus {
@@ -112,6 +117,7 @@ impl DaemonStatus {
         fields.insert("ring_seconds_total".to_string(), Value::from(self.ring_seconds_total));
         fields.insert("version".to_string(), Value::from(env!("CARGO_PKG_VERSION")));
         fields.insert("clip_dir".to_string(), Value::from(self.clip_dir.as_str()));
+        fields.insert("config_file_exists".to_string(), Value::Bool(self.config_file_exists));
         // `null` for "not tried yet", the same three-way shape `encoder` above
         // already uses, and for the same reason: a client must be able to tell
         // "no" from "not known", because only one of them is worth telling the
@@ -255,7 +261,10 @@ pub struct ArmOutcome {
 /// and nothing else. `config.set` *reports* them rather than acting on them:
 /// silently re-arming would tear the live replay ring down — and with it the
 /// last fifteen seconds the user may be about to clip — because someone nudged
-/// a bitrate slider. The UI decides whether to prompt.
+/// a bitrate slider. A client that wants them to count asks for it with
+/// `restart`, see [`Daemon::restart_soon`].
+///
+/// [`crate::recorder::outdated`] compares the same settings of two configs.
 ///
 /// The config keys deliberately absent take effect immediately: `clip_dir` is
 /// read per clip, `stats_seconds` per stats tick, and `clip_hotkey` and
@@ -479,6 +488,8 @@ pub struct Daemon {
     /// `%APPDATA%` unset — which is an error on that command and irrelevant to
     /// every other one, so it is not a startup failure.
     config_path: Option<PathBuf>,
+    /// What "Open Trix" starts and what autostart writes down.
+    programs: Programs,
     /// `Arc`, not a bare `Clients`, so `window::spawn` can hand a clone to the
     /// pump thread — see `window.rs`'s `CLIENTS` thread-local and its doc for
     /// why: `hotkey_pressed` has to reach `Clients::broadcast` from `wnd_proc`
@@ -490,6 +501,8 @@ pub struct Daemon {
     /// Set by every accepted `config.set` and taken by [`Self::watch`]: the
     /// change may be what gets a stuck recording going again.
     settings_changed: AtomicBool,
+    /// Set by [`Self::restart_soon`] and taken by [`Self::watch`].
+    restart_asked: AtomicBool,
     open: OpenSession,
     /// The library, scanned once at startup and updated incrementally.
     /// `library.list` never touches the disk after that (spec §5.2).
@@ -557,16 +570,16 @@ fn config_object(config: &Config) -> Result<Map<String, Value>> {
 }
 
 impl Daemon {
-    /// The daemon over the real `%APPDATA%\trix\config.toml`. Production
-    /// callers want this one.
-    pub fn new(config: Config) -> Self {
-        Self::new_at(config, Config::path())
+    /// The daemon over the real `%APPDATA%\trix\config.toml`, belonging to
+    /// `programs`. Production callers want this one.
+    pub fn new(config: Config, programs: Programs) -> Self {
+        Self { programs, ..Self::new_at(config, Config::path()) }
     }
 
     /// The daemon with `config.set` persisting to `config_path` — the same seam
-    /// [`crate::pipe::serve_at`] is to `pipe::serve`, and for the same reason:
-    /// without it, a test that exercises `config.set` at all would rewrite the
-    /// settings of whoever ran `cargo test`.
+    /// as the pipe name of [`crate::pipe::Listener::bind`], and for the same
+    /// reason: without it, a test that exercises `config.set` at all would
+    /// rewrite the settings of whoever ran `cargo test`.
     pub(crate) fn new_at(config: Config, config_path: Option<PathBuf>) -> Self {
         let clip_dir = config.clip_dir_path();
         // Best-effort, deliberately not fatal. On a fresh install
@@ -600,6 +613,9 @@ impl Daemon {
         Self {
             config: Mutex::new(config),
             config_path,
+            programs: std::env::current_exe()
+                .map(|exe| Programs::separate(&exe))
+                .unwrap_or_default(),
             clients: Arc::new(Clients::default()),
             recorder: Mutex::new(Recorder::default()),
             published: Mutex::new(Published {
@@ -607,10 +623,16 @@ impl Daemon {
                 announced: false,
             }),
             settings_changed: AtomicBool::new(false),
+            restart_asked: AtomicBool::new(false),
             open: Box::new(Session::open),
             library: Mutex::new(library),
             gains,
         }
+    }
+
+    /// The programs this daemon belongs to.
+    pub(crate) fn programs(&self) -> &Programs {
+        &self.programs
     }
 
     /// A daemon whose recordings come from `open` instead of the screen.
@@ -663,7 +685,18 @@ impl Daemon {
         Ok(stopped)
     }
 
-    /// One look at the recording: notice an engine that has ended, try again
+    /// Makes the saved settings count for the recording that runs, by starting
+    /// it anew a second after the last such request. Does nothing if none runs
+    /// or if it makes no difference to it.
+    ///
+    /// Here and not in the client that asks, which would have to send `disarm`
+    /// and `arm`: it may be closed within that second, and everyone else would
+    /// see the recording paused.
+    pub(crate) fn restart_soon(&self) {
+        self.restart_asked.store(true, Ordering::Release);
+    }
+
+    /// One look at the recording: notice an engine that has ended, start one
     /// when it is time, and tell everyone what changed. Called every second by
     /// `watch.rs`.
     pub fn watch(&self) {
@@ -671,15 +704,24 @@ impl Daemon {
     }
 
     pub(crate) fn watch_at(&self, now: Instant) {
-        {
+        let restart = {
             let mut recorder = self.lock_recorder();
             recorder.reap(now);
             if self.settings_changed.swap(false, Ordering::AcqRel) {
                 recorder.hurry(now);
             }
-        }
-        if let Err(e) = self.attempt(|recorder| recorder.due(now)) {
-            tracing::warn!(error = %format!("{e:#}"), "still not recording");
+            if self.restart_asked.swap(false, Ordering::AcqRel) {
+                recorder.settle(&self.lock_config(), now);
+            }
+            recorder.session().is_some() && recorder.due(now)
+        };
+        match self.attempt(|recorder| recorder.due(now)) {
+            Ok(status) if restart && status.armed() => {
+                tracing::info!("recording started anew for changed settings");
+                self.clients.broadcast(&Event::new("restarted", Value::Object(Map::new())));
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %format!("{e:#}"), "still not recording"),
         }
         self.publish_state(now);
     }
@@ -714,7 +756,8 @@ impl Daemon {
         if !wanted(&recorder) {
             return Ok(self.status_of(&recorder, Instant::now()));
         }
-        // An engine that is still rebuilding holds the slot and the encoder.
+        // An engine that is still rebuilding, or that records with outdated
+        // settings, holds the slot and the encoder.
         recorder.release();
         let config = self.lock_config().clone();
         let opened = match folder {
@@ -813,11 +856,14 @@ impl Daemon {
     ///
     /// Armed-only, and it says so. A screenshot comes off the session that is
     /// already running, which is what makes it nearly free and what makes it
-    /// correct inside fullscreen games. The wording mirrors [`Self::clip`]'s
-    /// because it is the same failure.
+    /// correct inside fullscreen games. Unlike [`Self::clip`]'s, this refusal is
+    /// read by people: the hotkey raises it in the window, where nothing is
+    /// called "armed".
     pub fn screenshot(&self) -> Result<ShotMeta> {
-        let meta =
-            self.ask_engine("not armed — arm Trix to take a screenshot", EngineHandle::screenshot)?;
+        let meta = self.ask_engine(
+            "Trix is not recording, so there is no picture to save",
+            EngineHandle::screenshot,
+        )?;
         // After the `recorder` lock is released, mirroring `record_saved_clip`
         // below: Task 7's hotkey path calls this function directly, the same
         // way `window::handle_action` calls `Daemon::clip` directly, so the
@@ -1046,8 +1092,11 @@ impl Daemon {
     pub(crate) fn input_level(&self) -> Value {
         let recorder = self.lock_recorder();
         let session = recorder.session();
-        let pending =
-            session.map(|session| session.input().pending(&self.lock_config())).unwrap_or_default();
+        // Only what concerns the microphone: this is the answer to "why does
+        // the meter not move", not to "is the recording up to date".
+        let mut pending =
+            session.map(|session| session.outdated(&self.lock_config())).unwrap_or_default();
+        pending.retain(|key| ["mic_device", "mic_volume"].contains(key));
         let level = self.gains.input_level();
         let mut fields = Map::new();
         fields.insert("active".into(), Value::Bool(session.is_some() && level.active));
@@ -1076,6 +1125,7 @@ impl Daemon {
         let clip_hotkey_bound = crate::window::hotkey_bound(crate::window::HotkeyKind::Clip);
         let screenshot_hotkey_bound =
             crate::window::hotkey_bound(crate::window::HotkeyKind::Screenshot);
+        let config_file_exists = self.config_file_exists();
         match recorder.session() {
             // Armed: every field comes from the engine, so a `monitor_index`
             // changed in config since arming still reports what is *actually*
@@ -1094,6 +1144,7 @@ impl Daemon {
                     clip_dir,
                     clip_hotkey_bound,
                     screenshot_hotkey_bound,
+                    config_file_exists,
                 }
             }
             // Idle: the config is the only truth there is.
@@ -1110,6 +1161,7 @@ impl Daemon {
                 clip_dir,
                 clip_hotkey_bound,
                 screenshot_hotkey_bound,
+                config_file_exists,
             },
         }
     }
@@ -1207,28 +1259,29 @@ impl Daemon {
             "clip_dir_resolved".to_string(),
             Value::from(config.clip_dir_path().to_string_lossy().as_ref()),
         );
-        // Spec §7.4's first run is "no config file", and `Config::load` never
-        // writes one, so this is an observation rather than a flag somebody
-        // has to remember to clear.
-        //
-        // Read from this daemon's own `config_path` rather than from
-        // `Config::path()`. They are the same thing in production, and very
-        // much not in a test: a static lookup would consult the developer's
-        // real `%APPDATA%\trix\config.toml` and answer `true` no matter what
-        // this daemon was pointed at, which would make the test below pass
-        // for the wrong reason and hide the case it exists to cover.
-        object.insert(
-            "config_file_exists".to_string(),
-            Value::Bool(self.config_path.as_ref().is_some_and(|path| path.is_file())),
-        );
+        object.insert("config_file_exists".to_string(), Value::Bool(self.config_file_exists()));
         // Overridden, not read from the file: the registry is the source of
         // truth for autostart (spec §7.3). A user who removed the Run entry in
         // regedit or a startup manager has disabled autostart, and a settings
         // page still showing the toggle on would be telling them otherwise.
         // The key exists in `Config` so it round-trips through `config.set`
         // and survives in the file; what it holds is advisory.
-        object.insert("autostart".to_string(), Value::Bool(crate::autostart::is_enabled()));
+        let at_login = self.programs.at_login().is_some_and(crate::autostart::is_enabled);
+        object.insert("autostart".to_string(), Value::Bool(at_login));
         Ok(Value::Object(object))
+    }
+
+    /// Spec §7.4's first run is "no config file", and `Config::load` never
+    /// writes one, so this is an observation rather than a flag somebody has to
+    /// remember to clear.
+    ///
+    /// Read from this daemon's own `config_path` rather than from
+    /// `Config::path()`. They are the same thing in production, and very much
+    /// not in a test: a static lookup would consult the developer's real
+    /// `%APPDATA%\trix\config.toml` and answer `true` no matter what this
+    /// daemon was pointed at.
+    fn config_file_exists(&self) -> bool {
+        self.config_path.as_ref().is_some_and(|path| path.is_file())
     }
 
     /// `config.set`: applies known keys, refuses unknown ones by name, writes
@@ -1367,7 +1420,8 @@ impl Daemon {
         // `config.get` reports what actually happened rather than a stale
         // file value.
         if values.contains_key("autostart") {
-            crate::autostart::set_enabled(updated.autostart)
+            let command = self.programs.at_login().context("could not find this program's path")?;
+            crate::autostart::set_enabled(command, updated.autostart)
                 .with_context(|| format!("could not set autostart to {}", updated.autostart))?;
         }
 
@@ -2312,8 +2366,9 @@ mod tests {
     /// Read-only — it never writes a Run entry.
     #[test]
     fn config_get_reports_the_registry_and_not_the_config_file() {
-        let truth = crate::autostart::is_enabled();
-        let daemon = idle("autostart", Config { autostart: !truth, ..Config::default() });
+        let daemon = |autostart| idle("autostart", Config { autostart, ..Config::default() });
+        let truth = daemon(false).programs().at_login().is_some_and(crate::autostart::is_enabled);
+        let daemon = daemon(!truth);
 
         let json = daemon.config_json().unwrap();
         assert_eq!(
@@ -2642,6 +2697,7 @@ mod tests {
                 "armed",
                 "clip_dir",
                 "clip_hotkey_bound",
+                "config_file_exists",
                 "encoder",
                 "monitor_index",
                 "problem",
@@ -2658,6 +2714,7 @@ mod tests {
         assert_eq!(object.get("state").and_then(|v| v.as_str()), Some("idle"));
         assert_eq!(object.get("problem"), Some(&serde_json::Value::Null));
         assert_eq!(object.get("encoder"), Some(&serde_json::Value::Null));
+        assert_eq!(object.get("config_file_exists"), Some(&serde_json::Value::Bool(false)));
         // The two hotkey fields are asserted for presence above and for their
         // *values* in `the_hotkey_tri_state_survives_the_wire` below, not
         // here. `status_of` reads them from process-global statics that
@@ -2689,6 +2746,7 @@ mod tests {
             clip_dir: String::new(),
             clip_hotkey_bound: clip,
             screenshot_hotkey_bound: shot,
+            config_file_exists: true,
         };
         let at = |clip, shot, key: &str| status(clip, shot).to_json()[key].clone();
         let null = serde_json::Value::Null;
@@ -3044,16 +3102,42 @@ mod tests {
     #[test]
     fn microphone_pending_changes_survive_a_ui_reconnect() {
         let config = Config { mic_device: "first".into(), mic_volume: 100, ..Config::default() };
-        let selection = crate::recorder::InputSelection::from_config(&config);
-        assert!(selection.pending(&config).is_empty());
+        let pending = |changed: &Config| crate::recorder::outdated(&config, changed);
+        assert!(pending(&config).is_empty());
         let mut changed = config.clone();
         changed.mic_device = "second".into();
-        assert_eq!(selection.pending(&changed), ["mic_device"]);
+        assert_eq!(pending(&changed), ["mic_device"]);
         changed.mic_volume = 0;
-        assert_eq!(selection.pending(&changed), ["mic_device", "mic_volume"]);
+        assert_eq!(pending(&changed), ["mic_device", "mic_volume"]);
         changed.mic_device = "first".into();
         changed.mic_volume = 50;
-        assert!(selection.pending(&changed).is_empty(), "nonzero gain changes apply live");
+        assert!(pending(&changed).is_empty(), "nonzero gain changes apply live");
+    }
+
+    /// What clients are told and what the daemon acts on must be the same
+    /// settings: one that is only announced would be shown as applied and never
+    /// recorded with.
+    #[test]
+    fn every_setting_that_needs_a_rearm_makes_a_recording_outdated() {
+        let before = Config::default();
+        for (key, value) in config_object(&before).unwrap() {
+            let other = match &value {
+                Value::Bool(on) => Value::Bool(!on),
+                Value::Number(number) => Value::from(number.as_u64().unwrap() + 7),
+                Value::String(text) => Value::from(format!("{text}x")),
+                _ => panic!("{key} is of a kind this test does not know"),
+            };
+            let mut object = config_object(&before).unwrap();
+            object.insert(key.clone(), other);
+            let after: Config = serde_json::from_value(Value::Object(object)).unwrap();
+            // A level counts at once. Its way to zero is the test above.
+            let expected = REQUIRES_REARM.contains(&key.as_str()) || {
+                let off = |config: &Config| (config.system_volume == 0, config.mic_volume == 0);
+                off(&before) != off(&after)
+            };
+            let found = crate::recorder::outdated(&before, &after);
+            assert_eq!(found, if expected { vec![key.as_str()] } else { vec![] }, "{key}");
+        }
     }
 
     #[test]

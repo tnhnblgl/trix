@@ -17,7 +17,13 @@ pub enum Command {
     Disarm,
     Clip,
     ConfigGet,
-    ConfigSet(serde_json::Map<String, Value>),
+    /// Changes settings. With `restart` a recording that was opened with other
+    /// ones is started anew a second later; without it they wait for the next
+    /// `arm`, and the answer names them in `requires_rearm` either way.
+    ConfigSet {
+        values: serde_json::Map<String, Value>,
+        restart: bool,
+    },
     LibraryList {
         offset: usize,
         limit: usize,
@@ -119,16 +125,22 @@ impl Command {
             "clip" => Self::Clip,
             "config.get" => Self::ConfigGet,
             "config.set" => {
-                let values = match req.args.get("values") {
-                    Some(Value::Object(map)) => map.clone(),
+                let (values, restart) = match req.args.get("values") {
+                    Some(Value::Object(map)) => match req.args.get("restart") {
+                        None => (map.clone(), false),
+                        Some(Value::Bool(restart)) => (map.clone(), *restart),
+                        Some(_) => {
+                            return Err("config.set: \"restart\" must be true or false".into());
+                        }
+                    },
                     Some(_) => return Err("config.set: \"values\" must be an object".into()),
                     // Bare form: every argument other than id/cmd is a config key.
-                    None => req.args.clone(),
+                    None => (req.args.clone(), false),
                 };
                 if values.is_empty() {
                     return Err("config.set requires at least one key to set".into());
                 }
-                Self::ConfigSet(values)
+                Self::ConfigSet { values, restart }
             }
             "library.list" => Self::LibraryList {
                 offset: usize_arg(req, "offset", 0)?,
@@ -273,6 +285,27 @@ mod tests {
             cmd.unwrap_err().contains("offset"),
             "the error should name which argument was wrong"
         );
+    }
+
+    #[test]
+    fn a_change_says_whether_the_recording_may_restart_for_it() {
+        let set = |line: &str| match parse(line).1 {
+            Ok(Command::ConfigSet { values, restart }) => Ok((values.len(), restart)),
+            Ok(other) => panic!("{other:?} is no config.set"),
+            Err(e) => Err(e),
+        };
+        let values = r#""values":{"fps":30,"replay_seconds":20}"#;
+        assert_eq!(set(&format!(r#"{{"id":1,"cmd":"config.set",{values}}}"#)), Ok((2, false)));
+        assert_eq!(
+            set(&format!(r#"{{"id":1,"cmd":"config.set",{values},"restart":true}}"#)),
+            Ok((2, true))
+        );
+        // Without `values` every argument is a setting, this one too, and the
+        // daemon has none of that name.
+        assert_eq!(set(r#"{"id":1,"cmd":"config.set","fps":30,"restart":true}"#), Ok((2, false)));
+
+        let wrong = set(&format!(r#"{{"id":1,"cmd":"config.set",{values},"restart":1}}"#));
+        assert!(wrong.expect_err("1 is not a yes").contains("restart"));
     }
 
     #[test]

@@ -13,5 +13,6 @@ serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 trix-core = { path = "../trix-core" }
+trix-pipe = { path = "../trix-pipe" }
 trix-proto = { path = "../trix-proto" }
 windows.workspace = true

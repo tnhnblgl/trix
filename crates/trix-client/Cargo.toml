@@ -1,0 +1,60 @@
+[package]
+name = "trix-client"
+version.workspace = true
+edition.workspace = true
+description = "Everything a Trix window does apart from being a window"
+
+[dependencies]
+trix-pipe = { path = "../trix-pipe" }
+trix-proto = { path = "../trix-proto" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+semver = "1"
+sha2 = "0.10"
+# `native-tls` rather than `rustls`: on Windows it resolves to schannel and uses
+# the certificate store the OS already maintains, which is both smaller and
+# correct on machines with a corporate trust root.
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+# Reading the release zip, and nothing else. `default-features = false` drops
+# AES, bzip2, zstd, lzma, xz, ppmd and deflate64 -- a `ZipFile::CreateFromDirectory`
+# archive uses none of them, and every codec left enabled is parser surface that
+# runs over bytes downloaded from the internet.
+#
+# `deflate-flate2-zlib-rs` rather than the `deflate` umbrella: under zip 8
+# `deflate` expands to `deflate-zopfli` + `deflate-flate2-zlib-rs`, and zopfli
+# is a *compressor*. Trix only ever reads a zip, so the umbrella pulls in a
+# crate no code path here can reach. Bare `deflate-flate2` is not the answer
+# either -- zip depends on flate2 with `default-features = false`, so it selects
+# no backend at all and flate2 fails the build with "You need to choose a zlib
+# backend". `-zlib-rs` names one, and it is the pure-Rust port, so this adds no
+# C to the link.
+#
+# Version 8, not the 2 the plan named: 2.x is superseded, and `ZipArchive::extract`
+# is precisely the function RUSTSEC-2025-0168 (arbitrary file write via symlinked
+# paths) was filed against. Current majors carry that fix by construction rather
+# than by a version floor nobody re-checks.
+zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# `Win32_System_Pipes` is whether a recorder is there (`src/daemon.rs`) and which
+# one (`src/peer.rs`). `Win32_System_Threading` is the program behind it, and
+# `Supervisor::stop`'s `OpenProcess`/`TerminateProcess` fallback for a daemon
+# that acknowledged `shutdown` and then wedged.
+# `Win32_UI_Shell` and `Win32_UI_WindowsAndMessaging` are `ShellExecuteW` and the
+# `SW_SHOWNORMAL` its signature names, for `update::open_releases_page` -- the
+# two links beside an update, which have to open in the user's own browser.
+#
+# These five features are the whole of what this crate uses, and they are spelled
+# out here rather than inherited with `windows.workspace = true`. Inheriting is
+# not narrower, it is wider: it pulls the workspace's entire list, including
+# `Win32_Graphics_Direct3D11`, `Win32_Graphics_Dxgi` and
+# `Win32_Media_MediaFoundation` -- the encoder and capture surface area -- into
+# the one crate whose design rule is that it reaches the engine only over the
+# control socket. The version is pinned to the workspace's `0.62` by hand so the
+# two move together.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Pipes",
+    "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+# DELIBERATELY ABSENT: trix-core, and any UI toolkit. Both are checked by
+# scripts/ui-isolation.ps1. A window's every capability arrives over the control
+# socket, which is the only thing that keeps that socket good enough for a
+# third-party UI to use; and two windows are built on this crate until 2.0.

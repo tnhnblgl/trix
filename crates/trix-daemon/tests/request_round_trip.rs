@@ -1,15 +1,12 @@
 //! The request path of `pipe.rs`'s `serve_one`: a client that *does* send
 //! requests must get every one of them answered.
 //!
-//! `tests/events.rs` proves an idle client still receives broadcasts, and
-//! `tests/over_cap_error_survives_close.rs` proves an unrecoverable line still
-//! gets its diagnostic. Neither of them ever completes a request/response
-//! round trip, so neither noticed that the poll the event path introduced
-//! (`PeekNamedPipe`, every `EVENT_POLL_MS`) inspects the *OS pipe buffer*
-//! while the session reads through a `BufReader` that has already drained it.
-//! Two requests written in one `write_all` land in the `BufReader` together:
-//! the first is dispatched, the second is invisible to the peek, and the
-//! client waits forever for a reply that is never produced.
+//! `tests/events.rs` is about what a client is told, and
+//! `tests/over_cap_error_survives_close.rs` about a line that cannot be
+//! answered. The two cases here are where a session loop goes wrong that looks
+//! at the pipe without looking at its own buffer, or the other way round. The
+//! one that polled until 2.0 did: of two requests written in one `write_all` it
+//! never saw the second, and the client waited forever.
 
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -156,9 +153,8 @@ fn two_requests_written_at_once_both_get_answered() {
         "the first response must arrive — a timeout here means no request was answered at all",
     ));
     let second = decode(&lines.recv_timeout(Duration::from_secs(5)).expect(
-        "the second response must arrive — a timeout here means the session loop cannot see a \
-         request already buffered in its `BufReader`, so a client that pipelines two requests \
-         hangs forever on the second",
+        "the second response must arrive — a timeout here means the session loop does not see a \
+         request that is already in its own buffer",
     ));
 
     let mut ids = [first.id, second.id];
@@ -170,13 +166,10 @@ fn two_requests_written_at_once_both_get_answered() {
     assert_eq!(dispatched_rx.recv_timeout(Duration::from_secs(1)), Ok(2));
 }
 
-/// The open question this settles: a client that writes a complete request and
-/// closes its handle in the next instant. The bytes are in the pipe, but by
-/// the time the session loop wakes from its poll sleep the client end is gone
-/// — and if `PeekNamedPipe` reports that as `ERROR_BROKEN_PIPE` rather than
-/// as "N bytes available", the session would break out and discard a request
-/// it had already been handed. Task 4's unconditional blocking read would have
-/// processed it, so silently dropping it here would be a regression.
+/// A client that writes a complete request and closes its handle in the next
+/// instant. The bytes are in the pipe, but the other end is gone by the time the
+/// session gets to them, and a session that looked at that first would discard a
+/// request it had already been handed.
 ///
 /// A last write before closing is not exotic: it is what a UI shutting down,
 /// or a one-shot `trix-ctl clip && exit`, does every time.
@@ -190,11 +183,8 @@ fn a_request_written_immediately_before_the_client_closes_is_still_dispatched() 
 
     let mut client = connect_client(&name, &result_rx);
 
-    // Let the session settle into its poll loop first, so the write below
-    // lands mid-sleep and the next thing the server does is peek a pipe whose
-    // client end has already closed — the case under test. Without this the
-    // test could accidentally exercise the easy path where the peek happens
-    // to run while the client is still open.
+    // Let the session settle into its read first, which is where a client that
+    // is about to leave finds it.
     std::thread::sleep(Duration::from_millis(80));
 
     client.write_all(b"{\"id\":42,\"cmd\":\"status\"}\n").expect("write the request");

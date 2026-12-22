@@ -242,6 +242,23 @@ function Measure-Phase {
             $Name, $row.working_mb, $row.private_mb, $row.mcycles_per_s, $row.frames, $row.dropped)
 }
 
+# Starts the recorder and connects to it.
+function Open-Recorder {
+    $start = @{
+        FilePath = $DaemonPath; PassThru = $true; WindowStyle = 'Hidden'
+        RedirectStandardOutput = (Join-Path $scratch 'out.log'); RedirectStandardError = (Join-Path $scratch 'err.log')
+    }
+    if ($DaemonArgs.Count -gt 0) { $start.ArgumentList = $DaemonArgs }
+    $script:daemon = Start-Process @start
+
+    $script:pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'trix-control',
+        [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
+    $script:pipe.Connect(15000)
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $script:Reader = New-Object System.IO.StreamReader($script:pipe, $utf8, $false, 4096, $true)
+    $script:Writer = New-Object System.IO.StreamWriter($script:pipe, $utf8, 4096, $true)
+}
+
 # --- Run ----------------------------------------------------------------------
 
 $script:Results = New-Object System.Collections.Generic.List[object]
@@ -249,19 +266,19 @@ $daemon = $null; $ui = $null; $activity = $null; $pipe = $null
 $realAppData = $env:APPDATA
 try {
     $env:APPDATA = $scratch
-    $start = @{
-        FilePath = $DaemonPath; PassThru = $true; WindowStyle = 'Hidden'
-        RedirectStandardOutput = (Join-Path $scratch 'out.log'); RedirectStandardError = (Join-Path $scratch 'err.log')
+    if ($prefName) {
+        # What a file that was just copied is read for the first time counts with
+        # everything around it: 10 MB more for an idle Trix.exe, 4 MB more for a
+        # recording one. So the copy is started, and records, once before.
+        Open-Recorder
+        $null = Send-Command 'arm'
+        Start-Sleep -Seconds 5
+        $null = Send-Command 'shutdown'
+        $null = $daemon.WaitForExit(10000)
+        $pipe.Dispose()
+        $script:Pending = $null
     }
-    if ($DaemonArgs.Count -gt 0) { $start.ArgumentList = $DaemonArgs }
-    $daemon = Start-Process @start
-
-    $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'trix-control',
-        [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
-    $pipe.Connect(15000)
-    $utf8 = New-Object System.Text.UTF8Encoding($false)
-    $script:Reader = New-Object System.IO.StreamReader($pipe, $utf8, $false, 4096, $true)
-    $script:Writer = New-Object System.IO.StreamWriter($pipe, $utf8, 4096, $true)
+    Open-Recorder
 
     $version = (Send-Command 'status').version
     Write-Host "recorder $version, $Seconds s per phase, graphics card: $Gpu"

@@ -24,7 +24,7 @@ use crate::state::{ConfigUpdate, Daemon};
 const NOTHING_BUFFERED: &str = "nothing buffered yet — try again in a moment";
 
 /// Implemented for `Daemon` rather than for `Arc<Daemon>` as the brief's sketch
-/// had it: `pipe::serve` already takes an `Arc<H>`, so implementing the trait
+/// had it: `pipe::Listener::serve` already takes an `Arc<H>`, so implementing the trait
 /// on the `Arc` would make the daemon an `Arc<Arc<Daemon>>` at the call site
 /// for no gain.
 impl ClientHandler for Daemon {
@@ -144,7 +144,9 @@ impl ClientHandler for Daemon {
                 Ok(data) => Response::ok(request.id, data),
                 Err(e) => Response::err(request.id, format!("{e:#}")),
             },
-            Ok(Command::ConfigSet(values)) => config_set(self, request.id, &values),
+            Ok(Command::ConfigSet { values, restart }) => {
+                config_set(self, request.id, &values, restart)
+            }
             // `monitors_true_pixels`, not `monitors`: DXGI's sizes are
             // DPI-virtualised and a settings dropdown must offer the resolution
             // clips actually come out at. `trix probe` keeps using `monitors`,
@@ -235,9 +237,15 @@ pub(crate) fn apply_config_and_broadcast(
 }
 
 /// `{"accepted":{…},"requires_rearm":[…]}` (spec §4.3).
-fn config_set(daemon: &Daemon, id: u64, values: &Map<String, Value>) -> Response {
+fn config_set(daemon: &Daemon, id: u64, values: &Map<String, Value>, restart: bool) -> Response {
     match apply_config_and_broadcast(daemon, values) {
         Ok(update) => {
+            // Not for a change that applies at once, or saving the clip sound
+            // would also apply a frame rate some other client has left waiting,
+            // and clear the last seconds for it.
+            if restart && !update.requires_rearm.is_empty() {
+                daemon.restart_soon();
+            }
             let mut fields = Map::new();
             fields.insert("accepted".to_string(), Value::Object(update.accepted));
             fields.insert(
@@ -268,7 +276,7 @@ fn config_set(daemon: &Daemon, id: u64, values: &Map<String, Value>) -> Response
 /// encoders. That is deliberate: a settings page opens rarely, the calls take
 /// milliseconds, and caching them would mean serving a stale monitor list to
 /// the one user who just plugged a screen in. A slow enumeration costs that one
-/// connection its own latency and nothing else, because `pipe::serve` gives
+/// connection its own latency and nothing else, because `pipe::Listener::serve` gives
 /// every client a thread.
 fn named_array(id: u64, key: &str, serialized: serde_json::Result<Value>) -> Response {
     match serialized {
@@ -423,7 +431,7 @@ fn error_data(cmd: &str, error: &str) -> Value {
 
 /// Ends the daemon, and answers first.
 ///
-/// `request_shutdown` only sets the flag that `main.rs`'s shutdown watcher
+/// `request_shutdown` only sets the flag that `run.rs`'s shutdown watcher
 /// polls at 100 ms -- the same flag the tray's Quit item sets. That indirection
 /// is what makes the reply reliable without a sleep here: this function returns
 /// a `Response` the pipe writer flushes immediately, and the watcher does not
@@ -830,7 +838,7 @@ mod tests {
         assert_eq!(response.data.expect("data")["config_file_exists"], false);
     }
 
-    /// The event `daemon.rs`'s asset-scope grant and `state.svelte.ts`'s
+    /// The event `trix-ui`'s asset-scope grant (`notices.rs`) and `state.svelte.ts`'s
     /// status refresh both depend on (whole-branch review finding 2): every
     /// accepted `config.set` broadcasts `config_changed` to every registered
     /// client, not just the one that sent it. Both routes to "Change clips
@@ -1287,7 +1295,7 @@ mod tests {
         let error = response.error.expect("a refused screenshot carries its reason");
         // Pressing a key and getting silence is the failure this wording exists
         // to prevent.
-        assert!(error.contains("not armed"), "the reason must be legible: {error}");
+        assert!(error.contains("not recording"), "the reason must be legible: {error}");
     }
 
     #[test]

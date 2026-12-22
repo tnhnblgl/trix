@@ -1,0 +1,69 @@
+[package]
+name = "trix-window"
+version.workspace = true
+edition.workspace = true
+description = "The Trix window, drawn with gpui"
+
+[dependencies]
+trix-client = { path = "../trix-client" }
+trix-proto = { path = "../trix-proto" }
+# The version gpui has. It hands on what a screen reader sets a slider to, but
+# not the type that says so.
+accesskit = "0.24"
+futures = { version = "0.3", default-features = false, features = ["std"] }
+gpui = "0.3"
+gpui_platform = "0.3"
+# gpui brings it along as well, with every format it knows. Trix's own pictures
+# are JPEGs.
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+raw-window-handle = "0.6"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+unicode-segmentation = "1"
+# Spelled out instead of inherited, as in trix-client and for the same reason:
+# the workspace's list holds the capture and encoder APIs, and a window that can
+# reach those has stopped being a client of the recorder. Media Foundation and
+# Direct3D are here to play clips, and Audio to ask whether they can be heard.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# `#[implement]` writes this crate's name into the code it makes.
+windows-core = "0.62"
+
+# DELIBERATELY ABSENT: trix-core, trix-daemon. Checked by
+# scripts/ui-isolation.ps1: whatever this window can do, a window somebody else
+# writes can do as well.
+
+[dev-dependencies]
+anyhow = { workspace = true }
+gpui = { version = "0.3", features = ["test-support"] }
+gpui_platform = { version = "0.3", features = ["test-support"] }
+# The renderer of the real window, for the pictures in `views::pictures`.
+gpui_renderer_d3d11 = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# What a test sees of a window, and hears of its sound.
+windows = { version = "0.62", features = [
+    "Win32_Storage_Xps",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }

@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/trix-core", "crates/trix-cli", "crates/trix-daemon", "crates/trix-proto", "crates/trix-ui"]
+members = ["crates/trix-app", "crates/trix-core", "crates/trix-cli", "crates/trix-client", "crates/trix-daemon", "crates/trix-pipe", "crates/trix-proto", "crates/trix-ui", "crates/trix-window"]
+# Somebody else's code with our changes in it. Building it is our business,
+# holding it to our lints is not.
+exclude = ["vendor/gpui_platform_windows"]
 # No `default-members`. It once named `crates/trix-cli` alone, to make bare
 # `cargo run` pick the CLI instead of erroring on ambiguity — and it silently
 # cost far more than it bought: bare `cargo test` ran 5 of 99 tests and bare
@@ -58,11 +61,19 @@ features = [
     "Win32_System_Threading",
     "Win32_System_Time",
     "Win32_System_Variant",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+# gpui's Windows half, changed to draw only when the window asks for a frame
+# instead of at every refresh of the screen (`src/frame_demand.rs` in there).
+# gpui has the same change since 2026-12-18, so this goes away with the first
+# release after 0.3.0.
+[patch.crates-io]
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
 
 [profile.release]
 opt-level = 3
