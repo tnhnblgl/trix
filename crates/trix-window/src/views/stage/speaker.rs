@@ -13,7 +13,7 @@ use crate::model::keys::OnSlider;
 use crate::model::volume::{Loudness, STEP, Volume, Wheel};
 use crate::views::controls::{key_of, leave_keyboard, silent_button};
 use crate::views::icons::{self, icon};
-use crate::views::slider::{Grip, Slide, set_to, slider};
+use crate::views::slider::{Grip, SET, Slide, set_to, slider};
 use crate::views::theme::*;
 
 /// The way from the button to the slider leads over nothing.
@@ -219,7 +219,7 @@ impl Stage {
                 slide(part * 100.0, cx);
             }
         };
-        slider("volume", "Volume", f32::from(level) / 100.0, &self.speaker.grip, slide)
+        slider("volume", "Volume", f32::from(level) / 100.0, SET, &self.speaker.grip, slide)
             .aria_numeric_value(level.into())
             .aria_min_numeric_value(0.0)
             .aria_max_numeric_value(100.0)

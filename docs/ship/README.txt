@@ -102,6 +102,7 @@ WHERE THINGS LIVE
 
   Clips     %USERPROFILE%\Videos\Trix   (changeable in Settings)
   Settings  %APPDATA%\trix\config.toml
+  Games     %APPDATA%\trix\games.toml
 
 
 UPDATES
@@ -125,6 +126,32 @@ If you ever unzip a newer Trix 2 into a *new* folder rather than letting it
 update itself, check "Start with Windows" afterwards. Windows remembers the
 old folder. Trix notices this and shows the setting as off; switching it
 back on points Windows here.
+
+
+GAMES
+-----
+
+A game can have settings of its own: how many seconds, the frame rate, the
+bitrate, the capture method, and how loud the PC and your microphone are.
+
+  1. Start the game, then switch to Trix.
+  2. Settings -> Games -> Add a game, and pick it from the list.
+  3. Change what you want. Everything you leave alone follows your usual
+     settings.
+
+From then on Trix changes over by itself: a few seconds after the game comes
+to the front, its settings count, and the top of the window says "Ready" with
+the name of the game. After you close it, your usual ones are back. Clips you
+save meanwhile are named after the game. You can also add one for its name
+alone.
+
+Two things to know. When Trix changes over, the recording starts anew, so the
+seconds before that are gone. And Trix knows a game by its program, so
+Minecraft Java Edition (javaw.exe) looks the same to it as any other Java
+program.
+
+Trix only asks Windows which program is in front. It reads nothing from the
+game and puts nothing into it.
 
 
 SCREENSHOTS

@@ -26,7 +26,7 @@ use super::icons::Icons;
 use super::shell::{Shell, bind_keys};
 use crate::model::text::sample;
 use crate::model::updates;
-use crate::stand_in::{Props, StandIn, sample_library, sample_shots};
+use crate::stand_in::{Props, StandIn, program, sample_games, sample_library, sample_shots};
 use crate::video::Said;
 use crate::video::sample::{picture, thumbnail};
 
@@ -402,14 +402,14 @@ fn pictures_of_shots() {
 #[test]
 #[ignore = "writes pictures to look at"]
 fn pictures_of_settings() {
-    let mut page = Studio::open(1180.0, 760.0, sample_library());
+    let mut page = Studio::open_after(1180.0, 760.0, sample_library(), with_games);
     page.click(SETTINGS.0, SETTINGS.1, MouseButton::Left);
     page.cx.advance_clock(Duration::from_millis(300));
     page.cx.run_until_parked();
     for percent in [100, 150, 125] {
         page.save("settings", percent);
     }
-    for number in 2..=5 {
+    for number in 2..=6 {
         page.keys("pagedown");
         page.cx.advance_clock(Duration::from_millis(300));
         page.cx.run_until_parked();
@@ -422,6 +422,79 @@ fn pictures_of_settings() {
     let mut small = Studio::open(880.0, 560.0, sample_library());
     small.click(SETTINGS.0, SETTINGS.1, MouseButton::Left);
     small.save("settings-small", 100);
+}
+
+/// Three games on the list, and what else is open.
+fn with_games(recorder: &StandIn, props: &Props) {
+    recorder.recorder().games = sample_games();
+    *props.desk.open.lock().unwrap() = vec![
+        program("Discord.exe", "Discord"),
+        program("FortniteClient-Win64-Shipping.exe", "Fortnite"),
+        program("chrome.exe", "Google Chrome"),
+        program("Spotify.exe", "Spotify"),
+        program("steam.exe", "Steam"),
+        program("Code.exe", "Visual Studio Code"),
+    ];
+}
+
+#[test]
+#[ignore = "writes pictures to look at"]
+fn pictures_of_games() {
+    let mut page = Studio::open_after(1180.0, 760.0, sample_library(), with_games);
+    page.recorder.tell(
+        "state_changed",
+        serde_json::json!({ "state": "ready", "problem": null, "game": "Counter-Strike 2" }),
+    );
+    page.cx.run_until_parked();
+    page.click(SETTINGS.0, SETTINGS.1, MouseButton::Left);
+    page.click(90.0, 235.0, MouseButton::Left);
+    for percent in [100, 150, 125] {
+        page.save("games", percent);
+    }
+    page.point(600.0, 270.0);
+    page.save("games-hover", 125);
+    page.click(1064.0, 122.0, MouseButton::Left);
+    page.point(900.0, 260.0);
+    page.save("games-menu", 125);
+    page.keys("escape");
+    page.click(600.0, 206.0, MouseButton::Left);
+    for percent in [100, 150, 125] {
+        page.save("game", percent);
+    }
+}
+
+#[test]
+#[ignore = "writes pictures to look at"]
+fn pictures_of_games_with_little_room() {
+    let mut small = Studio::open_after(880.0, 560.0, sample_library(), with_games);
+    small.click(SETTINGS.0, SETTINGS.1, MouseButton::Left);
+    small.click(90.0, 235.0, MouseButton::Left);
+    small.save("games-small", 100);
+    small.click(500.0, 206.0, MouseButton::Left);
+    small.save("game-small", 100);
+    small.click(490.0, 122.0, MouseButton::Left);
+    small.save("game-rename", 100);
+
+    // Long names, and more than there is room for.
+    let mut many = Studio::open_after(880.0, 560.0, sample_library(), |recorder, props| {
+        let long = "The Elder Scrolls V: Skyrim Special Edition - Anniversary Upgrade, modded";
+        let mut games = sample_games();
+        games[0].name = long.to_string();
+        let method = games[1].settings.clone();
+        games[0].settings.extend(method);
+        games[0].settings.insert("replay_seconds".to_string(), 600.into());
+        games[0].settings.insert("system_volume".to_string(), 55.into());
+        recorder.recorder().games = games;
+        let open = (0..14).map(|number| program(&format!("{number}{long}.exe"), long));
+        *props.desk.open.lock().unwrap() = open.collect();
+    });
+    many.click(SETTINGS.0, SETTINGS.1, MouseButton::Left);
+    many.click(90.0, 235.0, MouseButton::Left);
+    many.click(764.0, 127.0, MouseButton::Left);
+    many.save("games-many", 100);
+    many.keys("escape");
+    many.click(500.0, 230.0, MouseButton::Left);
+    many.save("game-long", 100);
 }
 
 #[test]

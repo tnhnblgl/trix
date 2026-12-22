@@ -3,12 +3,13 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyView, App, ClickEvent, Context, Div, ElementId, FocusHandle, FontWeight, IntoElement,
-    KeyDownEvent, Role, SharedString, Stateful, Toggled, Window, div, prelude::*, px,
+    AnyView, App, ClickEvent, Context, Div, ElementId, Entity, FocusHandle, FontWeight,
+    IntoElement, KeyDownEvent, Role, SharedString, Stateful, Toggled, Window, div, prelude::*, px,
 };
 
 use super::icons::{self, icon};
 use super::in_sight::{pressable, showable};
+use super::menu::{Menu, under_button};
 use super::theme::*;
 use crate::model::keys::Key;
 
@@ -131,6 +132,8 @@ pub struct Button {
     kind: Kind,
     size: Size,
     pressed: Option<bool>,
+    /// It opens a menu, and this is it while it is open.
+    menu: Option<Option<Entity<Menu>>>,
     focus: Option<FocusHandle>,
     on_click: Option<OnClick>,
 }
@@ -145,6 +148,7 @@ impl Button {
             kind: Kind::Plain,
             size: Size::Normal,
             pressed: None,
+            menu: None,
             focus: None,
             on_click: None,
         }
@@ -204,6 +208,12 @@ impl Button {
         self
     }
 
+    /// For one that opens a menu. It hangs below while it is open.
+    pub fn menu(mut self, menu: Option<&Entity<Menu>>) -> Self {
+        self.menu = Some(menu.cloned());
+        self
+    }
+
     /// For whoever has to know whether the keyboard is on it, or puts it there.
     pub fn focus(mut self, focus: &FocusHandle) -> Self {
         self.focus = Some(focus.clone());
@@ -224,6 +234,7 @@ impl Button {
 impl RenderOnce for Button {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         let pressed = self.pressed == Some(true);
+        let open = self.menu.as_ref().is_some_and(Option::is_some);
         let (color, hover) = match self.kind {
             Kind::Plain => (TEXT, RAISED_HOVER),
             Kind::Primary => (ON_ACCENT, ACCENT_HOVER),
@@ -256,7 +267,9 @@ impl RenderOnce for Button {
             .text_color(color)
             .when_some(self.focus, |button, focus| button.track_focus(&focus))
             .when_some(self.pressed, |button, pressed| button.aria_toggled(Toggled::from(pressed)))
+            .when_some(self.menu.as_ref(), |button, menu| button.aria_expanded(menu.is_some()))
             .map(|button| match self.kind {
+                Kind::Plain if open => button.bg(RAISED_HOVER).border_1().border_color(EDGE),
                 Kind::Plain => button.bg(RAISED).border_1().border_color(EDGE),
                 Kind::Primary => button.bg(ACCENT).font_weight(FontWeight::SEMIBOLD),
                 Kind::Danger => button.border_1().border_color(DANGER.at(0x59)),
@@ -265,6 +278,9 @@ impl RenderOnce for Button {
             })
             .children(self.icon.map(|(path, lit)| icon(path, 16.0, lit.unwrap_or(color))))
             .child(self.label)
+            .when_some(self.menu.flatten(), |button, menu| {
+                button.relative().child(under_button(&menu))
+            })
     }
 }
 

@@ -1,4 +1,4 @@
-//! Windows' own dialogs for picking a folder or a sound.
+//! Windows' own dialogs for picking a folder, a sound or a program.
 //!
 //! gpui has one as well, but it can neither say what is being picked nor begin
 //! where the last choice was.
@@ -25,6 +25,7 @@ use windows::core::{Error, HSTRING, Result, w};
 pub enum Pick {
     ClipsFolder(PathBuf),
     ClipSound(PathBuf),
+    Program(PathBuf),
 }
 
 /// A path, or `None` if the user changed their mind.
@@ -91,21 +92,28 @@ fn prepare(dialog: &IFileOpenDialog, pick: &Pick) -> Result<()> {
         Pick::ClipSound(start) => {
             (w!("Choose the sound Trix plays for a clip"), start, FOS_FILEMUSTEXIST)
         }
+        Pick::Program(start) => (w!("Choose the program of the game"), start, FOS_FILEMUSTEXIST),
     };
     unsafe {
         // Only what has a path. A phone, or "This PC", has none.
         dialog.SetOptions(dialog.GetOptions()? | options | FOS_FORCEFILESYSTEM)?;
         dialog.SetTitle(title)?;
-        if matches!(pick, Pick::ClipSound(_)) {
+        match pick {
+            Pick::ClipsFolder(_) => {}
             // Windows decides what it can play, not this list. So everything can
             // be chosen, and what is refused says why.
-            dialog.SetFileTypes(&[
+            Pick::ClipSound(_) => dialog.SetFileTypes(&[
                 COMDLG_FILTERSPEC {
                     pszName: w!("Audio files"),
                     pszSpec: w!("*.mp3;*.wav;*.m4a;*.wma;*.flac"),
                 },
                 COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
-            ])?;
+            ])?,
+            // A shortcut can be chosen as well. It leads to one.
+            Pick::Program(_) => dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                pszName: w!("Programs"),
+                pszSpec: w!("*.exe"),
+            }])?,
         }
         if let Some(folder) = folder(start) {
             dialog.SetFolder(&folder)?;
@@ -153,8 +161,10 @@ mod tests {
     fn a_folder_that_is_gone_does_not_keep_it_closed() {
         let _apartment = Apartment::enter().unwrap();
         for gone in [r"Q:\nowhere\at all", ""] {
-            let (_, options) = prepared(&Pick::ClipSound(PathBuf::from(gone)));
-            assert!(!options.contains(FOS_PICKFOLDERS) && options.contains(FOS_FILEMUSTEXIST));
+            for pick in [Pick::ClipSound(PathBuf::from(gone)), Pick::Program(PathBuf::from(gone))] {
+                let (_, options) = prepared(&pick);
+                assert!(!options.contains(FOS_PICKFOLDERS) && options.contains(FOS_FILEMUSTEXIST));
+            }
         }
     }
 }

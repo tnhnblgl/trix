@@ -7,7 +7,7 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClickEvent, ClipboardItem, ContentMask, Context, DispatchPhase, Element,
+    App, Bounds, ClickEvent, ClipboardItem, ContentMask, Context, DispatchPhase, Div, Element,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
     GlobalElementId, Hsla, InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, PaintQuad, Pixels, Point, Render, Role, ShapedLine,
@@ -373,6 +373,19 @@ impl Render for TextField {
             .child(Line(cx.entity()))
             .children(self.menu.as_ref().map(|(menu, at)| at_pointer(menu, *at)))
     }
+}
+
+/// A title or a name while it is being changed. Its letters stay where they were.
+pub fn in_place(field: &Entity<TextField>) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .mx(px(-6.0))
+        .px(px(6.0))
+        .rounded(px(6.0))
+        .bg(BACKGROUND)
+        .shadow(vec![ring(ACCENT, 1.0)])
+        .child(field.clone())
 }
 
 /// How wide the caret is. It does not blink: that would draw the window twice a

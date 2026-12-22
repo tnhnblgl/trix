@@ -81,6 +81,10 @@ pub struct ClipMeta {
     pub has_audio: bool,
     #[serde(default)]
     pub favorite: bool,
+    /// The game that was being played, if it is one the user has put on the list.
+    /// Stays when the clip is renamed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game: Option<String>,
 }
 
 /// One screenshot's metadata: the payload of `shot_saved` and `shots.list`.
@@ -163,5 +167,20 @@ mod tests {
             r#"{"id":"20260827_143012","created":"2026-08-27T14:30:12","bytes":412003,"width":1920,"height":1200}"#
         );
         assert_eq!(serde_json::from_str::<ShotMeta>(&json).expect("deserialize"), meta);
+    }
+
+    /// A clip's file from before there were games reads as one of no game, and
+    /// one of no game is written as it always was.
+    #[test]
+    fn a_clip_says_which_game_it_is_of_only_if_it_is_of_one() {
+        let old = r#"{"id":"a","title":"t","created":"c","duration_ms":1,"bytes":2,"width":3,"height":4,"fps":5,"encoder":"e","has_audio":true,"favorite":false}"#;
+        let mut clip: ClipMeta = serde_json::from_str(old).expect("deserialize");
+        assert_eq!(clip.game, None);
+        assert_eq!(serde_json::to_string(&clip).expect("serialize"), old);
+
+        clip.game = Some("Counter-Strike 2".into());
+        let json = serde_json::to_string(&clip).expect("serialize");
+        assert!(json.ends_with(r#""favorite":false,"game":"Counter-Strike 2"}"#), "{json}");
+        assert_eq!(serde_json::from_str::<ClipMeta>(&json).expect("deserialize"), clip);
     }
 }

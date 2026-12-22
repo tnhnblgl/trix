@@ -33,21 +33,24 @@ pub fn spawn_watch_thread(daemon: &Arc<Daemon>, poll: Duration) -> Result<()> {
     Ok(())
 }
 
-/// How the daemon behaves when recordings fail, on fake ones: a real recording
-/// needs a screen, an encoder and the only recording slot there is.
+/// How the daemon behaves when recordings fail and when games come and go, on
+/// fake ones: a real recording needs a screen, an encoder and the only recording
+/// slot there is.
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, sync_channel};
     use std::time::Instant;
 
     use anyhow::{anyhow, bail};
-    use serde_json::{Map, Value};
-    use trix_core::{blocked::Blocked, config::Config};
+    use serde_json::{Map, Value, json};
+    use trix_core::{blocked::Blocked, config::Config, engine::EngineCommand};
     use trix_proto::{Event, Reason, RecorderState, Request};
 
     use super::*;
+    use crate::games::fake::{Program, game};
     use crate::pipe::ClientHandler as _;
     use crate::recorder::{FIRST_RETRY, GRACE, SETTLE, Session, fake};
 
@@ -59,6 +62,11 @@ mod tests {
     struct Rig {
         daemon: Arc<Daemon>,
         opened: Arc<AtomicUsize>,
+        /// The settings the newest recording was asked for with.
+        with: Arc<Mutex<Config>>,
+        front: Arc<Mutex<Option<Program>>>,
+        /// How often anybody asked who is in front.
+        looks: Arc<AtomicUsize>,
         events: Receiver<String>,
         dir: PathBuf,
     }
@@ -78,15 +86,25 @@ mod tests {
             };
             let opened = Arc::new(AtomicUsize::new(0));
             let count = Arc::clone(&opened);
-            let daemon = Daemon::new_at(config, Some(dir.join("config.toml"))).with_open(
-                move |config, _gains| {
+            let with = Arc::new(Mutex::new(Config::default()));
+            let newest = Arc::clone(&with);
+            let front = Arc::new(Mutex::new(None::<Program>));
+            let program = Arc::clone(&front);
+            let looks = Arc::new(AtomicUsize::new(0));
+            let look = Arc::clone(&looks);
+            let daemon = Daemon::new_at(config, Some(dir.join("config.toml")))
+                .with_open(move |config, _gains| {
+                    *newest.lock().unwrap() = config.clone();
                     let session = open(count.fetch_add(1, Ordering::SeqCst), &config)?;
                     Ok(session.opened_with(config))
-                },
-            );
+                })
+                .with_front(move || {
+                    look.fetch_add(1, Ordering::SeqCst);
+                    program.lock().unwrap().as_ref().and_then(Program::in_front)
+                });
             let (tx, events) = sync_channel(64);
             daemon.clients.register(tx);
-            Self { daemon: Arc::new(daemon), opened, events, dir }
+            Self { daemon: Arc::new(daemon), opened, with, front, looks, events, dir }
         }
 
         fn opened(&self) -> usize {
@@ -115,12 +133,45 @@ mod tests {
             assert!(answer.ok, "{key} was refused: {:?}", answer.error);
         }
 
-        /// The events since the last call, `state_changed` with its state.
+        /// Puts a game on the list the way a client does.
+        fn list(&self, exe: &str, name: &str, settings: Value) {
+            let game = serde_json::to_value(game(exe, name, settings)).unwrap();
+            let args = Map::from_iter([("game".to_string(), game)]);
+            let request = Request { id: 1, cmd: "games.set".to_string(), args };
+            let answer = self.daemon.dispatch(1, &request);
+            assert!(answer.ok, "{name} was refused: {:?}", answer.error);
+        }
+
+        /// Brings `program` to the front, or the desktop.
+        fn front<'a>(&self, program: impl Into<Option<&'a Program>>) {
+            *self.front.lock().unwrap() = program.into().cloned();
+        }
+
+        /// Looks in at `now` and again when the settings have settled.
+        fn settle(&self, now: Instant) {
+            self.daemon.watch_at(now);
+            self.daemon.watch_at(now + SETTLE);
+        }
+
+        fn with(&self) -> Config {
+            self.with.lock().unwrap().clone()
+        }
+
+        fn playing(&self) -> Option<String> {
+            self.daemon.status().report.game
+        }
+
+        /// The events since the last call, `state_changed` with its state and
+        /// the game, if there is one.
         fn events(&self) -> Vec<String> {
             let name = |line: String| {
                 let event: Event = serde_json::from_str(line.trim_end()).expect("an event");
-                match event.data.get("state").and_then(Value::as_str) {
-                    Some(state) if event.event == "state_changed" => format!("-> {state}"),
+                let told = |key| event.data.get(key).and_then(Value::as_str);
+                match (told("state"), told("game")) {
+                    (Some(state), None) if event.event == "state_changed" => format!("-> {state}"),
+                    (Some(state), Some(game)) if event.event == "state_changed" => {
+                        format!("-> {state} · {game}")
+                    }
                     _ => event.event,
                 }
             };
@@ -374,6 +425,306 @@ mod tests {
         assert!(rig.daemon.arm().unwrap().status.armed());
         assert_eq!(rig.opened(), 1);
         assert_eq!(rig.events(), ["armed", "-> ready"]);
+    }
+
+    /// What a list of games is for.
+    #[test]
+    fn a_game_is_recorded_with_its_own_settings_until_after_its_end() {
+        let rig = Rig::new("game", |_, _| healthy());
+        rig.set("fps", 60, false);
+        rig.list("cs2.exe", "Counter-Strike 2", json!({"fps": 120, "replay_seconds": 20}));
+        rig.daemon.arm().unwrap();
+        rig.events();
+        let start = Instant::now();
+        let (cs, browser) = (Program::new("cs2.exe"), Program::new("browser.exe"));
+        rig.front(&browser);
+        rig.settle(start);
+        assert_eq!((rig.opened(), rig.with().fps), (1, 60));
+
+        rig.front(&cs);
+        rig.daemon.watch_at(start);
+        assert_eq!(rig.events(), ["-> ready · Counter-Strike 2"], "the window can say so at once");
+        rig.daemon.watch_at(start + SETTLE);
+        assert_eq!((rig.opened(), rig.with().fps, rig.with().replay_seconds), (2, 120, 20));
+        assert_eq!(rig.daemon.status().ring_seconds_total, 0, "the engine says how much it holds");
+        assert!(rig.events().is_empty(), "nobody changed a setting, so nobody is told of one");
+
+        rig.front(&browser);
+        rig.settle(start + A_DAY);
+        rig.front(&cs);
+        rig.settle(start + A_DAY);
+        assert_eq!(rig.opened(), 2, "looking at something else in between changes nothing");
+
+        // The buffer still holds the end of the game for 20 seconds.
+        cs.end();
+        rig.front(&browser);
+        let end = start + A_DAY * 2;
+        for passed in [0, 1, 19] {
+            rig.daemon.watch_at(end + Duration::from_secs(passed));
+        }
+        assert_eq!((rig.opened(), rig.playing().as_deref()), (2, Some("Counter-Strike 2")));
+        rig.settle(end + Duration::from_secs(20));
+        assert_eq!((rig.opened(), rig.with().fps, rig.playing()), (3, 60, None));
+        assert_eq!(rig.events(), ["-> ready"]);
+    }
+
+    /// The buffer is emptied for every new recording. A name is not worth that,
+    /// and neither are values that are the usual ones.
+    #[test]
+    fn a_game_that_makes_no_difference_restarts_nothing() {
+        let rig = Rig::new("name-only", |_, _| healthy());
+        rig.set("fps", 60, false);
+        rig.list("a.exe", "Only a name", json!({}));
+        rig.list("b.exe", "The usual", json!({"fps": 60, "mic_volume": 40}));
+        rig.daemon.arm().unwrap();
+        // Another client has left this waiting. No game may bring it on.
+        rig.set("replay_seconds", 60, false);
+        let now = Instant::now();
+        for (exe, name) in [("a.exe", "Only a name"), ("b.exe", "The usual")] {
+            let program = Program::new(exe);
+            rig.front(&program);
+            rig.settle(now);
+            assert_eq!(rig.playing().as_deref(), Some(name));
+            program.end();
+            rig.front(None);
+            rig.settle(now);
+            rig.settle(now + A_DAY);
+            assert_eq!(rig.playing(), None);
+        }
+        assert_eq!(rig.opened(), 1);
+    }
+
+    #[test]
+    fn the_levels_of_a_game_count_at_once_and_only_for_it() {
+        let rig = Rig::new("levels", |_, _| healthy());
+        rig.set("system_volume", 80, false);
+        rig.set("mic_volume", 100, false);
+        rig.list("a.exe", "Loud", json!({"mic_volume": 140}));
+        rig.list("b.exe", "Silent", json!({"mic_volume": 0}));
+        rig.daemon.arm().unwrap();
+        let levels = || (rig.daemon.gains.system_percent(), rig.daemon.gains.mic_percent());
+        let now = Instant::now();
+        let (loud, silent) = (Program::new("a.exe"), Program::new("b.exe"));
+
+        rig.front(&loud);
+        rig.settle(now);
+        assert_eq!((levels(), rig.opened()), ((80, 140), 1));
+        // A usual level that is changed meanwhile must not reach the game.
+        rig.set("mic_volume", 50, true);
+        rig.set("system_volume", 70, true);
+        rig.settle(now);
+        assert_eq!((levels(), rig.opened()), ((70, 140), 1));
+
+        // Silence is a microphone that is never opened.
+        rig.front(&silent);
+        rig.settle(now);
+        assert_eq!((levels(), rig.opened(), rig.with().mic_volume), ((70, 0), 2, 0));
+
+        silent.end();
+        rig.front(None);
+        rig.settle(now);
+        rig.settle(now + A_DAY);
+        assert_eq!((levels(), rig.opened()), ((70, 50), 3));
+    }
+
+    /// Somebody turns a knob on the game's page and wants it to count, and to
+    /// know why their last seconds are gone.
+    #[test]
+    fn a_change_to_the_game_being_played_counts_like_any_setting() {
+        let rig = Rig::new("knob", |_, _| healthy());
+        rig.list("cs2.exe", "CS", json!({"fps": 120}));
+        rig.list("hades2.exe", "Hades II", json!({}));
+        rig.daemon.arm().unwrap();
+        let now = Instant::now();
+        rig.front(&Program::new("cs2.exe"));
+        rig.settle(now);
+        rig.events();
+
+        rig.list("cs2.exe", "CS", json!({"fps": 90}));
+        rig.settle(now);
+        assert_eq!((rig.opened(), rig.with().fps), (3, 90));
+        assert_eq!(rig.events(), ["games_changed", "restarted"]);
+
+        rig.list("hades2.exe", "Hades II", json!({"fps": 30}));
+        rig.list("cs2.exe", "Counter-Strike 2", json!({"fps": 90}));
+        rig.settle(now);
+        assert_eq!(rig.opened(), 3, "another game, and another name");
+        assert_eq!(rig.events(), ["games_changed", "games_changed", "-> ready · Counter-Strike 2"]);
+
+        // Off the list it is recorded like everything else, whatever is in front.
+        let args = Map::from_iter([("exe".to_string(), json!("CS2.exe"))]);
+        let remove = Request { id: 1, cmd: "games.remove".to_string(), args };
+        assert!(rig.daemon.dispatch(1, &remove).ok);
+        rig.settle(now);
+        assert_eq!((rig.opened(), rig.with().fps), (4, Config::default().fps));
+        assert_eq!(rig.events(), ["games_changed", "-> ready", "restarted"]);
+    }
+
+    #[test]
+    fn a_usual_setting_the_game_has_its_own_of_waits_for_the_games_end() {
+        let rig = Rig::new("overridden", |_, _| healthy());
+        rig.list("cs2.exe", "CS", json!({"fps": 120}));
+        rig.daemon.arm().unwrap();
+        let now = Instant::now();
+        let cs = Program::new("cs2.exe");
+        rig.front(&cs);
+        rig.settle(now);
+        rig.set("fps", 30, true);
+        rig.settle(now);
+        assert_eq!((rig.opened(), rig.with().fps), (2, 120));
+
+        cs.end();
+        rig.front(None);
+        rig.settle(now);
+        rig.settle(now + A_DAY);
+        assert_eq!((rig.opened(), rig.with().fps), (3, 30));
+        assert!(!rig.events().contains(&"restarted".to_string()), "nobody has just asked for it");
+    }
+
+    #[test]
+    fn a_glance_at_another_game_costs_nobody_their_last_seconds() {
+        let rig = Rig::new("glance", |_, _| healthy());
+        rig.list("a.exe", "A", json!({"fps": 120}));
+        rig.list("b.exe", "B", json!({"fps": 30}));
+        rig.daemon.arm().unwrap();
+        let now = Instant::now();
+        let (a, b) = (Program::new("a.exe"), Program::new("b.exe"));
+        rig.front(&a);
+        rig.settle(now);
+        rig.front(&b);
+        rig.daemon.watch_at(now);
+        rig.front(&a);
+        rig.settle(now + SETTLE);
+        assert_eq!((rig.opened(), rig.playing().as_deref()), (2, Some("A")));
+
+        rig.front(&b);
+        rig.settle(now);
+        assert_eq!((rig.opened(), rig.with().fps), (3, 30), "now it is the one being played");
+    }
+
+    /// It comes to the front and changes the resolution, and for a moment there
+    /// is no screen to record. That is how most games start.
+    #[test]
+    fn a_recording_that_a_game_holds_up_for_a_moment_is_not_news() {
+        let rig = Rig::new("resolution", |n, _| match n {
+            1 | 2 => Err(anyhow!("the display is changing")),
+            _ => healthy(),
+        });
+        rig.list("cs2.exe", "CS", json!({"fps": 120}));
+        rig.daemon.arm().unwrap();
+        rig.events();
+        let start = Instant::now();
+        rig.front(&Program::new("cs2.exe"));
+        rig.settle(start);
+        assert_eq!(rig.opened(), 2, "and that did not work");
+        assert!(rig.daemon.status().armed());
+        for second in 2..5 {
+            rig.daemon.watch_at(start + SETTLE * second);
+        }
+        assert_eq!((rig.opened(), rig.with().fps), (4, 120), "tried every second until it did");
+        assert_eq!(rig.events(), ["-> ready · CS"]);
+    }
+
+    #[test]
+    fn a_recording_that_a_game_holds_up_for_good_is() {
+        let rig = Rig::new("for-good", |n, _| match n {
+            0 => healthy(),
+            _ => Err(anyhow!("this game cannot be captured like that")),
+        });
+        rig.list("cs2.exe", "CS", json!({"fps": 120}));
+        rig.daemon.arm().unwrap();
+        let start = Instant::now();
+        rig.front(&Program::new("cs2.exe"));
+        rig.settle(start);
+        rig.events();
+        rig.daemon.watch_at(start + SETTLE + GRACE);
+        assert_eq!(rig.events(), ["disarmed", "-> not_recording · CS"]);
+
+        // Somebody who changes a setting wants to know at once.
+        let rig = Rig::new("asked", |n, _| match n {
+            0 => healthy(),
+            _ => Err(anyhow!("the encoder refused")),
+        });
+        rig.list("cs2.exe", "CS", json!({}));
+        rig.daemon.arm().unwrap();
+        rig.front(&Program::new("cs2.exe"));
+        rig.settle(start);
+        rig.list("cs2.exe", "CS", json!({"fps": 480}));
+        rig.events();
+        rig.settle(start);
+        assert_eq!(rig.events(), ["disarmed", "-> not_recording · CS"]);
+    }
+
+    /// Recording is what the user asks for, not what a game does.
+    #[test]
+    fn a_game_starts_no_recording_but_has_a_say_in_the_next_one() {
+        let rig = Rig::new("no-start", |_, _| healthy());
+        rig.list("cs2.exe", "CS", json!({"fps": 120}));
+        rig.front(&Program::new("cs2.exe"));
+        rig.settle(Instant::now() + A_DAY);
+        assert_eq!((rig.state(), rig.opened()), (RecorderState::Idle, 0));
+        rig.daemon.arm().unwrap();
+        assert_eq!((rig.opened(), rig.with().fps), (1, 120));
+
+        rig.daemon.disarm().unwrap();
+        rig.front(None);
+        rig.settle(Instant::now() + A_DAY * 2);
+        assert_eq!((rig.state(), rig.opened()), (RecorderState::Paused, 1));
+    }
+
+    /// A game nobody can record the usual way is a reason to have a list.
+    #[test]
+    fn a_game_with_a_way_out_ends_the_waiting() {
+        let rig = Rig::new("way-out", |_, config| match config.capture_method.as_str() {
+            "dd" => healthy(),
+            _ => Err(anyhow!("this game cannot be captured like that")),
+        });
+        rig.list("old.exe", "An old game", json!({"capture_method": "dd"}));
+        rig.daemon.arm().err().expect("not like that");
+        rig.front(&Program::new("old.exe"));
+        rig.daemon.watch_at(Instant::now());
+        assert_eq!((rig.state(), rig.opened()), (RecorderState::Ready, 2));
+    }
+
+    #[test]
+    fn a_clip_is_told_which_game_it_is_of() {
+        let named = Arc::new(Mutex::new(Vec::new()));
+        let names = Arc::clone(&named);
+        let rig = Rig::new("named", move |_, _| {
+            let names = Arc::clone(&names);
+            Ok(fake::session(&fake::Status::default(), move |commands| {
+                while let Ok(command) = commands.recv() {
+                    match command {
+                        EngineCommand::Clip { game, reply } => {
+                            names.lock().unwrap().push(game);
+                            let _ = reply.send(Ok(None));
+                        }
+                        EngineCommand::Screenshot { .. } => {}
+                        EngineCommand::Stop => break,
+                    }
+                }
+                Ok(())
+            }))
+        });
+        rig.list("cs2.exe", "Counter-Strike 2", json!({}));
+        rig.daemon.arm().unwrap();
+        rig.daemon.clip().unwrap();
+        rig.front(&Program::new("cs2.exe"));
+        rig.daemon.watch_at(Instant::now());
+        rig.daemon.clip().unwrap();
+        assert_eq!(*named.lock().unwrap(), [None, Some("Counter-Strike 2".to_string())]);
+    }
+
+    /// Most people have no such list, and theirs is a Trix that looks at nothing.
+    #[test]
+    fn without_a_list_nobody_asks_who_is_in_front() {
+        let rig = Rig::new("no-list", |_, _| healthy());
+        rig.daemon.arm().unwrap();
+        rig.settle(Instant::now());
+        assert_eq!(rig.looks.load(Ordering::SeqCst), 0);
+        rig.list("cs2.exe", "CS", json!({}));
+        rig.daemon.watch_at(Instant::now());
+        assert_eq!(rig.looks.load(Ordering::SeqCst), 1);
     }
 
     /// The real thread, with nobody asking for anything.

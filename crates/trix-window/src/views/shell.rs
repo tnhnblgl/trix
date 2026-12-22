@@ -219,10 +219,11 @@ impl Shell {
 
     pub fn show(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         let again = std::mem::replace(&mut self.tab, tab) == tab;
-        // From one clip or screenshot back to all of them.
+        // From one clip, screenshot or game back to all of them.
         match tab {
             Tab::Clips if again => self.clips.update(cx, |clips, cx| clips.back(window, cx)),
             Tab::Shots if again => self.shots.update(cx, |shots, cx| shots.back(window, cx)),
+            Tab::Settings if again => self.settings.update(cx, |page, cx| page.back(window, cx)),
             _ => {}
         }
         self.settle(window, cx);
@@ -244,7 +245,9 @@ impl Shell {
         match before {
             Screen::Tab(Tab::Clips) => self.clips.update(cx, |clips, cx| clips.left(window, cx)),
             Screen::Tab(Tab::Shots) => self.shots.update(cx, |shots, cx| shots.left(window, cx)),
-            Screen::Tab(Tab::Settings) => self.settings.update(cx, |page, cx| page.left(cx)),
+            Screen::Tab(Tab::Settings) => {
+                self.settings.update(cx, |page, cx| page.left(window, cx))
+            }
             Screen::Stopped | Screen::FirstRun => {}
         }
         match now {

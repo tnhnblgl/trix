@@ -7,8 +7,8 @@
 //! it, so the drag areas are beside the controls here, never around them.
 
 use gpui::{
-    AccessibleAction, Context, Div, FontWeight, Hsla, IntoElement, Role, Stateful, Window,
-    WindowControlArea, div, prelude::*, px, transparent_black,
+    AccessibleAction, Context, Div, FontWeight, Hsla, IntoElement, Role, SharedString, Stateful,
+    Window, WindowControlArea, div, prelude::*, px, transparent_black,
 };
 
 use super::controls::{control, tip};
@@ -17,6 +17,10 @@ use super::shell::{Shell, Tab};
 use super::theme::*;
 use crate::model::recorder::{Input, Pill, Tone};
 use crate::toggle_maximized;
+
+/// The most room the state of the recording takes. In the smallest window there is
+/// still enough left to drag it by.
+const PILL: f32 = 300.0;
 
 pub fn title_bar(shell: &Shell, window: &Window, cx: &mut Context<Shell>) -> impl IntoElement {
     // During the first run there is nothing to go to, and that nothing is
@@ -92,7 +96,8 @@ fn pill(pill: Pill, cx: &mut Context<Shell>) -> Stateful<Div> {
             (dot.at(0x14).into(), dot.at(0x52).into(), dot.at(0x29).into())
         }
     };
-    control("recording", Role::Button, pill.label)
+    let label = SharedString::from(pill.label);
+    control("recording", Role::Button, label.clone())
         .h(px(28.0))
         .px(px(S3))
         .flex()
@@ -114,7 +119,9 @@ fn pill(pill: Pill, cx: &mut Context<Shell>) -> Stateful<Div> {
         })
         .on_click(cx.listener(|shell, _, window, cx| shell.on(Input::PillClicked, window, cx)))
         .child(div().flex_none().size(px(8.0)).rounded_full().bg(dot))
-        .child(pill.label)
+        // The name of a game can be as long as it likes.
+        .max_w(px(PILL))
+        .child(div().min_w_0().truncate().child(label))
 }
 
 fn window_buttons(window: &Window) -> [Stateful<Div>; 3] {

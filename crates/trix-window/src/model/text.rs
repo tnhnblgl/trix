@@ -117,6 +117,7 @@ pub(crate) fn sample(id: &str) -> ClipMeta {
         encoder: "NVIDIA H.264 Encoder MFT".to_string(),
         has_audio: true,
         favorite: false,
+        game: None,
     }
 }
 

@@ -25,8 +25,9 @@ use crate::{capture::audio::AudioGains, config::Config, replay};
 /// caller: `Clip` and `Screenshot` always answer on their reply channel,
 /// `Stop` always ends the loop.
 pub enum EngineCommand {
-    /// Save a clip now. `Ok(None)` means nothing is buffered yet.
-    Clip { reply: Sender<Result<Option<ClipMeta>>> },
+    /// Save a clip now, named after `game` if there is one. `Ok(None)` means
+    /// nothing is buffered yet.
+    Clip { game: Option<String>, reply: Sender<Result<Option<ClipMeta>>> },
     /// Write a screenshot now.
     ///
     /// No `Option` in the reply, unlike `Clip`. A clip can legitimately have
@@ -159,12 +160,13 @@ impl EngineHandle {
         self.status.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 
-    /// Saves a clip, blocking until the mux completes. `Ok(None)` means
-    /// nothing is buffered yet.
-    pub fn clip(&self) -> Result<Option<ClipMeta>> {
+    /// Saves a clip, blocking until the mux completes. It is named after
+    /// `game`, the one being played, if there is one. `Ok(None)` means nothing
+    /// is buffered yet.
+    pub fn clip(&self, game: Option<String>) -> Result<Option<ClipMeta>> {
         let (reply, answer) = channel();
         self.tx
-            .send(EngineCommand::Clip { reply })
+            .send(EngineCommand::Clip { game, reply })
             .map_err(|_| anyhow!("engine thread is gone"))?;
         // The rebuild loop drains queued commands while it waits for the
         // display to settle, so an unanswered clip means "no ring right now",
@@ -233,7 +235,7 @@ mod tests {
             assert!(Instant::now() < deadline, "a finished thread must be seen as one");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(engine.clip().is_err(), "there is nobody left to answer");
+        assert!(engine.clip(None).is_err(), "there is nobody left to answer");
         assert_eq!(engine.stop().unwrap_err().to_string(), "the display went away");
     }
 

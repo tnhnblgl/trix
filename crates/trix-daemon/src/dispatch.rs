@@ -147,6 +147,24 @@ impl ClientHandler for Daemon {
             Ok(Command::ConfigSet { values, restart }) => {
                 config_set(self, request.id, &values, restart)
             }
+            Ok(Command::GamesList) => {
+                named_array(request.id, "games", serde_json::to_value(self.games()))
+            }
+            Ok(Command::GamesSet { game }) => match self.set_game(game).map(serde_json::to_value) {
+                Ok(Ok(game)) => Response::ok(request.id, game),
+                Ok(Err(e)) => {
+                    tracing::error!(error = %e, "could not serialize a saved game");
+                    Response::err(request.id, "the game was saved but could not be serialized")
+                }
+                Err(e) => Response::err(request.id, format!("{e:#}")),
+            },
+            Ok(Command::GamesRemove { exe }) => match self.remove_game(&exe) {
+                Ok(()) => {
+                    let fields = Map::from_iter([("exe".to_string(), Value::from(exe))]);
+                    Response::ok(request.id, Value::Object(fields))
+                }
+                Err(e) => Response::err(request.id, format!("{e:#}")),
+            },
             // `monitors_true_pixels`, not `monitors`: DXGI's sizes are
             // DPI-virtualised and a settings dropdown must offer the resolution
             // clips actually come out at. `trix probe` keeps using `monitors`,
@@ -261,7 +279,7 @@ fn config_set(daemon: &Daemon, id: u64, values: &Map<String, Value>, restart: bo
     }
 }
 
-/// `{"monitors":[…]}` and `{"encoders":[…]}` — the same "named array" shape
+/// `{"monitors":[…]}`, `{"games":[…]}` and so on — the same "named array" shape
 /// `library.list` uses for `clips`, so a client never has to tell a bare array
 /// from an object.
 ///
@@ -271,8 +289,8 @@ fn config_set(daemon: &Daemon, id: u64, values: &Map<String, Value>, restart: bo
 /// the two call sites, where the concrete type is known and inference does the
 /// work.
 ///
-/// The enumerations themselves run on the calling client's own session thread,
-/// and both talk to real hardware — DXGI for monitors, `MFTEnumEx` for
+/// The enumerations of monitors and encoders run on the calling client's own
+/// session thread, and both talk to real hardware — DXGI for monitors, `MFTEnumEx` for
 /// encoders. That is deliberate: a settings page opens rarely, the calls take
 /// milliseconds, and caching them would mean serving a stale monitor list to
 /// the one user who just plugged a screen in. A slow enumeration costs that one
@@ -290,7 +308,7 @@ fn named_array(id: u64, key: &str, serialized: serde_json::Result<Value>) -> Res
         // `panic = "abort"` build has no room for an `unwrap` on a path a
         // socket message reaches directly.
         Err(e) => {
-            tracing::error!(list = key, error = %e, "could not serialize a hardware list");
+            tracing::error!(list = key, error = %e, "could not serialize a list");
             Response::err(id, format!("the {key} list could not be serialized"))
         }
     }
@@ -536,6 +554,44 @@ mod tests {
         assert!(response.ok, "status must answer on an idle daemon: {:?}", response.error);
         let data = response.data.expect("status carries data");
         assert_eq!(data.get("armed"), Some(&Value::Bool(false)));
+    }
+
+    /// What every client sees of a list of games: the answers, and the event the
+    /// others get.
+    #[test]
+    fn the_games_commands_on_the_wire() {
+        let (daemon, _, dir) = with_scratch_config("games");
+        let (tx, events) = std::sync::mpsc::sync_channel(crate::clients::OUTBOUND_QUEUE_DEPTH);
+        daemon.client_connected(tx);
+        let ask = |cmd: &str, args: &[(&str, Value)]| {
+            let answer = daemon.dispatch(1, &request_with(1, cmd, args));
+            answer.data.ok_or(answer.error.unwrap_or_default())
+        };
+        let told = || {
+            let event: Event = serde_json::from_str(&events.try_recv().ok()?).ok()?;
+            assert_eq!(event.event, "games_changed");
+            Some(event.data)
+        };
+
+        assert_eq!(ask("games.list", &[]), Ok(serde_json::json!({"games": []})));
+        let given = serde_json::json!({"exe": "cs2.exe", "name": " CS ", "settings": {"fps": 120}});
+        let kept = serde_json::json!({"exe": "cs2.exe", "name": "CS", "settings": {"fps": 120}});
+        assert_eq!(ask("games.set", &[("game", given)]), Ok(kept.clone()));
+        let list = serde_json::json!({"games": [kept]});
+        assert_eq!(told(), Some(list.clone()));
+        assert_eq!(ask("games.list", &[]), Ok(list.clone()));
+
+        let wrong = serde_json::json!({"exe": "cs2.exe", "name": "CS", "settings": {"fps": 0}});
+        let refused = ask("games.set", &[("game", wrong)]).expect_err("0 frames");
+        assert!(refused.contains("fps") && refused.contains("480"), "{refused}");
+        let refused = ask("games.remove", &[("exe", Value::from("other.exe"))]).unwrap_err();
+        assert!(refused.contains("other.exe"), "{refused}");
+        assert_eq!((told(), ask("games.list", &[])), (None, Ok(list)), "nothing has changed");
+
+        let removed = ask("games.remove", &[("exe", Value::from("cs2.exe"))]);
+        assert_eq!(removed, Ok(serde_json::json!({"exe": "cs2.exe"})));
+        assert_eq!(told(), Some(serde_json::json!({"games": []})));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The wording names the step the caller missed, rather than an internal

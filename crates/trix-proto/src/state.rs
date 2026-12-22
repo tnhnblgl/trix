@@ -83,21 +83,25 @@ pub struct Problem {
     pub message: String,
 }
 
-/// The recorder's state and, when it is not recording although it should, why.
+/// The recorder's state, why it is not recording although it should, and the
+/// game it is recording for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateReport {
     pub state: RecorderState,
     /// Set exactly while `state` is [`RecorderState::NotRecording`].
     pub problem: Option<Problem>,
+    /// The name of the game being played, if it is on the list, in every state.
+    #[serde(default)]
+    pub game: Option<String>,
 }
 
 impl StateReport {
     /// A state that needs no explanation.
     pub const fn of(state: RecorderState) -> Self {
-        Self { state, problem: None }
+        Self { state, problem: None, game: None }
     }
 
-    /// `state` and `problem` as JSON fields.
+    /// Everything in here as JSON fields.
     ///
     /// By hand, because the daemon adds them to `status` on a path any socket
     /// message reaches, and going through serde there would mean answering for
@@ -115,6 +119,7 @@ impl StateReport {
         let mut fields = Map::new();
         fields.insert("state".to_string(), Value::from(self.state.as_str()));
         fields.insert("problem".to_string(), problem);
+        fields.insert("game".to_string(), Value::from(self.game.clone()));
         fields
     }
 }
@@ -139,8 +144,13 @@ mod tests {
         let troubled = REASONS.map(|reason| StateReport {
             state: RecorderState::NotRecording,
             problem: Some(Problem { reason, message: "why".to_string() }),
+            game: None,
         });
-        for report in quiet.into_iter().chain(troubled) {
+        let playing = StateReport {
+            game: Some("Counter-Strike 2".to_string()),
+            ..StateReport::of(RecorderState::Ready)
+        };
+        for report in quiet.into_iter().chain(troubled).chain([playing]) {
             let json = Value::Object(report.to_fields());
             assert_eq!(json, serde_json::to_value(&report).unwrap());
             assert_eq!(serde_json::from_value::<StateReport>(json).unwrap(), report);

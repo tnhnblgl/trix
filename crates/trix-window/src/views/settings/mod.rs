@@ -5,7 +5,11 @@
 //! known by [`Prefs`]. Here is where it stands, and what is open: one list, one
 //! number that is being typed, one slider that is being dragged. The other files
 //! in this folder draw a row with its control.
+//!
+//! A game has a page of its own, which takes the place of all sections. Its rows are
+//! the same ones: see `games`.
 
+mod games;
 mod microphone;
 mod number;
 mod row;
@@ -18,8 +22,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Bounds, ClickEvent, Context, Div, Entity, FocusHandle, IntoElement, KeyDownEvent, Pixels,
-    Render, Role, ScrollHandle, Stateful, Task, Window, div, point, prelude::*, px, relative,
+    AnyElement, App, Bounds, ClickEvent, Context, Div, Entity, FocusHandle, IntoElement,
+    KeyDownEvent, Pixels, Render, Role, ScrollHandle, Stateful, Task, Window, canvas, div, point,
+    prelude::*, px, relative,
 };
 use serde_json::Value;
 use trix_client::update::current_version;
@@ -35,8 +40,9 @@ use super::slider;
 use super::text_field::TextField;
 use super::theme::*;
 use super::updating::Updating;
-use crate::model::settings::{Config, Control, Options, ROWS, Row, Section};
+use crate::model::settings::{Config, Control, Options, ROWS, Range, Row, Section};
 use crate::world::World;
+use games::Games;
 use microphone::Ear;
 
 /// One notch of the wheel scrolls three lines of this height.
@@ -49,8 +55,11 @@ const GAP: f32 = 18.0;
 /// On a wide screen the control should not be a day's journey from its name.
 const WIDEST: f32 = 980.0;
 
-/// The row that is no setting.
+// What is no setting and has to be in sight as well once the keyboard is on it: the last
+// row of "Trix", the first one of "Games", and the upper end of a game's page.
 const DIAGNOSTICS: &str = "diagnostics";
+const GAMES: &str = "games";
+const HEAD: &str = "head";
 
 pub struct Settings {
     world: World,
@@ -65,6 +74,10 @@ pub struct Settings {
     /// The section that was clicked, and how far the page was scrolled by that. A
     /// short one at the end never gets to the top.
     went_to: Option<(Section, f32)>,
+    /// Where to go once the sections are drawn again. Until then nobody knows where
+    /// that is.
+    going: Option<Going>,
+    games: Games,
     spots: HashMap<&'static str, Spot>,
     list: Option<OpenList>,
     typing: Option<Typing>,
@@ -83,11 +96,31 @@ pub struct Settings {
 struct Spot {
     /// Of the row itself. Whatever it is changed with is inside.
     focus: FocusHandle,
-    /// Of the number between its two buttons.
-    number: FocusHandle,
+    /// Of the one control the keyboard is brought to: a number between its two
+    /// buttons, or a button.
+    control: FocusHandle,
     grip: slider::Grip,
     /// Where it was drawn last.
     bounds: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl Spot {
+    fn new(cx: &mut App) -> Self {
+        Self {
+            focus: cx.focus_handle(),
+            control: cx.focus_handle().tab_stop(true),
+            grip: slider::Grip::default(),
+            bounds: Rc::default(),
+        }
+    }
+}
+
+/// From a game's page.
+enum Going {
+    /// The keyboard comes along, or not.
+    To(Section, bool),
+    /// Back to the row of the game with this program.
+    Back(String),
 }
 
 struct OpenList {
@@ -98,6 +131,7 @@ struct OpenList {
 
 struct Typing {
     row: &'static Row,
+    range: Range,
     field: Entity<TextField>,
 }
 
@@ -118,23 +152,18 @@ impl Settings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&prefs, |_, _, cx| cx.notify()).detach();
+        cx.observe_in(&prefs, window, |settings, _, window, cx| {
+            settings.look_after_the_page(window, cx);
+            cx.notify();
+        })
+        .detach();
         cx.observe(&updating, |_, _, cx| cx.notify()).detach();
         // Nobody sees the level of a minimised window. Once it is back, it is
         // listened to again.
         cx.observe_window_visibility(window, |settings, _, window, cx| settings.listen(window, cx))
             .detach();
-        let keys = ROWS.iter().map(|row| row.key).chain([DIAGNOSTICS]);
-        let spots = keys.map(|key| {
-            let spot = Spot {
-                focus: cx.focus_handle(),
-                number: cx.focus_handle().tab_stop(true),
-                grip: slider::Grip::default(),
-                bounds: Rc::default(),
-            };
-            (key, spot)
-        });
-        let spots = spots.collect();
+        let keys = ROWS.iter().map(|row| row.key).chain([DIAGNOSTICS, GAMES, HEAD]);
+        let spots = keys.map(|key| (key, Spot::new(cx))).collect();
         let hotkeys = ROWS.iter().filter(|row| matches!(row.control, Control::Hotkey(_)));
         let hotkeys = hotkeys.map(|row| {
             let (prefs, keyboard) = (prefs.clone(), world.keyboard.clone());
@@ -150,6 +179,8 @@ impl Settings {
             scroll: ScrollHandle::new(),
             grip: scrollbar::Grip::default(),
             went_to: None,
+            going: None,
+            games: Games::default(),
             spots,
             list: None,
             typing: None,
@@ -178,13 +209,24 @@ impl Settings {
     }
 
     /// Something else is on the screen now.
-    pub fn left(&mut self, cx: &mut Context<Self>) {
-        if !std::mem::take(&mut self.open) {
-            return;
+    pub fn left(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.open) {
+            self.put_away(window, cx);
+            self.drop_pictures(window);
         }
+    }
+
+    /// What is on the page goes, and with it whatever was open or under way there.
+    fn put_away(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Whoever goes elsewhere has meant what they did.
         self.let_go(cx);
+        if let Some(range) = self.typing.as_ref().map(|typing| typing.range) {
+            self.finish_typing(range, true, |value| value, window, cx);
+        }
+        self.finish_renaming(true, window, cx);
         self.ear.stop();
-        (self.list, self.typing) = (None, None);
+        self.close_list(window, cx);
+        self.stop_looking();
         (self.own_bitrate, self.test) = (false, Test::Off);
         for field in self.hotkeys.values() {
             field.update(cx, |field, cx| field.stop(cx));
@@ -213,8 +255,27 @@ impl Settings {
         }
     }
 
+    /// What the rows show.
+    fn shown(&self, cx: &App) -> Config {
+        let usual = self.prefs.read(cx).shown();
+        match self.game(cx) {
+            Some(game) => crate::model::games::in_force(&usual, &game),
+            None => usual,
+        }
+    }
+
+    /// Changes what the rows show: for one game while its page is open, for everything
+    /// otherwise.
     fn set(&mut self, key: &str, value: impl Into<Value>, cx: &mut Context<Self>) {
-        self.prefs.update(cx, |prefs, cx| prefs.set(key, value, cx));
+        let value = value.into();
+        let Some(exe) = self.games.open().map(str::to_string) else {
+            return self.prefs.update(cx, |prefs, cx| prefs.set(key, value, cx));
+        };
+        // Whoever only looks at a number and leaves it as it is has not given the game
+        // one of its own.
+        if self.shown(cx).get(key) != Some(&value) {
+            self.prefs.update(cx, |prefs, cx| prefs.set_of_game(&exe, key, Some(value), cx));
+        }
     }
 
     /// Has the user choose from a list.
@@ -262,22 +323,39 @@ impl Settings {
 
     /// It would stay where it is while the page moves away from under it.
     fn close_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(open) = self.list.take() {
-            open.menu.update(cx, |menu, cx| menu.leave(window, cx));
+        let open = [self.list.take().map(|open| open.menu), self.games.take_menu()];
+        for menu in open.into_iter().flatten() {
+            menu.update(cx, |menu, cx| menu.leave(window, cx));
             cx.notify();
         }
     }
 
     // Where everything is.
 
+    /// Of whatever is on the page now.
+    fn scroll(&self) -> &ScrollHandle {
+        self.games.scroll().unwrap_or(&self.scroll)
+    }
+
     fn scrolled(&self) -> f32 {
-        f32::from(-self.scroll.offset().y)
+        f32::from(-self.scroll().offset().y)
     }
 
     fn scroll_to(&mut self, to: f32, cx: &mut Context<Self>) {
-        let to = to.clamp(0.0, f32::from(self.scroll.max_offset().y));
-        self.scroll.set_offset(point(px(0.0), px(-to)));
+        let to = to.clamp(0.0, f32::from(self.scroll().max_offset().y));
+        self.scroll().set_offset(point(px(0.0), px(-to)));
         cx.notify();
+    }
+
+    fn show_spot(&mut self, row: Bounds<Pixels>, cx: &mut Context<Self>) {
+        let view = self.scroll().bounds();
+        let above = f32::from(view.top() - row.top()) + S4;
+        let below = f32::from(row.bottom() - view.bottom()) + S4;
+        if above > 0.0 {
+            self.scroll_to(self.scrolled() - above, cx);
+        } else if below > 0.0 {
+            self.scroll_to(self.scrolled() + below, cx);
+        }
     }
 
     /// How far down a section begins.
@@ -288,6 +366,9 @@ impl Settings {
 
     /// The section that is being looked at.
     fn here(&self) -> Section {
+        if self.games.open().is_some() {
+            return Section::Games;
+        }
         let scrolled = self.scrolled();
         if let Some((section, at)) = self.went_to
             && (scrolled - at).abs() < 1.0
@@ -305,28 +386,52 @@ impl Settings {
         Section::ALL.into_iter().rev().find(begun).unwrap_or(first)
     }
 
+    /// Whoever comes `by_key` goes on from there.
     fn go_to(
         &mut self,
         section: Section,
-        event: &ClickEvent,
+        by_key: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.games.open().is_some() {
+            self.close_game(window, cx);
+            self.going = Some(Going::To(section, by_key));
+            return;
+        }
         let Some(top) = self.top_of(section) else { return };
         self.scroll_to(top, cx);
         self.went_to = Some((section, self.scrolled()));
-        // Whoever came here with the keyboard goes on from there.
-        if !matches!(event, ClickEvent::Mouse(_))
-            && let Some(row) = section.rows().next()
-        {
-            window.focus(&self.spots[row.key].focus, cx);
+        if by_key {
+            let first = section.rows().next().map_or(GAMES, |row| row.key);
+            window.focus(&self.spots[first].focus, cx);
         }
+    }
+
+    /// The sections are drawn again after a game had the page.
+    fn arrive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.going.take() {
+            Some(Going::To(section, by_key)) => self.go_to(section, by_key, window, cx),
+            Some(Going::Back(exe)) => {
+                if let Some(bounds) = self.games.place_of(&exe) {
+                    self.show_spot(bounds, cx);
+                }
+            }
+            None => {}
+        }
+        cx.notify();
+    }
+
+    /// From the page of a game back to all sections.
+    pub fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_game(window, cx);
     }
 
     /// Something is wrong with the screen that is recorded, and here one chooses
     /// another. It is one of the first settings.
     pub fn show_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.went_to = None;
+        self.close_game(window, cx);
+        (self.going, self.went_to) = (None, None);
         self.scroll_to(0.0, cx);
         window.focus(&self.spots["monitor_index"].focus, cx);
     }
@@ -334,25 +439,24 @@ impl Settings {
     /// Tab went somewhere: that has to be seen.
     pub fn tabbed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let here = |spot: &&Spot| spot.focus.contains_focused(window, cx);
-        let Some(spot) = self.spots.values().find(here) else { return };
-        let (row, view) = (spot.bounds.get(), self.scroll.bounds());
-        let above = f32::from(view.top() - row.top()) + S4;
-        let below = f32::from(row.bottom() - view.bottom()) + S4;
-        if above > 0.0 {
-            self.scroll_to(self.scrolled() - above, cx);
-        } else if below > 0.0 {
-            self.scroll_to(self.scrolled() + below, cx);
+        let spot = self.spots.values().chain(self.games.spots()).find(here);
+        if let Some(bounds) = spot.map(|spot| spot.bounds.get()) {
+            self.show_spot(bounds, cx);
         }
     }
 
     /// A key no control wanted moves the page.
-    pub fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = key_of(event);
         if key.ctrl || key.alt || key.shift || key.win {
             return;
         }
-        let view = f32::from(self.scroll.bounds().size.height);
+        let view = f32::from(self.scroll().bounds().size.height);
         let to = match key.name {
+            "escape" | "backspace" if self.games.open().is_some() => {
+                cx.stop_propagation();
+                return self.close_game(window, cx);
+            }
             "up" => self.scrolled() - WHEEL_LINE,
             "down" => self.scrolled() + WHEEL_LINE,
             "pageup" => self.scrolled() - view * 0.9,
@@ -410,8 +514,8 @@ impl Settings {
                         link.text_color(DIM).hover(|style| style.text_color(TEXT).bg(WASH_HOVER))
                     }
                 })
-                .on_click(cx.listener(move |settings, event, window, cx| {
-                    settings.go_to(section, event, window, cx);
+                .on_click(cx.listener(move |settings, event: &ClickEvent, window, cx| {
+                    settings.go_to(section, event.is_keyboard(), window, cx);
                 }))
                 .child(section.name())
         };
@@ -491,22 +595,67 @@ impl Settings {
             .rows()
             .map(|row| self.row(row, config, window, cx).into_any_element())
             .collect();
-        if section == Section::Trix {
-            rows.push(self.diagnostics(cx).into_any_element());
+        match section {
+            Section::Games => rows = self.list_of_games(window, cx),
+            Section::Trix => rows.push(self.diagnostics(cx).into_any_element()),
+            _ => {}
         }
-        let last = rows.len().saturating_sub(1);
-        let rows = rows.into_iter().enumerate().map(|(at, row)| {
-            let line = (at < last).then(|| div().h(px(1.0)).bg(WHITE.at(0x0D)));
-            div().child(row).children(line)
-        });
-        let panel = div().rounded(px(RADIUS_LARGE)).bg(SURFACE).px(px(20.0)).children(rows);
         div()
             .flex_none()
             .max_w(px(WIDEST))
             .line_height(relative(LINE_HEIGHT))
             .child(heading)
-            .child(panel)
+            .child(panel(rows))
     }
+
+    /// All sections, one below the other.
+    fn everything(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let config = self.prefs.read(cx).shown();
+        let sections = Section::ALL.map(|section| self.section(section, &config, window, cx));
+        let page = self.scrolling("settings", TOP, cx).flex().flex_col().gap(px(GAP));
+        // What is about to jump elsewhere is not shown before it has.
+        let jumps = matches!(self.going, Some(Going::To(..)));
+        let page = page.children(sections).when(jumps, |page| page.invisible());
+        let arrive = self.going.is_some().then(|| {
+            let settings = cx.weak_entity();
+            let drawn = move |_, window: &mut Window, cx: &mut App| {
+                // Not now: the window is being drawn.
+                window.defer(cx, move |window, cx| {
+                    let _ = settings.update(cx, |settings, cx| settings.arrive(window, cx));
+                });
+            };
+            canvas(drawn, |_, (), _, _| ()).absolute().size_0()
+        });
+        div().child(scrolls("settings", &self.scroll, 0.0, page)).children(arrive)
+    }
+
+    /// What the page consists of, for as long as it is this.
+    fn scrolling(&self, id: &'static str, top: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+        div()
+            .id(id)
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(self.scroll())
+            .line_height(px(WHEEL_LINE))
+            .on_scroll(cx.listener(|settings, _, window, cx| {
+                settings.close_list(window, cx);
+                // Which section this is may have changed by it.
+                cx.notify();
+            }))
+            .pt(px(top))
+            .pb(px(40.0))
+            .pr(px(SIDE))
+    }
+}
+
+/// Rows that belong together, with a line between them.
+fn panel(rows: Vec<AnyElement>) -> Div {
+    let last = rows.len().saturating_sub(1);
+    let rows = rows.into_iter().enumerate().map(|(at, row)| {
+        let line = (at < last).then(|| div().h(px(1.0)).bg(WHITE.at(0x0D)));
+        div().child(row).children(line)
+    });
+    div().rounded(px(RADIUS_LARGE)).bg(SURFACE).px(px(20.0)).children(rows)
 }
 
 /// The heading has the name itself.
@@ -515,6 +664,7 @@ fn name_of_link(section: Section) -> &'static str {
         Section::Capture => "to-capture",
         Section::Audio => "to-audio",
         Section::Quality => "to-quality",
+        Section::Games => "to-games",
         Section::Clips => "to-clips",
         Section::Trix => "to-trix",
         Section::Updates => "to-updates",
@@ -524,28 +674,12 @@ fn name_of_link(section: Section) -> &'static str {
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.listen(window, cx);
-        let config = self.prefs.read(cx).shown();
-        let sections = Section::ALL.map(|section| self.section(section, &config, window, cx));
-        let page = div()
-            .id("settings")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .line_height(px(WHEEL_LINE))
-            .on_scroll(cx.listener(|settings, _, window, cx| {
-                settings.close_list(window, cx);
-                // Which section this is may have changed by it.
-                cx.notify();
-            }))
-            .pt(px(TOP))
-            .pb(px(40.0))
-            .pr(px(SIDE))
-            .flex()
-            .flex_col()
-            .gap(px(GAP))
-            .children(sections);
-        let page = scrolls("settings", &self.scroll, 0.0, page);
-        let page = div().relative().flex_1().min_w_0().h_full().child(page);
+        let page = match self.game(cx) {
+            Some(game) => self.page_of(&game, window, cx),
+            None => self.everything(window, cx),
+        };
+        self.read_pictures(cx);
+        let page = page.relative().flex_1().min_w_0().h_full();
         div()
             .id("screen")
             .role(Role::TabPanel)
@@ -556,6 +690,6 @@ impl Render for Settings {
             .gap(px(40.0))
             .pl(px(SIDE))
             .child(self.sections(cx))
-            .child(page.child(scrollbar(&self.scroll, &self.grip)))
+            .child(page.child(scrollbar(self.scroll(), &self.grip)))
     }
 }

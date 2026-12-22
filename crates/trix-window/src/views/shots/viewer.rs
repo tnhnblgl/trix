@@ -253,7 +253,7 @@ impl Screenshots {
             .child(div().min_w_0().truncate().text_size(px(T_META)).text_color(FAINT).child(facts));
         let line = div().flex_none().mx(px(S1)).w(px(1.0)).h(px(18.0)).bg(EDGE);
         leave_keyboard(pager::head(), &self.viewer.focus)
-            .child(pager::back(&NAMES, back))
+            .child(pager::back(NAMES.list, NAMES.back, back))
             .child(about)
             .child(pager::position(&NAMES, place, count))
             .child(previous)

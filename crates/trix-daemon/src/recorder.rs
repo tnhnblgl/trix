@@ -21,12 +21,18 @@ use trix_proto::{Problem, Reason, RecorderState, StateReport};
 /// How long the screen may be gone before anyone hears of it. A game changing
 /// the resolution takes capture down for two or three seconds, and a warning
 /// for each of those would teach people to ignore the one that matters.
+///
+/// The same goes for a recording that cannot be started for a game: games
+/// change the resolution right when they come to the front.
 pub(crate) const GRACE: Duration = Duration::from_secs(5);
 
 /// The wait before a failed recording is started again, doubled after every
 /// failure because each attempt opens the microphone and wakes the graphics
 /// driver.
 pub(crate) const FIRST_RETRY: Duration = Duration::from_secs(10);
+
+/// The wait while a failure is still nobody's business.
+const QUIET_RETRY: Duration = Duration::from_secs(1);
 
 /// The longest of those waits.
 pub(crate) const LONGEST_RETRY: Duration = Duration::from_secs(60);
@@ -133,13 +139,26 @@ pub(crate) struct Recorder {
     again_at: Option<Instant>,
     /// How long the next failure has to wait.
     delay: Duration,
+    /// Whether the fresh recording `again_at` stands for is one that somebody
+    /// asked for by changing a setting, and not only a game's doing.
+    asked: bool,
+    /// Until when a failure is nobody's business, because it is one of those a
+    /// game brings with it when it comes to the front. See [`GRACE`].
+    quiet_until: Option<Instant>,
     /// Whether any recording has worked since Trix started.
     worked: bool,
 }
 
 impl Default for Recorder {
     fn default() -> Self {
-        Self { phase: Phase::Idle, again_at: None, delay: FIRST_RETRY, worked: false }
+        Self {
+            phase: Phase::Idle,
+            again_at: None,
+            delay: FIRST_RETRY,
+            asked: false,
+            quiet_until: None,
+            worked: false,
+        }
     }
 }
 
@@ -160,19 +179,30 @@ impl Recorder {
                 Some(gap) if now.saturating_duration_since(gap.since) >= GRACE => gap.problem,
                 _ => return StateReport::of(RecorderState::Ready),
             },
+            Phase::Failed(_) if self.quiet(now) => return StateReport::of(RecorderState::Ready),
             Phase::Failed(problem) => problem.clone(),
         };
-        StateReport { state: RecorderState::NotRecording, problem: Some(problem) }
+        StateReport { problem: Some(problem), ..StateReport::of(RecorderState::NotRecording) }
     }
 
     pub(crate) fn recording(&self, now: Instant) -> bool {
         self.report(now).state == RecorderState::Ready
     }
 
+    fn quiet(&self, now: Instant) -> bool {
+        self.quiet_until.is_some_and(|until| now < until)
+    }
+
     /// Whether it is time to start a recording that nobody asks for.
     pub(crate) fn due(&self, now: Instant) -> bool {
         matches!(self.phase, Phase::Failed(_) | Phase::Running(_))
             && self.again_at.is_some_and(|at| at <= now)
+    }
+
+    /// Whether the recording that runs is about to be replaced, and whether
+    /// somebody asked for that.
+    pub(crate) fn replacing(&self, now: Instant) -> Option<bool> {
+        (self.session().is_some() && self.due(now)).then_some(self.asked)
     }
 
     /// Why there is no footage to save. `idle` is the answer while nobody has
@@ -195,6 +225,8 @@ impl Recorder {
     pub(crate) fn started(&mut self, session: Session) {
         self.leave_for(Phase::Running(Box::new(session)));
         self.again_at = None;
+        self.asked = false;
+        self.quiet_until = None;
         self.delay = FIRST_RETRY;
         self.worked = true;
     }
@@ -204,8 +236,12 @@ impl Recorder {
         // Waiting does not add hardware. A driver update, though, takes the
         // encoder away for a moment, and then this machine has shown it has one.
         let hopeless = problem.reason == Reason::Encoder && !self.worked;
-        self.again_at = (!hopeless).then(|| now + self.delay);
-        self.delay = (self.delay * 2).min(LONGEST_RETRY);
+        if self.quiet(now) {
+            self.again_at = Some(now + QUIET_RETRY);
+        } else {
+            self.again_at = (!hopeless).then(|| now + self.delay);
+            self.delay = (self.delay * 2).min(LONGEST_RETRY);
+        }
         self.leave_for(Phase::Failed(problem));
     }
 
@@ -243,14 +279,19 @@ impl Recorder {
         self.delay = FIRST_RETRY;
     }
 
-    /// Someone wants the settings, now `config`, to count for the recording
-    /// that runs. If it cannot take them up it is started anew once they have
-    /// been left alone for a moment. A setting that is put back in the
-    /// meantime costs nobody their last seconds.
-    pub(crate) fn settle(&mut self, config: &Config, now: Instant) {
+    /// The settings, now `config`, are to count for the recording that runs. If
+    /// it cannot take them up it is started anew once they have been left alone
+    /// for a moment. A setting that is put back in the meantime costs nobody
+    /// their last seconds, and neither does a glance at another game.
+    ///
+    /// `asked` is whether somebody has changed a setting. Otherwise it is a
+    /// game that came or went.
+    pub(crate) fn settle(&mut self, config: &Config, now: Instant, asked: bool) {
         if let Phase::Running(session) = &self.phase {
             let outdated = !session.outdated(config).is_empty();
             self.again_at = outdated.then(|| now + SETTLE);
+            self.asked = outdated && (self.asked || asked);
+            self.quiet_until = (outdated && !self.asked).then(|| now + SETTLE + GRACE);
         }
     }
 

@@ -478,8 +478,6 @@ pub(crate) struct SavedClip {
     pub mux_ms: u128,
 }
 
-/// Saves a clip and its sidecar. `None` means nothing is buffered yet — a
-/// legitimate outcome moments after arming, not an error.
 /// Bounds the published ring occupancy to `0 ..= total`.
 ///
 /// The ring evicts whole GOPs, because it cannot start a clip mid-GOP — so it
@@ -502,10 +500,14 @@ fn clamped_ring_seconds(span: f64, total: u32) -> f64 {
     span.min(f64::from(total)).max(0.0)
 }
 
+/// Saves a clip and its sidecar, both named after `game` if there is one.
+/// `None` means nothing is buffered yet — a legitimate outcome moments after
+/// arming, not an error.
 fn save_clip(
     capture: &CaptureHandle<ReplaySession>,
     clip_dir: &Path,
     encoder_name: &str,
+    game: Option<String>,
 ) -> Result<Option<SavedClip>> {
     let started = Instant::now();
     let callback = capture.sink();
@@ -587,7 +589,7 @@ fn save_clip(
 
     let meta = ClipMeta {
         id: id.clone(),
-        title: format!("clip_{id}"),
+        title: game.clone().unwrap_or_else(|| format!("clip_{id}")),
         created: library::now_rfc3339_local(),
         duration_ms: (video_100ns / 10_000).max(0) as u64,
         bytes,
@@ -597,6 +599,7 @@ fn save_clip(
         encoder: encoder_name.to_string(),
         has_audio: snapshot.settings.with_audio,
         favorite: false,
+        game,
     };
     // A clip with no sidecar is still a clip — the next scan adopts it — so a
     // sidecar failure is logged, not propagated over the freshly written MP4.
@@ -766,7 +769,7 @@ pub fn run(config: &Config, options: ReplayOptions) -> Result<()> {
         .spawn(move || {
             while hotkey_rx.recv().is_ok() {
                 let (reply, _discard) = channel();
-                if tx.send(EngineCommand::Clip { reply }).is_err() {
+                if tx.send(EngineCommand::Clip { game: None, reply }).is_err() {
                     return; // control loop is gone — session over
                 }
             }
@@ -1052,8 +1055,8 @@ fn run_session(
     let mut pending_error: Option<anyhow::Error> = None;
     loop {
         match commands.recv_timeout(Duration::from_millis(250)) {
-            Ok(EngineCommand::Clip { reply }) => {
-                let result = save_clip(&capture, &clip_dir, &encoder_name);
+            Ok(EngineCommand::Clip { game, reply }) => {
+                let result = save_clip(&capture, &clip_dir, &encoder_name, game);
                 if options.print_clips {
                     match &result {
                         Ok(Some(saved)) => print_clip_line(saved),
@@ -1127,7 +1130,7 @@ fn run_session(
                     // --auto-clip that fires before the ring has buffered
                     // anything must say so: a verification run that
                     // silently produces no clip looks like a pass.
-                    match save_clip(&capture, &clip_dir, &encoder_name) {
+                    match save_clip(&capture, &clip_dir, &encoder_name, None) {
                         Ok(Some(saved)) => print_clip_line(&saved),
                         Ok(None) => println!("nothing buffered yet — try again in a moment"),
                         Err(e) => {

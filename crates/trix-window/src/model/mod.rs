@@ -8,6 +8,7 @@ pub mod controls;
 pub mod diagnostics;
 pub mod edit;
 pub mod first_run;
+pub mod games;
 pub mod grid;
 pub mod hotkey;
 pub mod keys;

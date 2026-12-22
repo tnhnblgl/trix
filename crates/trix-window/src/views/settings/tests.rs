@@ -15,7 +15,7 @@ use crate::model::updates;
 use crate::stand_in::FOLDER;
 
 impl Opened<'_> {
-    fn settings<R>(&mut self, read: impl FnOnce(&Settings) -> R) -> R {
+    pub(super) fn settings<R>(&mut self, read: impl FnOnce(&Settings) -> R) -> R {
         self.shell.read_with(self.cx, |shell, cx| read(shell.settings().read(cx)))
     }
 
@@ -29,7 +29,7 @@ impl Opened<'_> {
 
     /// What the recorder was told to save since the last time this was asked, all
     /// of it for the recording that runs as well.
-    fn saved(&mut self) -> Vec<Value> {
+    pub(super) fn saved(&mut self) -> Vec<Value> {
         let told = self.told().into_iter().filter(|(command, _)| command == "config.set");
         let saved = told.map(|(_, arguments)| {
             assert_eq!(arguments["restart"], json!(true));
@@ -50,12 +50,12 @@ impl Opened<'_> {
     }
 
     /// Whether it lies between the title bar and the lower edge.
-    fn is_in_sight(&mut self, name: &str) -> bool {
+    pub(super) fn is_in_sight(&mut self, name: &str) -> bool {
         let place = self.place(name);
         place.top() >= px(48.0) && place.bottom() <= px(760.0)
     }
 
-    fn is_waiting_for_keys(&mut self, key: &str) -> bool {
+    pub(super) fn is_waiting_for_keys(&mut self, key: &str) -> bool {
         self.shell.read_with(self.cx, |shell, cx| {
             shell.settings().read(cx).hotkeys[key].read(cx).is_waiting()
         })
@@ -454,7 +454,7 @@ fn tab_brings_every_control_into_sight(cx: &mut TestAppContext) {
     // the microphone.
     window.recorder.tell("state_changed", json!({ "state": "paused", "problem": null }));
     window.click("to-capture");
-    // Six links, "Check now", and then the controls. Some of them have several
+    // Seven links, "Check now", and then the controls. Some of them have several
     // stops.
     let mut seen = Vec::new();
     for _ in 0..60 {

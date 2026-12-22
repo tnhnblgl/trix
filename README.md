@@ -9,7 +9,7 @@
 [![Version](https://img.shields.io/badge/version-1.6.1-2b7fff)](https://github.com/tnhnblgl/trix/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)](#requirements)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-CE422B)](https://www.rust-lang.org/)
-[![Tests](https://img.shields.io/badge/tests-1%2C180%20passing-3fb950)](#verification)
+[![Tests](https://img.shields.io/badge/tests-1%2C267%20passing-3fb950)](#verification)
 [![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
 
 </div>
@@ -164,6 +164,10 @@ invisible but a stalled capture thread back-pressures the compositor and stutter
 - **Replay buffer** — the last N seconds are always in memory; one key writes them to disk.
 - **Screenshots** — one key saves a picture off the same live capture and puts it on your clipboard.
 - **Trimming** — stream-copy export, so a trim finishes in under a second and loses no quality.
+- **Per-game settings** — a game can have its own buffer length, frame rate, bitrate, capture
+  method and sound levels. They count from when it comes to the front until you have closed it, and
+  its clips are named after it. Trix asks Windows which program is in front and never touches the
+  game.
 - **Hardware encode** on any Intel, AMD or NVIDIA GPU from roughly the last decade.
 - **Audio** — system sound and microphone on independent levels; 0 is a real off switch, not a
   mute, and Trix never opens the device at 0. Choose a microphone in Settings and check its
@@ -252,7 +256,7 @@ runtime npm dependency (`@tauri-apps/api`). The frontend bundle is 120 KB of JS 
 
 ## Verification
 
-**1,180 tests pass, none fail** — 912 across the Rust workspace, 268 in the frontend.
+**1,267 tests pass, none fail** — 999 across the Rust workspace, 268 in the frontend.
 
 ```bash
 cargo test --workspace
@@ -266,7 +270,7 @@ Beyond unit tests, `scripts/` holds the hardware-in-the-loop gates that unit tes
 | `arm-cycle-leak.ps1` | Repeated arm/disarm cycles do not leak memory or handles |
 | `protocol-smoke.ps1` | The control socket honours its documented contract |
 | `recorder-states-smoke.ps1` | The recorder says when it is not recording and why, and goes back to it by itself |
-| `app-smoke.ps1` | The 2.0 app with its real window: first run, pill, keyboard, second start, crashes, quitting, everything that can be done with clips, on the page of one and with screenshots, settings and how a recording takes them up, another recorder in the way |
+| `app-smoke.ps1` | The 2.0 app with its real window: first run, pill, keyboard, second start, crashes, quitting, everything that can be done with clips, on the page of one and with screenshots, settings and how a recording takes them up, a game with settings of its own, another recorder in the way |
 | `measure-window.ps1` | What the 2.0 window costs while it is open, against the limits in its spec |
 | `recorder-cost.ps1` | What recording costs: memory, CPU, lost frames |
 | `ui-isolation.ps1` | No window has grown a dependency on the engine, and 2.0 has none on the old UI toolkit |

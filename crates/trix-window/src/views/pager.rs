@@ -24,8 +24,13 @@ pub fn head() -> Div {
     div().flex_none().h(px(HEIGHT)).flex().items_center().gap(px(S2))
 }
 
-pub fn back(names: &Names, go: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Div {
-    let back = Button::new("back", names.list).named(names.back);
+/// `list` is what one gets back to. A screen reader says `named`.
+pub fn back(
+    list: &'static str,
+    named: &'static str,
+    go: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let back = Button::new("back", list).named(named);
     let back = back.icon(icons::CHEVRON_LEFT).quiet().small().on_click(go);
     // So that the letters and not the button stand at the edge.
     div().flex_none().ml(px(-10.0)).child(back)

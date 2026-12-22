@@ -7,12 +7,12 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::channel::{mpsc, oneshot};
-use gpui::{Bounds, Pixels};
+use gpui::{Bounds, Pixels, RenderImage};
 use serde_json::{Map, Value, json};
 use trix_client::daemon::Notice;
 use trix_client::peer::Peer;
 use trix_client::update::{Release, UpdateState};
-use trix_proto::{ClipMeta, Event, ShotMeta};
+use trix_proto::{ClipMeta, Event, Game, ShotMeta};
 
 use crate::clock::Clock;
 use crate::dialogs::{Dialogs, Pick};
@@ -24,6 +24,7 @@ use crate::model::settings::Config;
 use crate::model::text::sample;
 use crate::model::time::{Hours, Now};
 use crate::model::{preferences, shots};
+use crate::programs::Programs;
 use crate::updater::Updater;
 use crate::video::{How, Said, Spot, Video, Videos};
 use crate::world::World;
@@ -57,6 +58,7 @@ pub struct Props {
     pub cinema: Cinema,
     pub shelf: Arc<Shelf>,
     pub picker: Picker,
+    pub desk: Arc<Desk>,
 }
 
 impl Props {
@@ -70,6 +72,7 @@ impl Props {
             dialogs: self.picker.dialogs(),
             keyboard: plain_keyboard(),
             updater: Arc::clone(&self.shelf) as _,
+            programs: Arc::clone(&self.desk) as _,
         }
     }
 }
@@ -124,6 +127,29 @@ pub fn sample_library() -> Vec<ClipMeta> {
     clips
 }
 
+/// A program that nobody has set anything for yet.
+pub fn program(exe: &str, name: &str) -> Game {
+    let path = format!(r"C:\Games\{exe}");
+    Game { exe: exe.to_string(), name: name.to_string(), path, settings: Map::new() }
+}
+
+/// Three games: one with much of its own, one with a little, one with nothing. Nobody
+/// knows any more where the last one is.
+pub fn sample_games() -> Vec<Game> {
+    let mut games = vec![
+        program("cs2.exe", "Counter-Strike 2"),
+        program("VALORANT-Win64-Shipping.exe", "VALORANT"),
+        program("javaw.exe", "Minecraft"),
+    ];
+    let much = json!({
+        "replay_seconds": 60, "fps": 120, "bitrate_kbps": 20_000, "mic_volume": 140,
+    });
+    games[0].settings.extend(much.as_object().cloned().unwrap());
+    games[1].settings.insert("capture_method".to_string(), json!("dd"));
+    games[2].path.clear();
+    games
+}
+
 /// What it knows, and what it says to a command.
 pub struct Recorder {
     pub folder: PathBuf,
@@ -137,6 +163,7 @@ pub struct Recorder {
     pub blind: bool,
     pub state: &'static str,
     pub config: Config,
+    pub games: Vec<Game>,
     /// There is a `config.toml`.
     pub set_up: bool,
     /// Whether Windows gave it the clip hotkey.
@@ -161,6 +188,7 @@ impl Recorder {
             blind: false,
             state: "ready",
             config: preferences::sample(),
+            games: Vec::new(),
             set_up: true,
             bound: true,
             refuses: None,
@@ -204,6 +232,7 @@ impl Recorder {
             "encoders.list",
             "audio.inputs",
             "audio.input_level",
+            "games.list",
         ];
         if !only_asks.contains(&command) {
             self.told.push((command.to_string(), json!(args)));
@@ -235,6 +264,20 @@ impl Recorder {
                     None => {}
                 }
                 Ok(json!({ "accepted": values, "requires_rearm": [] }))
+            }
+            "games.list" => Ok(json!({ "games": self.games })),
+            "games.set" | "games.remove" if let Some(why) = self.refuses => Err(why.to_string()),
+            "games.set" => {
+                let game: Game = serde_json::from_value(json!(args)["game"].take()).unwrap();
+                match self.games.iter_mut().find(|other| other.is(&game.exe)) {
+                    Some(other) => *other = game.clone(),
+                    None => self.games.push(game.clone()),
+                }
+                Ok(json!(game))
+            }
+            "games.remove" => {
+                self.games.retain(|game| !game.is(text("exe")));
+                Ok(json!({ "exe": text("exe") }))
             }
             "monitors.list" => Ok(json!({ "monitors": [
                 {
@@ -392,6 +435,10 @@ impl Link for StandIn {
         {
             self.tell("clip_saved", trim.clone());
         }
+        if matches!(command, "games.set" | "games.remove") && answer.is_ok() {
+            let games = self.recorder().games.clone();
+            self.tell("games_changed", json!({ "games": games }));
+        }
         if command == "config.set"
             && let Ok(answer) = &answer
         {
@@ -459,6 +506,43 @@ impl Updater for Shelf {
     fn open(&self, page: &str) -> Result<(), String> {
         self.pages.lock().unwrap().push(page.to_string());
         Ok(())
+    }
+}
+
+/// The computer it all runs on: which programs are open there, and what they look like.
+#[derive(Default)]
+pub struct Desk {
+    pub open: Mutex<Vec<Game>>,
+    /// Whose pictures somebody wanted to see, and how large.
+    pub seen: Mutex<Vec<(PathBuf, u32)>>,
+}
+
+impl Programs for Desk {
+    fn running(&self) -> Vec<Game> {
+        self.open.lock().unwrap().clone()
+    }
+
+    fn in_file(&self, path: &Path) -> Option<Game> {
+        let (exe, name) =
+            (path.file_name()?.to_string_lossy(), path.file_stem()?.to_string_lossy());
+        let path = path.to_string_lossy().into_owned();
+        Some(Game { path, ..program(&exe, &name) })
+    }
+
+    /// A disc in a colour of its own, for every other one.
+    fn picture(&self, path: &Path, size: u32) -> Option<Arc<RenderImage>> {
+        self.seen.lock().unwrap().push((path.to_path_buf(), size));
+        let number: u32 = path.to_string_lossy().bytes().map(u32::from).sum();
+        if path.as_os_str().is_empty() || number % 2 == 1 {
+            return None;
+        }
+        let (middle, tint) = (size as f32 / 2.0, (number % 200) as u8);
+        let disc = image::RgbaImage::from_fn(size, size, |x, y| {
+            let away = (x as f32 + 0.5 - middle).hypot(y as f32 + 0.5 - middle);
+            let seen = ((middle - away).clamp(0.0, 1.0) * 255.0) as u8;
+            image::Rgba([230 - tint, 90, 40 + tint, seen])
+        });
+        Some(Arc::new(RenderImage::new(vec![image::Frame::new(disc)])))
     }
 }
 

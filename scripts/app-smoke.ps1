@@ -10,8 +10,8 @@
     time, closing and reopening, a recorder that crashes once and then again, a
     library of clips with everything that can be done there, the page of a clip with
     trimming and fullscreen, the screenshots, the settings and how a recording
-    takes them up, somebody else's recorder in the way, a clips folder that cannot
-    be used, quitting.
+    takes them up, a game with settings of its own, somebody else's recorder in the
+    way, a clips folder that cannot be used, quitting.
 
     Nothing is typed or clicked for real, unless -Mouse is given. Keys are posted
     to the window's own queue, so whatever else is on the screen is left alone.
@@ -109,6 +109,8 @@ public static extern bool PostMessageW(IntPtr hwnd, uint message, IntPtr wparam,
 public static extern IntPtr SendText(IntPtr hwnd, uint message, IntPtr wparam, string text);
 [DllImport("user32.dll", CharSet = CharSet.Unicode)]
 public static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string className, string title);
+[DllImport("user32.dll")]
+public static extern IntPtr GetForegroundWindow();
 [DllImport("user32.dll")]
 public static extern bool IsWindowVisible(IntPtr hwnd);
 [DllImport("user32.dll")]
@@ -1108,6 +1110,48 @@ try {
             $null = $app.Process.WaitForExit(5000)
             $null = Wait-For { @(Get-Recorders $null).Count -eq 0 } 10
         }
+    }
+
+    # The game is Trix's own window. It is in front anyway, and it can be closed.
+    Invoke-Scenario 'A game with settings of its own' {
+        $null = Use-Profile 'game'
+        $app = Start-App
+        $null = Wait-ForPill $app 'Ready' 10
+        Check 'its window is in front, or the rest says nothing' ([TrixGate.Window]::GetForegroundWindow() -eq $app.Handle)
+        $conn = Connect-Recorder
+        Press $app '^Settings$'
+        Press $app '^Games$'
+        Press $app '^Add a game$'
+        Check 'a game can be picked from what is open, or by its file' (Test-There $app '^Choose its file')
+        Send-Key $app $VK_ESCAPE
+        Check 'Esc closes that list' (Test-NotThere $app '^Choose its file')
+        $game = @{ exe = 'Trix.exe'; name = 'A game'; settings = @{ replay_seconds = 8 } }
+        $null = Send-Command $conn 'games.set' @{ game = $game }
+        Check 'one that somebody else has added is there as well' (Test-There $app '^A game$')
+        $named = "Ready $([char]0xB7) A game"
+        Check 'its settings count while it is in front, and the pill says so' (Wait-ForPill $app $named 8) (Get-PillName $app)
+        $status = (Send-Command $conn 'status').data
+        Check 'the recorder agrees' ($status.game -eq 'A game' -and $status.ring_seconds_total -eq 8) ($status | ConvertTo-Json -Compress)
+
+        Press $app '^A game$'
+        Check 'its page shows what it has of its own' (Wait-ForValue $app 'Replay buffer' 8)
+        Save-Picture $app 'game'
+        Set-Value $app 'Replay buffer' 3
+        $counts = Wait-For { (Send-Command $conn 'status').data.ring_seconds_total -eq 3 } 8
+        Check 'what is changed there counts for the recording' ([bool]$counts)
+        Check 'and for nothing else' ((Get-Settings $conn).replay_seconds -eq 5) (Get-Settings $conn).replay_seconds
+        $null = Wait-ForPill $app $named 8
+
+        Check 'the game is closed' (Close-App $app)
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $held = (Send-Command $conn 'status').data.game
+        $over = Wait-For { -not (Send-Command $conn 'status').data.game } 10
+        Check ('it counts until the buffer has forgotten it  [{0:N1} s]' -f $clock.Elapsed.TotalSeconds) `
+            ($held -eq 'A game' -and $over -and $clock.Elapsed.TotalSeconds -ge 2) "game '$held' at first"
+        $usual = Wait-For { $now = (Send-Command $conn 'status').data; $now.state -eq 'ready' -and $now.ring_seconds_total -eq 5 } 8
+        Check 'and then the usual settings are back' ([bool]$usual)
+        $null = Send-Command $conn 'shutdown'
+        $null = Wait-For { @(Get-Recorders $null).Count -eq 0 } 10
     }
 
     Invoke-Scenario 'A clips folder that cannot be used' {

@@ -2,6 +2,7 @@
 
 use serde_json::Value;
 
+use crate::game::Game;
 use crate::message::Request;
 
 /// Page size when `library.list` omits `limit`.
@@ -23,6 +24,17 @@ pub enum Command {
     ConfigSet {
         values: serde_json::Map<String, Value>,
         restart: bool,
+    },
+    /// The games with settings of their own.
+    GamesList,
+    /// Puts a game on the list, in place of the one with the same program if
+    /// there is one. If it is being played and this changes what a recording
+    /// needs, the recording is started anew a second later.
+    GamesSet {
+        game: Game,
+    },
+    GamesRemove {
+        exe: String,
     },
     LibraryList {
         offset: usize,
@@ -142,6 +154,14 @@ impl Command {
                 }
                 Self::ConfigSet { values, restart }
             }
+            "games.list" => Self::GamesList,
+            "games.set" => {
+                let game = req.args.get("game").ok_or("games.set requires \"game\"")?;
+                let game = serde_json::from_value(game.clone())
+                    .map_err(|e| format!("games.set: \"game\" is no game: {e}"))?;
+                Self::GamesSet { game }
+            }
+            "games.remove" => Self::GamesRemove { exe: str_arg(req, "exe")? },
             "library.list" => Self::LibraryList {
                 offset: usize_arg(req, "offset", 0)?,
                 limit: usize_arg(req, "limit", DEFAULT_LIST_LIMIT)?.min(MAX_LIST_LIMIT),
@@ -306,6 +326,35 @@ mod tests {
 
         let wrong = set(&format!(r#"{{"id":1,"cmd":"config.set",{values},"restart":1}}"#));
         assert!(wrong.expect_err("1 is not a yes").contains("restart"));
+    }
+
+    #[test]
+    fn the_games_commands_parse_with_their_arguments() {
+        assert_eq!(parse(r#"{"id":1,"cmd":"games.list"}"#).1, Ok(Command::GamesList));
+        let set =
+            r#"{"id":1,"cmd":"games.set","game":{"exe":"a.exe","name":"A","settings":{"fps":30}}}"#;
+        let game = Game {
+            exe: "a.exe".to_string(),
+            name: "A".to_string(),
+            path: String::new(),
+            settings: Map::from_iter([("fps".to_string(), json!(30))]),
+        };
+        assert_eq!(parse(set).1, Ok(Command::GamesSet { game }));
+        let remove = parse(r#"{"id":1,"cmd":"games.remove","exe":"a.exe"}"#).1;
+        assert_eq!(remove, Ok(Command::GamesRemove { exe: "a.exe".to_string() }));
+    }
+
+    #[test]
+    fn a_games_command_without_its_game_says_what_is_missing() {
+        for (line, missing) in [
+            (r#"{"id":1,"cmd":"games.set"}"#, "game"),
+            (r#"{"id":1,"cmd":"games.set","game":{"exe":"a.exe"}}"#, "name"),
+            (r#"{"id":1,"cmd":"games.set","game":"a.exe"}"#, "game"),
+            (r#"{"id":1,"cmd":"games.remove"}"#, "exe"),
+        ] {
+            let error = parse(line).1.expect_err(line);
+            assert!(error.contains("games.") && error.contains(missing), "{line}: {error}");
+        }
     }
 
     #[test]

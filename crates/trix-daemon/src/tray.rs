@@ -274,8 +274,8 @@ mod tests {
         }
         for reason in REASONS {
             let report = StateReport {
-                state: RecorderState::NotRecording,
                 problem: Some(trix_proto::Problem { reason, message: "x".repeat(4000) }),
+                ..StateReport::of(RecorderState::NotRecording)
             };
             let tip = tooltip(&report);
             assert!(units(&tip) < data.szTip.len(), "{tip}");

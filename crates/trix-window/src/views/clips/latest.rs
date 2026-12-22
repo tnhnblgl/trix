@@ -8,10 +8,11 @@ use super::super::controls::{Button, icon_button, tick_box};
 use super::super::gallery::{Frame, marks, picture, with_one};
 use super::super::icons::{self, icon};
 use super::super::menu::under_button;
+use super::super::text_field::in_place;
 use super::super::theme::*;
 use super::super::thumbs::Extent;
 use super::Clips;
-use super::card::{badge, big_title, open_menu, play_circle, rename_box, star};
+use super::card::{badge, big_title, open_menu, play_circle, star};
 use crate::model::text;
 
 impl Clips {
@@ -62,7 +63,7 @@ impl Clips {
             .children(video);
 
         let name = match self.field_of(&id) {
-            Some(field) => rename_box(field),
+            Some(field) => in_place(field),
             None => big_title(title, 2),
         };
         let name = div()

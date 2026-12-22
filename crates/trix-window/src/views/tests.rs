@@ -19,7 +19,8 @@ use crate::dialogs::Pick;
 use crate::memory::Memory;
 use crate::model::updates;
 use crate::stand_in::{
-    Cinema, FOLDER, Picker, Props, Shelf, StandIn, sample_library, sample_shots,
+    Cinema, Desk, FOLDER, Picker, Props, Shelf, StandIn, program, sample_games, sample_library,
+    sample_shots,
 };
 use crate::world::World;
 
@@ -28,6 +29,7 @@ pub(super) struct Opened<'a> {
     pub cinema: Cinema,
     pub shelf: Arc<Shelf>,
     pub picker: Picker,
+    pub desk: Arc<Desk>,
     pub shell: Entity<Shell>,
     pub cx: &'a mut VisualTestContext,
 }
@@ -72,16 +74,16 @@ pub(super) fn open_in(
     props: Props,
 ) -> Opened<'_> {
     cx.update(bind_keys);
-    let Props { cinema, shelf, picker } = props;
+    let Props { cinema, shelf, picker, desk } = props;
     let (shell, cx) = cx.add_window_view(|window, cx| Shell::new(world, told, window, cx));
     cx.simulate_resize(size(px(1180.0), px(760.0)));
     // Only the window in front hears that the keyboard went elsewhere.
     cx.update(|window, _| window.activate_window());
-    Opened { recorder, cinema, shelf, picker, shell, cx }
+    Opened { recorder, cinema, shelf, picker, desk, shell, cx }
 }
 
 impl Opened<'_> {
-    fn pill(&mut self) -> &'static str {
+    fn pill(&mut self) -> String {
         let now = self.cx.executor().now();
         self.shell.read_with(self.cx, |shell, _| shell.recorder().pill(now).label)
     }
@@ -188,6 +190,43 @@ fn the_pill_follows_the_recorder(cx: &mut TestAppContext) {
     assert_eq!(window.pill(), "Ready");
 }
 
+/// Whoever comes from a game sees that its own settings are in force. Its name may be as
+/// long as it likes.
+#[gpui::test]
+fn the_pill_names_the_game(cx: &mut TestAppContext) {
+    let mut window = open(cx, Vec::new());
+    let alone = window.place("recording");
+    let play = |window: &mut Opened<'_>, game: Option<&str>| {
+        let state = json!({ "state": "ready", "problem": null, "game": game });
+        window.recorder.tell("state_changed", state);
+        window.cx.run_until_parked();
+        window.place("recording")
+    };
+    let pill = play(&mut window, Some("Counter-Strike 2"));
+    assert_eq!(window.pill(), "Ready · Counter-Strike 2");
+    assert!(pill.size.width > alone.size.width);
+    let widest = play(&mut window, Some(&"A very long name ".repeat(6)));
+    assert!(widest.size.width >= pill.size.width && widest.right() == alone.right());
+    assert!(widest.left() > window.place("Settings").right(), "{widest:?}");
+    assert_eq!(play(&mut window, None), alone);
+}
+
+#[gpui::test]
+fn a_clip_says_which_game_it_is_from(cx: &mut TestAppContext) {
+    let mut clips = sample_library();
+    clips[1].game = Some("Counter-Strike 2".to_string());
+    let mut window = open(cx, clips);
+    window.cx.simulate_accessibility_activation();
+    let says = |window: &mut Opened<'_>| {
+        let nodes = what_is_told(window);
+        nodes.iter().any(|node| node["label"] == "Game: Counter-Strike 2")
+    };
+    window.keys("enter");
+    assert!(!says(&mut window));
+    window.keys("escape right enter");
+    assert!(says(&mut window));
+}
+
 #[gpui::test]
 fn the_tabs_lead_from_one_screen_to_the_next(cx: &mut TestAppContext) {
     let mut window = open(cx, sample_library());
@@ -231,8 +270,10 @@ fn can(node: &Value, action: &str) -> bool {
 /// not where it was: see `in_sight`.
 #[gpui::test]
 fn a_screen_reader_can_press_what_it_reads(cx: &mut TestAppContext) {
-    let mut window = open_after(cx, sample_library(), Memory::default(), |recorder, _| {
+    let mut window = open_after(cx, sample_library(), Memory::default(), |recorder, props| {
         recorder.recorder().shots = sample_shots();
+        recorder.recorder().games = sample_games();
+        *props.desk.open.lock().unwrap() = vec![program("Fortnite.exe", "Fortnite")];
     });
     window.cx.simulate_accessibility_activation();
     // Beside a picture that cannot be shown it stands twice, and does the same.
@@ -269,12 +310,19 @@ fn a_screen_reader_can_press_what_it_reads(cx: &mut TestAppContext) {
     window.keys("right enter");
     check(&mut window, "a screenshot", 9);
     window.click("Settings");
-    check(&mut window, "the settings", 44);
+    check(&mut window, "the settings", 48);
     window.click("capture_method");
-    check(&mut window, "a list", 47);
+    check(&mut window, "a list", 51);
     let settings = what_is_told(&mut window);
     let list = settings.iter().find(|node| node["label"] == "Capture method").unwrap();
     assert!(can(list, "Expand") && can(list, "Collapse"), "{list}");
+    window.keys("escape");
+    window.click("to-games");
+    window.click("add-game");
+    check(&mut window, "the programs", 50);
+    window.keys("escape");
+    window.click("game cs2.exe");
+    check(&mut window, "a game", 30);
 }
 
 /// What is no control is read out all the same: see `read_out`.
@@ -282,6 +330,7 @@ fn a_screen_reader_can_press_what_it_reads(cx: &mut TestAppContext) {
 fn a_screen_reader_reads_the_words_between_the_controls(cx: &mut TestAppContext) {
     let mut window = open_after(cx, sample_library(), Memory::default(), |recorder, _| {
         recorder.recorder().shots = sample_shots();
+        recorder.recorder().games = sample_games();
     });
     window.cx.simulate_accessibility_activation();
     let read = |window: &mut Opened<'_>| -> Vec<String> {
@@ -299,6 +348,9 @@ fn a_screen_reader_reads_the_words_between_the_controls(cx: &mut TestAppContext)
     assert_eq!(read(&mut window), ["Screenshot 1 of 17"]);
     window.click("Settings");
     assert_eq!(read(&mut window), [FOLDER, "Trix's built-in sound"]);
+    window.click("to-games");
+    window.click("game cs2.exe");
+    assert_eq!(read(&mut window), ["cs2.exe"]);
 }
 
 #[gpui::test]

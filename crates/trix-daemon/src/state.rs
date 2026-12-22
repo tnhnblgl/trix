@@ -32,11 +32,12 @@ use trix_core::{
     engine::EngineStatus,
     export, library, shot, stats,
 };
-use trix_proto::{ClipMeta, Event, Problem, Reason, RecorderState, ShotMeta, StateReport};
+use trix_proto::{ClipMeta, Event, Game, Problem, Reason, RecorderState, ShotMeta, StateReport};
 
 use crate::clients::Clients;
+use crate::games::{Front, Games};
 use crate::programs::Programs;
-use crate::recorder::{Recorder, Session};
+use crate::recorder::{Recorder, Session, outdated};
 
 /// What `status` answers with, and the payload of the `armed` event.
 ///
@@ -378,7 +379,8 @@ const NUMERIC_BOUNDS: [(&str, u64, u64); 9] = [
     ("mic_volume", 0, MAX_VOLUME_PERCENT as u64),
 ];
 
-/// Refuses the whole request if any bounded key is out of range.
+/// Refuses the whole request if any bounded key is out of range. `command` is
+/// the one the message is about.
 ///
 /// Runs before anything is merged, deserialized, or written, so a rejection has
 /// touched neither the daemon's in-memory config nor the file — `config.set` is
@@ -390,14 +392,14 @@ const NUMERIC_BOUNDS: [(&str, u64, u64); 9] = [
 /// and [`Daemon::set_config`]'s existing per-key retry produces a far better
 /// message for it ("does not accept …") than a range would. Skipping those here
 /// lets each error say the true thing.
-fn check_ranges(values: &Map<String, Value>) -> Result<()> {
+pub(crate) fn check_ranges(command: &str, values: &Map<String, Value>) -> Result<()> {
     for (key, value) in values {
         let Some(&(_, min, max)) = NUMERIC_BOUNDS.iter().find(|(name, _, _)| name == key) else {
             continue;
         };
         let Some(number) = value.as_u64() else { continue };
         if number < min || number > max {
-            bail!("config.set: {key:?} accepts {min} to {max}, not {number}");
+            bail!("{command}: {key:?} accepts {min} to {max}, not {number}");
         }
     }
     Ok(())
@@ -482,6 +484,9 @@ impl Published {
 /// recordings that need no screen.
 type OpenSession = Box<dyn Fn(Config, Arc<AudioGains>) -> Result<Session> + Send + Sync>;
 
+/// How the program in front is found, for the same reason.
+type FindFront = Box<dyn Fn() -> Option<Front> + Send + Sync>;
+
 pub struct Daemon {
     pub config: Mutex<Config>,
     /// Where `config.set` persists. `None` means there is nowhere to save —
@@ -504,6 +509,9 @@ pub struct Daemon {
     /// Set by [`Self::restart_soon`] and taken by [`Self::watch`].
     restart_asked: AtomicBool,
     open: OpenSession,
+    /// The games with settings of their own, and which one is being played.
+    games: Mutex<Games>,
+    front: FindFront,
     /// The library, scanned once at startup and updated incrementally.
     /// `library.list` never touches the disk after that (spec §5.2).
     pub library: Mutex<Vec<ClipMeta>>,
@@ -519,9 +527,10 @@ pub struct Daemon {
 }
 
 // Lock ordering: `published`, then `recorder`, then `config` or `library`,
-// never the other way around. `clients` is taken alone or under `published`,
-// and never under `recorder`: a broadcast must not have to wait for an engine
-// to start, however many clients are connected.
+// never the other way around. `games` comes last: whoever holds it takes no
+// other lock. `clients` is taken alone or under `published`, and never under
+// `recorder`: a broadcast must not have to wait for an engine to start, however
+// many clients are connected.
 //
 // `recorder` is deliberately held across the slow operations:
 // `EngineHandle::spawn` can take seconds, `EngineHandle::clip` blocks until the
@@ -573,13 +582,15 @@ impl Daemon {
     /// The daemon over the real `%APPDATA%\trix\config.toml`, belonging to
     /// `programs`. Production callers want this one.
     pub fn new(config: Config, programs: Programs) -> Self {
-        Self { programs, ..Self::new_at(config, Config::path()) }
+        let front = Box::new(crate::foreground::finder());
+        Self { programs, front, ..Self::new_at(config, Config::path()) }
     }
 
     /// The daemon with `config.set` persisting to `config_path` — the same seam
     /// as the pipe name of [`crate::pipe::Listener::bind`], and for the same
     /// reason: without it, a test that exercises `config.set` at all would
-    /// rewrite the settings of whoever ran `cargo test`.
+    /// rewrite the settings of whoever ran `cargo test`. It has the games beside
+    /// that file, and to it nobody is ever in front.
     pub(crate) fn new_at(config: Config, config_path: Option<PathBuf>) -> Self {
         let clip_dir = config.clip_dir_path();
         // Best-effort, deliberately not fatal. On a fresh install
@@ -612,6 +623,8 @@ impl Daemon {
         let gains = AudioGains::new(config.system_volume, config.mic_volume);
         Self {
             config: Mutex::new(config),
+            games: Mutex::new(Games::beside(config_path.as_deref())),
+            front: Box::new(|| None),
             config_path,
             programs: std::env::current_exe()
                 .map(|exe| Programs::separate(&exe))
@@ -642,6 +655,16 @@ impl Daemon {
         open: impl Fn(Config, Arc<AudioGains>) -> Result<Session> + Send + Sync + 'static,
     ) -> Self {
         self.open = Box::new(open);
+        self
+    }
+
+    /// A daemon that is told by `front` who is in front.
+    #[cfg(test)]
+    pub(crate) fn with_front(
+        mut self,
+        front: impl Fn() -> Option<Front> + Send + Sync + 'static,
+    ) -> Self {
+        self.front = Box::new(front);
         self
     }
 
@@ -685,7 +708,7 @@ impl Daemon {
         Ok(stopped)
     }
 
-    /// Makes the saved settings count for the recording that runs, by starting
+    /// Makes the settings in force count for the recording that runs, by starting
     /// it anew a second after the last such request. Does nothing if none runs
     /// or if it makes no difference to it.
     ///
@@ -704,26 +727,64 @@ impl Daemon {
     }
 
     pub(crate) fn watch_at(&self, now: Instant) {
+        let game_counts = self.look_for_a_game(now);
         let restart = {
             let mut recorder = self.lock_recorder();
             recorder.reap(now);
-            if self.settings_changed.swap(false, Ordering::AcqRel) {
+            if self.settings_changed.swap(false, Ordering::AcqRel) || game_counts {
                 recorder.hurry(now);
             }
-            if self.restart_asked.swap(false, Ordering::AcqRel) {
-                recorder.settle(&self.lock_config(), now);
+            let asked = self.restart_asked.swap(false, Ordering::AcqRel);
+            if asked || game_counts {
+                recorder.settle(&self.settings_in_force(), now, asked);
             }
-            recorder.session().is_some() && recorder.due(now)
+            recorder.replacing(now)
         };
-        match self.attempt(|recorder| recorder.due(now)) {
-            Ok(status) if restart && status.armed() => {
-                tracing::info!("recording started anew for changed settings");
-                self.clients.broadcast(&Event::new("restarted", Value::Object(Map::new())));
+        match (self.attempt(|recorder| recorder.due(now)), restart) {
+            (Ok(status), Some(asked)) if status.armed() => {
+                tracing::info!(asked, "recording started anew with other settings");
+                // Only for a change that somebody made. A game that comes to the
+                // front does this too, and then nobody is looking at a window.
+                if asked {
+                    self.clients.broadcast(&Event::new("restarted", Value::Object(Map::new())));
+                }
             }
-            Ok(_) => {}
-            Err(e) => tracing::warn!(error = %format!("{e:#}"), "still not recording"),
+            (Ok(_), _) => {}
+            (Err(e), _) => tracing::warn!(error = %format!("{e:#}"), "still not recording"),
         }
         self.publish_state(now);
+    }
+
+    /// Finds out whether a game with settings of its own has come to the front or
+    /// is over. True if a recording needs other settings for that; levels count
+    /// at once.
+    fn look_for_a_game(&self, now: Instant) -> bool {
+        // With nothing to look for, Windows is not asked anything.
+        if self.lock_games().list().is_empty() {
+            return false;
+        }
+        let front = (self.front)();
+        self.change_games(|games, config| games.look(front, config, now)).1
+    }
+
+    /// Lets `change` do something to the games and sees to what follows from it.
+    /// Answers with what `change` did, and whether a recording needs other
+    /// settings now.
+    fn change_games<T>(&self, change: impl FnOnce(&mut Games, &Config) -> T) -> (T, bool) {
+        let config = self.lock_config();
+        let mut games = self.lock_games();
+        let before = games.in_force(&config);
+        let done = change(&mut games, &config);
+        let after = games.in_force(&config);
+        self.gains.set(after.system_volume, after.mic_volume);
+        (done, !outdated(&before, &after).is_empty())
+    }
+
+    /// What a recording has to be made with right now: the saved settings, with
+    /// those of the game being played laid over them.
+    fn settings_in_force(&self) -> Config {
+        let config = self.lock_config();
+        self.lock_games().in_force(&config)
     }
 
     /// One try at recording, if `wanted` says so. Answers with the state right
@@ -759,7 +820,7 @@ impl Daemon {
         // An engine that is still rebuilding, or that records with outdated
         // settings, holds the slot and the encoder.
         recorder.release();
-        let config = self.lock_config().clone();
+        let config = self.settings_in_force();
         let opened = match folder {
             Ok(()) => {
                 (self.open)(config, Arc::clone(&self.gains)).map_err(|e| (blocked::problem(&e), e))
@@ -810,7 +871,11 @@ impl Daemon {
                         "not recording"
                     );
                 }
-                None => tracing::info!(state = report.state.as_str(), "recorder state changed"),
+                None => tracing::info!(
+                    state = report.state.as_str(),
+                    game = report.game.as_deref(),
+                    "recorder state changed"
+                ),
             }
             // For clients that know nothing but these two.
             if status.armed() && !was_armed {
@@ -842,7 +907,8 @@ impl Daemon {
     /// Emitting from inside the function every caller must go through is what
     /// makes that structural rather than a rule to remember.
     pub fn clip(&self) -> Result<Option<ClipMeta>> {
-        let saved = self.ask_engine("not armed — send arm first", EngineHandle::clip)?;
+        let game = self.lock_games().playing().map(|game| game.name.clone());
+        let saved = self.ask_engine("not armed — send arm first", |engine| engine.clip(game))?;
         if let Some(meta) = &saved {
             // The one path the chime belongs to: something was captured off
             // the live ring, and the user may well be mid-game with no window
@@ -1095,7 +1161,7 @@ impl Daemon {
         // Only what concerns the microphone: this is the answer to "why does
         // the meter not move", not to "is the recording up to date".
         let mut pending =
-            session.map(|session| session.outdated(&self.lock_config())).unwrap_or_default();
+            session.map(|session| session.outdated(&self.settings_in_force())).unwrap_or_default();
         pending.retain(|key| ["mic_device", "mic_volume"].contains(key));
         let level = self.gains.input_level();
         let mut fields = Map::new();
@@ -1113,8 +1179,12 @@ impl Daemon {
     /// which would leave a window where the answer describes a different state
     /// than the one just entered.
     fn status_of(&self, recorder: &Recorder, now: Instant) -> DaemonStatus {
-        let report = recorder.report(now);
-        let config = self.lock_config();
+        let (config, game) = {
+            let config = self.lock_config();
+            let games = self.lock_games();
+            (games.in_force(&config), games.playing().map(|game| game.name.clone()))
+        };
+        let report = StateReport { game, ..recorder.report(now) };
         let clip_dir = config.clip_dir_path().to_string_lossy().into_owned();
         // Read from the pump rather than carried on `Daemon`: the pump is what
         // binds them and the only thing that knows the outcome, and it is
@@ -1147,7 +1217,7 @@ impl Daemon {
                     config_file_exists,
                 }
             }
-            // Idle: the config is the only truth there is.
+            // Idle: the settings are the only truth there is.
             //
             // Except the hotkeys, which are bound whether or not anything is
             // armed — clipping is what arming is *for*, so a dead hotkey is
@@ -1163,6 +1233,49 @@ impl Daemon {
                 screenshot_hotkey_bound,
                 config_file_exists,
             },
+        }
+    }
+
+    // --- Games --------------------------------------------------------------
+
+    /// The games with settings of their own, in the order they were added.
+    pub fn games(&self) -> Vec<Game> {
+        self.lock_games().list().to_vec()
+    }
+
+    /// `games.set`: puts `game` on the list, in place of the one with the same
+    /// program, and answers with it as it now stands there.
+    pub(crate) fn set_game(&self, game: Game) -> Result<Game> {
+        let (set, counts) = self.change_games(|games, _| games.set(game));
+        let game = set?;
+        self.games_changed(counts);
+        Ok(game)
+    }
+
+    /// `games.remove`: takes the game with this program off the list.
+    pub(crate) fn remove_game(&self, exe: &str) -> Result<()> {
+        let (removed, counts) = self.change_games(|games, _| games.remove(exe));
+        removed?;
+        self.games_changed(counts);
+        Ok(())
+    }
+
+    /// Tells every client the new list. `counts` is whether the change is one to
+    /// the game being played and a recording needs other settings for it.
+    fn games_changed(&self, counts: bool) {
+        if counts {
+            self.settings_changed.store(true, Ordering::Release);
+            self.restart_soon();
+        }
+        // Held while the list is read and sent, or of two changes at the same
+        // moment the older list could be the last that clients hear of.
+        let _in_turn = self.lock_published();
+        match serde_json::to_value(self.games()) {
+            Ok(games) => {
+                let data = Map::from_iter([("games".to_string(), games)]);
+                self.clients.broadcast(&Event::new("games_changed", Value::Object(data)));
+            }
+            Err(e) => tracing::error!(error = %e, "could not serialize the games"),
         }
     }
 
@@ -1307,7 +1420,7 @@ impl Daemon {
         }
         // Before the lock, before the merge, before the file: an out-of-range
         // value has cost nothing but the check by the time it is refused.
-        check_ranges(values)?;
+        check_ranges("config.set", values)?;
 
         // Held across the write, deliberately. `config.set` is a
         // read-modify-write of the whole file: two clients setting different
@@ -1507,7 +1620,8 @@ impl Daemon {
         // After the write, like the hotkey rebind below and for the same
         // reason: a live session capturing at a level the user was told had
         // failed to save is exactly what this ordering prevents.
-        self.gains.set(config.system_volume, config.mic_volume);
+        let in_force = self.lock_games().in_force(&config);
+        self.gains.set(in_force.system_volume, in_force.mic_volume);
 
         // After the write, not before: a rebind that beat a failed write would
         // leave the running hotkey and the saved hotkey disagreeing, and
@@ -2012,6 +2126,7 @@ impl Daemon {
             encoder: source_meta.encoder.clone(),
             has_audio: outcome.has_audio,
             favorite: false,
+            game: source_meta.game.clone(),
         };
         // A sidecar that will not write is not a failed export: the `.mp4` is
         // on disk and `library::scan` synthesizes metadata for a bare clip, so
@@ -2129,6 +2244,10 @@ impl Daemon {
 
     fn lock_config(&self) -> MutexGuard<'_, Config> {
         self.config.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_games(&self) -> MutexGuard<'_, Games> {
+        self.games.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn lock_library(&self) -> MutexGuard<'_, Vec<ClipMeta>> {
@@ -2268,6 +2387,7 @@ mod tests {
             encoder: "test".into(),
             has_audio: true,
             favorite: false,
+            game: None,
         }
     }
 
@@ -2623,8 +2743,8 @@ mod tests {
     #[test]
     fn one_loss_is_told_once_and_not_over_an_open_window() {
         let lost = |message: &str| StateReport {
-            state: RecorderState::NotRecording,
             problem: Some(Problem { reason: Reason::Capture, message: message.to_string() }),
+            ..StateReport::of(RecorderState::NotRecording)
         };
         let ready = StateReport::of(RecorderState::Ready);
         let mut published = Published { report: ready.clone(), announced: false };
@@ -2699,6 +2819,7 @@ mod tests {
                 "clip_hotkey_bound",
                 "config_file_exists",
                 "encoder",
+                "game",
                 "monitor_index",
                 "problem",
                 "ring_seconds_total",
@@ -2713,6 +2834,7 @@ mod tests {
         assert_eq!(object.get("armed"), Some(&serde_json::Value::Bool(false)));
         assert_eq!(object.get("state").and_then(|v| v.as_str()), Some("idle"));
         assert_eq!(object.get("problem"), Some(&serde_json::Value::Null));
+        assert_eq!(object.get("game"), Some(&serde_json::Value::Null));
         assert_eq!(object.get("encoder"), Some(&serde_json::Value::Null));
         assert_eq!(object.get("config_file_exists"), Some(&serde_json::Value::Bool(false)));
         // The two hotkey fields are asserted for presence above and for their

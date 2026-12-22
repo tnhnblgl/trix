@@ -10,7 +10,7 @@ use super::super::gallery::{Frame, marks, picture, veil, with_one};
 use super::super::icons::{self, icon};
 use super::super::in_sight::{pressable, showable};
 use super::super::menu::{Menu, under_button};
-use super::super::text_field::TextField;
+use super::super::text_field::{TextField, in_place};
 use super::super::theme::*;
 use super::super::thumbs::Extent;
 use super::Clips;
@@ -98,7 +98,7 @@ impl Clips {
             .children(video);
 
         let name = match self.field_of(&id) {
-            Some(field) => rename_box(field),
+            Some(field) => in_place(field),
             None => div().flex_1().min_w_0().truncate().child(title),
         };
         let name = div()
@@ -220,17 +220,4 @@ pub(super) fn star(size: f32) -> Stateful<Div> {
 /// their line, and the last one would be cut off there.
 pub(super) fn big_title(title: SharedString, lines: usize) -> Div {
     div().flex_1().min_w_0().line_clamp(lines).pb(px(S1)).mb(px(-S1)).child(title)
-}
-
-/// The title while it is being changed. Its letters stay where they were.
-pub(super) fn rename_box(field: &Entity<TextField>) -> Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .mx(px(-6.0))
-        .px(px(6.0))
-        .rounded(px(6.0))
-        .bg(BACKGROUND)
-        .shadow(vec![ring(ACCENT, 1.0)])
-        .child(field.clone())
 }

@@ -16,8 +16,8 @@ use crate::model::keys::OnStepper;
 use crate::model::settings::{Range, Row, number};
 
 impl Settings {
-    fn current(&self, row: &Row, cx: &Context<Self>) -> u32 {
-        number(&self.prefs.read(cx).shown(), row.key)
+    pub(super) fn current(&self, row: &Row, cx: &Context<Self>) -> u32 {
+        number(&self.shown(cx), row.key)
     }
 
     /// Changes it from what it is now. That need not be what was drawn: a second
@@ -51,12 +51,12 @@ impl Settings {
             }
         })
         .detach();
-        self.typing = Some(Typing { row, field });
+        self.typing = Some(Typing { row, range, field });
         cx.notify();
     }
 
     /// `then` is what happens to the number after that.
-    fn finish_typing(
+    pub(super) fn finish_typing(
         &mut self,
         range: Range,
         keep: bool,
@@ -64,12 +64,12 @@ impl Settings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(Typing { row, field }) = self.typing.take() else { return };
+        let Some(Typing { row, field, .. }) = self.typing.take() else { return };
         let field = field.read(cx);
         let typed = range.typed(field.text()).filter(|_| keep);
         // It may have ended because the keyboard is somewhere else already.
         if field.has_keyboard(window) {
-            window.focus(&self.spots[row.key].number, cx);
+            window.focus(&self.spots[row.key].control, cx);
         }
         self.change(row, |value| then(typed.unwrap_or(value)), cx);
         cx.notify();
@@ -118,7 +118,7 @@ impl Settings {
         cx: &mut Context<Self>,
     ) -> Div {
         let id = |part: &str| SharedString::from(format!("{}-{part}", row.key));
-        let focus = &self.spots[row.key].number;
+        let focus = &self.spots[row.key].control;
         let button = |part: &'static str, does, sign, to: u32, step: fn(Range, u32) -> u32| {
             let label = SharedString::from(format!("{name}: {does}"));
             // It rests at the end of the range.

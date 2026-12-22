@@ -7,6 +7,7 @@ use crate::dialogs::Dialogs;
 use crate::keyboard::Keyboard;
 use crate::link::Link;
 use crate::memory::Memory;
+use crate::programs::Programs;
 use crate::updater::Updater;
 use crate::video::Videos;
 
@@ -20,4 +21,5 @@ pub struct World {
     pub dialogs: Dialogs,
     pub keyboard: Keyboard,
     pub updater: Arc<dyn Updater>,
+    pub programs: Arc<dyn Programs>,
 }

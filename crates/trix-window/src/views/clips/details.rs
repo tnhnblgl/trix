@@ -6,9 +6,10 @@ use gpui::{Context, FontWeight, IntoElement, Role, SharedString, div, prelude::*
 use super::super::controls::{Button, leave_keyboard};
 use super::super::gallery::with_one;
 use super::super::icons;
+use super::super::text_field::in_place;
 use super::super::theme::*;
 use super::Clips;
-use super::card::{big_title, rename_box};
+use super::card::big_title;
 use crate::model::library::Clip;
 use crate::model::text;
 
@@ -29,7 +30,7 @@ impl Clips {
             .text_color(FAINT)
             .child(when.to_uppercase());
         let name = match self.field_of(&id) {
-            Some(field) => rename_box(field),
+            Some(field) => in_place(field),
             None => big_title(title.clone(), 3),
         };
         let name = div()
@@ -120,6 +121,7 @@ fn facts(clip: &Clip) -> impl IntoElement + use<> {
     let clip = &clip.meta;
     let sound = if clip.has_audio { "Included" } else { "None" };
     let facts = [
+        ("Game", clip.game.clone()),
         ("Length", (clip.duration_ms > 0).then(|| text::duration(clip.duration_ms))),
         ("Video", text::video(clip)),
         ("Size", Some(text::size(clip.bytes))),

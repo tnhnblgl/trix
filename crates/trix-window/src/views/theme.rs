@@ -53,6 +53,9 @@ pub const ACCENT: Color = Color::solid(0x3D8BFF);
 pub const ACCENT_HOVER: Color = Color::solid(0x5C9DFF);
 pub const ON_ACCENT: Color = Color::solid(0x06122B);
 
+/// In place of the accent where something only follows what is set elsewhere.
+pub const FOLLOWS: Color = Color::solid(0x4A5262);
+
 /// Trix is recording. Nothing else has this colour.
 pub const LIVE: Color = Color::solid(0x0AE7FB);
 pub const LIVE_TEXT: Color = Color::solid(0x9FF6FF);

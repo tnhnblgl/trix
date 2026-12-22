@@ -205,7 +205,7 @@ impl Clips {
         };
         let (previous, next) = (step(false), step(true));
         leave_keyboard(pager::head(), &self.page_focus)
-            .child(pager::back(&NAMES, back))
+            .child(pager::back(NAMES.list, NAMES.back, back))
             .child(div().flex_1())
             .child(pager::position(&NAMES, place, count))
             .child(previous)

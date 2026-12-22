@@ -13,6 +13,7 @@ mod memory;
 pub mod model;
 mod opening;
 mod pointer;
+mod programs;
 #[cfg(test)]
 mod stand_in;
 mod updater;
@@ -84,6 +85,7 @@ pub fn run(
                 memory: Memory::of_windows(),
                 dialogs: dialogs::of_windows(),
                 keyboard: keyboard::of_windows(),
+                programs: Arc::new(programs::OfWindows),
             };
             cx.new(|cx| Shell::new(world, told, window, cx))
         });

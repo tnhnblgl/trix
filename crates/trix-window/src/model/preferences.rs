@@ -5,12 +5,14 @@
 //! last one to arrive need not be the last one that was made. Whatever the
 //! recorder refuses goes back to what it was, and says why.
 //!
-//! Beside the settings themselves this holds what choosing one takes: the
-//! screens, the microphones, and whether Windows gave Trix its hotkeys.
+//! The games with settings of their own are changed in the same way. Beside all
+//! that this holds what choosing a setting takes: the screens, the microphones,
+//! and whether Windows gave Trix its hotkeys.
 
 use serde_json::{Map, Value};
-use trix_proto::Event;
+use trix_proto::{Event, Game};
 
+use super::games;
 use super::library::Answer;
 use super::settings::{self, Config, Control, Microphone, Monitor, Row};
 use super::toasts::Toast;
@@ -25,7 +27,12 @@ pub enum Ask {
     Status,
     Monitors,
     Microphones,
+    Games,
     Set(Config),
+    /// Puts it on the list, or in the place of the one with the same program.
+    SetGame(Game),
+    /// By the file name of its program.
+    RemoveGame(String),
     TestSound,
 }
 
@@ -37,8 +44,26 @@ impl Ask {
             Self::Status => ("status", Map::new()),
             Self::Monitors => ("monitors.list", Map::new()),
             Self::Microphones => ("audio.inputs", Map::new()),
+            Self::Games => ("games.list", Map::new()),
             Self::TestSound => ("sound.test", Map::new()),
             Self::Set(values) => ("config.set", saving(values.clone())),
+            Self::SetGame(game) => {
+                let game = serde_json::to_value(game).unwrap_or_default();
+                ("games.set", Map::from_iter([("game".to_string(), game)]))
+            }
+            Self::RemoveGame(exe) => {
+                ("games.remove", Map::from_iter([("exe".to_string(), exe.as_str().into())]))
+            }
+        }
+    }
+
+    /// Whether nobody will miss `before` once this has been done.
+    fn makes_up_for(&self, before: &Self) -> bool {
+        match (self, before) {
+            (Self::Set(new), Self::Set(old)) => new.keys().eq(old.keys()),
+            (Self::SetGame(new), Self::SetGame(old)) => new.is(&old.exe),
+            (Self::RemoveGame(exe), Self::SetGame(game)) => game.is(exe),
+            _ => false,
         }
     }
 }
@@ -71,10 +96,12 @@ pub struct Preferences {
     connected: bool,
     /// What the recorder holds, as far as it has said so.
     config: Config,
-    /// It is being saved.
-    sending: Option<Config>,
-    /// To be saved after that, oldest first.
-    waiting: Vec<Config>,
+    /// The games it has on its list. `None` until it has said so.
+    games: Option<Vec<Game>>,
+    /// The change that is being saved.
+    sending: Option<Ask>,
+    /// Those to be saved after that, oldest first.
+    waiting: Vec<Ask>,
     monitors: Vec<Monitor>,
     microphones: Vec<Microphone>,
     listing: Listing,
@@ -97,10 +124,48 @@ impl Preferences {
     /// on its way.
     pub fn shown(&self) -> Config {
         let mut shown = self.config.clone();
-        for change in self.sending.iter().chain(&self.waiting) {
+        for change in self.changes() {
             shown.extend(change.clone());
         }
         shown
+    }
+
+    /// What is on its way, oldest first.
+    fn on_its_way(&self) -> impl Iterator<Item = &Ask> {
+        self.sending.iter().chain(&self.waiting)
+    }
+
+    /// The settings among that.
+    fn changes(&self) -> impl Iterator<Item = &Config> {
+        self.on_its_way().filter_map(|ask| match ask {
+            Ask::Set(change) => Some(change),
+            _ => None,
+        })
+    }
+
+    /// Whether a game can be put on the list. One that nobody knows yet may have
+    /// that game on it, with settings that would be gone then.
+    pub fn takes_games(&self) -> bool {
+        self.usable() && self.games.is_some()
+    }
+
+    /// The games on the list as the user means it to be, with everything that is
+    /// still on its way.
+    pub fn games(&self) -> Vec<Game> {
+        let mut games = self.games.clone().unwrap_or_default();
+        for change in self.on_its_way() {
+            match change {
+                Ask::SetGame(game) => put(&mut games, game.clone()),
+                Ask::RemoveGame(exe) => games.retain(|game| !game.is(exe)),
+                _ => {}
+            }
+        }
+        games
+    }
+
+    /// The game with this program, if it is on the list.
+    pub fn game(&self, exe: &str) -> Option<Game> {
+        self.games().into_iter().find(|game| game.is(exe))
     }
 
     /// [`settings::hotkey_problem`] of this row. While its combination is on its
@@ -109,7 +174,7 @@ impl Preferences {
         let Control::Hotkey(hotkey) = row.control else { return None };
         let on_its_way =
             |change: &Config| change.contains_key(row.key) || change.contains_key("hotkey_mode");
-        if self.sending.iter().chain(&self.waiting).any(on_its_way) {
+        if self.changes().any(on_its_way) {
             return None;
         }
         let bound = self.status.get(hotkey.bound).and_then(Value::as_bool);
@@ -134,7 +199,7 @@ impl Preferences {
     pub fn connected(&mut self, status: &Value) -> Vec<Order> {
         self.connected = true;
         self.know(status);
-        vec![Order::Ask(Ask::Config)]
+        vec![Order::Ask(Ask::Config), Order::Ask(Ask::Games)]
     }
 
     /// What was on its way may have arrived or not. The next connection tells.
@@ -180,8 +245,45 @@ impl Preferences {
             change.insert("auto_arm".to_string(), Value::Bool(true));
         }
         change.insert(key.to_string(), value);
-        // Nobody will miss what they have changed again already.
-        self.waiting.retain(|waiting| !waiting.keys().eq(change.keys()));
+        self.save(Ask::Set(change))
+    }
+
+    /// Puts a game on the list, or changes the one with the same program.
+    pub fn set_game(&mut self, game: Game) -> Vec<Order> {
+        if !self.takes_games() || self.game(&game.exe).as_ref() == Some(&game) {
+            return Vec::new();
+        }
+        self.save(Ask::SetGame(game))
+    }
+
+    /// Gives a game on the list a setting of its own. Without a value it follows
+    /// the usual one again.
+    pub fn set_of_game(&mut self, exe: &str, key: &str, value: Option<Value>) -> Vec<Order> {
+        let Some(mut game) = self.game(exe) else { return Vec::new() };
+        match value {
+            Some(value) => game.settings.insert(key.to_string(), value),
+            None => game.settings.remove(key),
+        };
+        self.set_game(game)
+    }
+
+    /// Its clips are named after it. Nothing happens if that is no name.
+    pub fn rename_game(&mut self, exe: &str, typed: &str) -> Vec<Order> {
+        match (self.game(exe), games::name(typed)) {
+            (Some(game), Some(name)) => self.set_game(Game { name, ..game }),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn remove_game(&mut self, exe: &str) -> Vec<Order> {
+        if !self.takes_games() || self.game(exe).is_none() {
+            return Vec::new();
+        }
+        self.save(Ask::RemoveGame(exe.to_string()))
+    }
+
+    fn save(&mut self, change: Ask) -> Vec<Order> {
+        self.waiting.retain(|waiting| !change.makes_up_for(waiting));
         self.waiting.push(change);
         self.send()
     }
@@ -192,7 +294,7 @@ impl Preferences {
         }
         let change = self.waiting.remove(0);
         self.sending = Some(change.clone());
-        vec![Order::Ask(Ask::Set(change))]
+        vec![Order::Ask(change)]
     }
 
     pub fn event(&mut self, event: &Event) -> Vec<Order> {
@@ -201,6 +303,10 @@ impl Preferences {
             // every other client.
             "config_changed" => {
                 self.take(&event.data);
+                Vec::new()
+            }
+            "games_changed" => {
+                self.take_games(event.data.clone());
                 Vec::new()
             }
             "restarted" => vec![Order::Say(Toast::info(APPLIED))],
@@ -242,16 +348,15 @@ impl Preferences {
                 self.listing = Listing::Done;
             }
             (Ask::Microphones, Err(why)) => self.listing = Listing::Failed(why),
-            (Ask::TestSound, Ok(_)) => {}
-            (Ask::Set(_), answer) => {
+            (Ask::Games, Ok(found)) => self.take_games(found),
+            // Only one that is older than this window has no such list, and it is
+            // about to be replaced.
+            (Ask::Games, Err(_)) | (Ask::TestSound, Ok(_)) => {}
+            (Ask::Set(_) | Ask::SetGame(_) | Ask::RemoveGame(_), answer) => {
                 self.sending = None;
                 let refusal = match answer {
                     Ok(answer) => {
-                        // What it holds now, which need not be what it was asked
-                        // for.
-                        if let Some(accepted) = answer.get("accepted") {
-                            self.take(accepted);
-                        }
+                        self.saved(ask, answer);
                         None
                     }
                     Err(why) => Some(Order::Say(Toast::problem(why))),
@@ -265,6 +370,36 @@ impl Preferences {
         Vec::new()
     }
 
+    /// What the recorder holds after a change, which need not be what it was asked
+    /// for.
+    fn saved(&mut self, change: &Ask, mut answer: Value) {
+        match change {
+            Ask::Set(_) => {
+                if let Some(accepted) = answer.get_mut("accepted") {
+                    let accepted = accepted.take();
+                    self.take(&accepted);
+                }
+            }
+            Ask::SetGame(_) => {
+                if let (Some(games), Ok(game)) = (&mut self.games, serde_json::from_value(answer)) {
+                    put(games, game);
+                }
+            }
+            Ask::RemoveGame(exe) => {
+                if let Some(games) = &mut self.games {
+                    games.retain(|game| !game.is(exe));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn take_games(&mut self, said: Value) {
+        if let Some(games) = listed(said, "games") {
+            self.games = Some(games);
+        }
+    }
+
     fn take(&mut self, values: &Value) {
         if let Value::Object(values) = values {
             self.config.extend(values.clone());
@@ -275,6 +410,15 @@ impl Preferences {
         if let Value::Object(status) = status {
             self.status = status.clone();
         }
+    }
+}
+
+/// Where the recorder puts it: in the place of the one with the same program, or
+/// at the end.
+fn put(games: &mut Vec<Game>, game: Game) {
+    match games.iter_mut().find(|known| known.is(&game.exe)) {
+        Some(known) => *known = game,
+        None => games.push(game),
     }
 }
 
@@ -329,8 +473,10 @@ mod tests {
 
     fn ready() -> Preferences {
         let mut settings = Preferences::default();
-        assert_eq!(settings.connected(&json!({ "state": "ready" })), [Order::Ask(Ask::Config)]);
+        let asked = settings.connected(&json!({ "state": "ready" }));
+        assert_eq!(asked, [Order::Ask(Ask::Config), Order::Ask(Ask::Games)]);
         settings.answered(&Ask::Config, Some(Ok(Value::Object(sample()))));
+        settings.answered(&Ask::Games, Some(Ok(json!({ "games": [] }))));
         settings
     }
 
@@ -538,13 +684,154 @@ mod tests {
         }
         assert_eq!(settings.test_sound(), [Order::Ask(Ask::TestSound)]);
         // Whatever it is, it does not bring the window down.
-        for answer in
-            [json!(null), json!([]), json!({ "monitors": 3 }), json!({ "monitors": [{}] })]
-        {
-            for ask in [Ask::Config, Ask::Status, Ask::Monitors, Ask::Microphones] {
+        for answer in [
+            json!(null),
+            json!([]),
+            json!({ "monitors": 3 }),
+            json!({ "monitors": [{}] }),
+            json!({ "games": "all" }),
+            json!({ "games": [{ "exe": 1 }] }),
+        ] {
+            for ask in [
+                Ask::Config,
+                Ask::Status,
+                Ask::Monitors,
+                Ask::Microphones,
+                Ask::Games,
+                Ask::SetGame(game("cs2.exe", json!({}))),
+                Ask::RemoveGame("cs2.exe".into()),
+            ] {
                 settings.answered(&ask, Some(Ok(answer.clone())));
             }
+            settings.event(&Event::new("games_changed", answer));
         }
-        assert!(settings.usable());
+        assert!(settings.usable() && settings.games().is_empty());
+    }
+
+    // The games.
+
+    fn game(exe: &str, settings: Value) -> Game {
+        let (exe, name) = (exe.to_string(), format!("The game {exe}"));
+        Game { exe, name, path: String::new(), settings: change(settings) }
+    }
+
+    /// The names of the games, and what they have of their own.
+    fn games(settings: &Preferences) -> Vec<(String, Value)> {
+        let games = settings.games().into_iter();
+        games.map(|game| (game.exe, Value::Object(game.settings))).collect()
+    }
+
+    /// What it is asked to save next, as it goes over the pipe.
+    fn sent(orders: &[Order]) -> Vec<(&'static str, Value)> {
+        let asked = orders.iter().filter_map(|order| match order {
+            Order::Ask(ask) => Some(ask.request()),
+            Order::Say(_) => None,
+        });
+        asked.map(|(command, arguments)| (command, Value::Object(arguments))).collect()
+    }
+
+    #[test]
+    fn a_game_is_on_the_list_at_once() {
+        let mut settings = ready();
+        let orders = settings.set_game(game("cs2.exe", json!({})));
+        let wire =
+            json!({ "game": { "exe": "cs2.exe", "name": "The game cs2.exe", "settings": {} } });
+        assert_eq!(sent(&orders), [("games.set", wire)]);
+        assert_eq!(games(&settings), [("cs2.exe".to_string(), json!({}))]);
+
+        // The recorder has the last word.
+        let kept = json!({ "exe": "cs2.exe", "name": "CS", "settings": { "fps": 30 } });
+        let ask = Ask::SetGame(game("cs2.exe", json!({})));
+        assert_eq!(settings.answered(&ask, Some(Ok(kept))), []);
+        assert_eq!(settings.game("CS2.EXE").map(|game| game.name), Some("CS".to_string()));
+        assert_eq!(games(&settings), [("cs2.exe".to_string(), json!({ "fps": 30 }))]);
+
+        let orders = settings.remove_game("cs2.exe");
+        assert_eq!(sent(&orders), [("games.remove", json!({ "exe": "cs2.exe" }))]);
+        assert!(settings.games().is_empty());
+        let ask = Ask::RemoveGame("cs2.exe".into());
+        assert_eq!(settings.answered(&ask, Some(Ok(json!({ "exe": "cs2.exe" })))), []);
+        assert!(settings.games().is_empty());
+        assert_eq!(settings.remove_game("cs2.exe"), [], "there is none");
+    }
+
+    #[test]
+    fn a_game_has_settings_of_its_own_and_follows_again() {
+        let mut settings = ready();
+        settings
+            .event(&Event::new("games_changed", json!({ "games": [game("a.exe", json!({}))] })));
+        let orders = settings.set_of_game("a.exe", "fps", Some(json!(120)));
+        assert_eq!(sent(&orders)[0].1["game"]["settings"], json!({ "fps": 120 }));
+        assert_eq!(number(&settings.shown(), "fps"), 60, "the usual one is what it was");
+        assert_eq!(settings.set_of_game("a.exe", "fps", Some(json!(120))), [], "it is so already");
+
+        // While that is on its way, the rest waits. Only the last of it counts.
+        assert_eq!(settings.set_of_game("a.exe", "mic_volume", Some(json!(110))), []);
+        assert_eq!(settings.set("fps", 30), []);
+        assert_eq!(settings.set_of_game("a.exe", "mic_volume", Some(json!(140))), []);
+        assert_eq!(settings.set_of_game("a.exe", "fps", None), []);
+        assert_eq!(games(&settings), [("a.exe".to_string(), json!({ "mic_volume": 140 }))]);
+        let answer = json!(game("a.exe", json!({ "fps": 120 })));
+        let next = settings
+            .answered(&Ask::SetGame(game("a.exe", json!({ "fps": 120 }))), Some(Ok(answer)));
+        assert_eq!(asks(&next), [change(json!({ "fps": 30 }))]);
+        assert_eq!(games(&settings), [("a.exe".to_string(), json!({ "mic_volume": 140 }))]);
+        let next = accept(&mut settings, json!({ "fps": 30 }));
+        assert_eq!(sent(&next)[0].1["game"]["settings"], json!({ "mic_volume": 140 }));
+        assert_eq!(settings.set_of_game("b.exe", "fps", Some(json!(1))), [], "nobody knows it");
+    }
+
+    #[test]
+    fn a_game_can_be_called_something_else() {
+        let mut settings = ready();
+        let known = json!({ "games": [game("a.exe", json!({ "fps": 30 }))] });
+        settings.event(&Event::new("games_changed", known));
+        for no_name in ["", "  ", "The game a.exe"] {
+            assert_eq!(settings.rename_game("a.exe", no_name), [], "{no_name:?}");
+        }
+        let orders = settings.rename_game("a.exe", " Ağır Çekim ");
+        let wire = json!({ "exe": "a.exe", "name": "Ağır Çekim", "settings": { "fps": 30 } });
+        assert_eq!(sent(&orders), [("games.set", json!({ "game": wire }))]);
+        assert_eq!(settings.rename_game("b.exe", "B"), []);
+    }
+
+    #[test]
+    fn a_game_that_is_refused_goes_back() {
+        let mut settings = ready();
+        settings.set_game(game("a.exe", json!({})));
+        settings.set_game(game("b.exe", json!({})));
+        let why = "the games could not be saved: access denied".to_string();
+        let ask = Ask::SetGame(game("a.exe", json!({})));
+        let orders = settings.answered(&ask, Some(Err(why.clone())));
+        assert_eq!(orders[0], Order::Say(Toast::problem(why)));
+        assert_eq!(sent(&orders)[0].1["game"]["exe"], "b.exe");
+        assert_eq!(games(&settings), [("b.exe".to_string(), json!({}))]);
+
+        // Whoever takes it off again has nothing to save first.
+        settings.set_of_game("b.exe", "fps", Some(json!(30)));
+        settings.remove_game("b.exe");
+        let answer = json!(game("b.exe", json!({})));
+        let ask = Ask::SetGame(game("b.exe", json!({})));
+        let next = settings.answered(&ask, Some(Ok(answer)));
+        assert_eq!(sent(&next), [("games.remove", json!({ "exe": "b.exe" }))]);
+    }
+
+    /// It may hold that very game, with settings that would be lost.
+    #[test]
+    fn nothing_is_put_on_a_list_nobody_knows() {
+        let mut settings = Preferences::default();
+        settings.connected(&json!({}));
+        settings.answered(&Ask::Config, Some(Ok(Value::Object(sample()))));
+        assert!(settings.usable() && !settings.takes_games());
+        assert_eq!(settings.set_game(game("a.exe", json!({}))), []);
+        // An old recorder that is about to be replaced is no reason to complain.
+        assert_eq!(settings.answered(&Ask::Games, Some(Err("unknown command".into()))), []);
+        assert!(!settings.takes_games());
+        let known = json!({ "games": [game("a.exe", json!({ "fps": 30 }))] });
+        settings.answered(&Ask::Games, Some(Ok(known)));
+        assert!(settings.takes_games());
+        settings.disconnected();
+        assert!(!settings.takes_games());
+        assert_eq!(settings.games().len(), 1, "it is still what is known");
     }
 }

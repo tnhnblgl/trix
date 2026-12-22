@@ -12,6 +12,8 @@ pub mod clients;
 pub mod com;
 pub mod dispatch;
 pub mod folder;
+mod foreground;
+mod games;
 pub mod hook;
 pub mod pipe;
 pub mod presence;

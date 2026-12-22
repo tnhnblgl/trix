@@ -267,6 +267,7 @@ fn adopt(dir: &Path, id: &str) -> ClipMeta {
         encoder: String::new(),
         has_audio: false,
         favorite: false,
+        game: None,
     }
 }
 
@@ -631,6 +632,7 @@ mod tests {
             encoder: "test".into(),
             has_audio: true,
             favorite: false,
+            game: None,
         }
     }
 }

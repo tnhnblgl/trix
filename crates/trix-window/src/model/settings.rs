@@ -16,20 +16,30 @@ pub enum Section {
     Capture,
     Audio,
     Quality,
+    /// Those that are recorded in their own way. It has none of the [`ROWS`].
+    Games,
     Clips,
     Trix,
     Updates,
 }
 
 impl Section {
-    pub const ALL: [Self; 6] =
-        [Self::Capture, Self::Audio, Self::Quality, Self::Clips, Self::Trix, Self::Updates];
+    pub const ALL: [Self; 7] = [
+        Self::Capture,
+        Self::Audio,
+        Self::Quality,
+        Self::Games,
+        Self::Clips,
+        Self::Trix,
+        Self::Updates,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Capture => "Capture",
             Self::Audio => "Audio",
             Self::Quality => "Quality",
+            Self::Games => "Games",
             Self::Clips => "Clips",
             Self::Trix => "Trix",
             Self::Updates => "Updates",
@@ -575,6 +585,7 @@ mod tests {
         );
         assert_eq!(keys(Section::Audio), ["system_volume", "mic_volume", "mic_device"]);
         assert_eq!(keys(Section::Quality), ["bitrate_kbps", "max_bitrate_kbps", "rate_control"]);
+        assert!(keys(Section::Games).is_empty(), "there the games are");
         assert_eq!(keys(Section::Clips), ["clip_dir", "max_library_gb"]);
         assert_eq!(
             keys(Section::Trix),

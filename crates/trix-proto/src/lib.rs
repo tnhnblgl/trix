@@ -9,10 +9,12 @@
 //! See `docs/superpowers/specs/2026-07-26-trix-desktop-ui-design.md` §4.
 
 pub mod command;
+pub mod game;
 pub mod message;
 pub mod state;
 
 pub use command::{Command, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT};
+pub use game::{GAME_SETTINGS, Game, same_program};
 pub use message::{
     ClipMeta, Event, MAX_LINE_BYTES, RESERVED_ID, Request, Response, ShotMeta, decode_request,
     encode_line,

@@ -3,17 +3,17 @@
 use std::path::Path;
 
 use gpui::{
-    AccessibleAction, AnyElement, App, ClickEvent, Context, Div, FontWeight, KeyDownEvent, Role,
-    Stateful, Window, canvas, div, prelude::*, px,
+    AccessibleAction, AnyElement, App, ClickEvent, Context, Div, ElementId, FontWeight,
+    KeyDownEvent, Role, SharedString, Stateful, Window, canvas, div, prelude::*, px,
 };
 
 use super::super::choices::{HEIGHT, list_button, path_box, segments, switch};
 use super::super::controls::{Button, key_of};
 use super::super::icons::{self, icon};
 use super::super::prefs::Prefs;
-use super::super::slider::{Slide, set_to, slider};
+use super::super::slider::{FOLLOWING, SET, Slide, set_to, slider};
 use super::super::theme::*;
-use super::{DIAGNOSTICS, Settings, Test};
+use super::{DIAGNOSTICS, Settings, Spot, Test};
 use crate::model::keys::OnSlider;
 use crate::model::settings::{
     Choice, Config, Control, Hotkey, LEVEL, Options, Row, is_on, memory, number, rests, words,
@@ -35,22 +35,7 @@ impl Settings {
         let known = !config.is_empty();
         let control = known.then(|| self.control(row, config, rest, window, cx));
         let problem = self.prefs.read(cx).hotkey_problem(row);
-        let problem = problem.or_else(|| self.trouble_with(row, cx));
-        self.frame(row.key, row.name, row.help, problem, control.unwrap_or_default())
-    }
-
-    /// What all rows have in common.
-    fn frame(
-        &self,
-        key: &'static str,
-        name: &'static str,
-        help: &'static str,
-        problem: Option<String>,
-        control: Vec<AnyElement>,
-    ) -> Stateful<Div> {
-        let spot = &self.spots[key];
-        let bounds = spot.bounds.clone();
-        let problem = problem.map(|problem| {
+        let problem = problem.or_else(|| self.trouble_with(row, cx)).map(|problem| {
             div()
                 .id("problem")
                 .role(Role::Status)
@@ -63,37 +48,22 @@ impl Settings {
                 .child(div().pt(px(1.0)).child(icon(icons::ALERT, 14.0, WARNING)))
                 .child(div().flex_1().min_w_0().child(problem))
         });
-        let words = div()
-            .flex_1()
-            .min_w_0()
-            .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(name))
-            .child(div().mt(px(2.0)).text_size(px(12.5)).text_color(FAINT).child(help))
-            .children(problem);
-        let control = div()
-            .flex_none()
-            .w(px(COLUMN))
-            .flex()
-            .flex_col()
-            .items_end()
-            .gap(px(6.0))
-            .children(control);
-        // Where it is has to be known when Tab comes to it.
-        let place = canvas(move |now, _, _| bounds.set(now), |_, _, _, _| ());
-        div()
-            .id((key, 0usize))
-            .debug_selector(|| format!("row {key}"))
-            .track_focus(&spot.focus)
-            .relative()
+        let words = about(row.name, row.help).children(problem);
+        self.frame(row.key, words, column(control.unwrap_or_default()))
+    }
+
+    /// What it is about on the left, and what it is changed with at the other end.
+    pub(super) fn frame(&self, key: &'static str, words: Div, control: Div) -> Stateful<Div> {
+        placed(key, &self.spots[key])
             .flex()
             .items_start()
             .gap(px(32.0))
             .py(px(14.0))
-            .child(place.absolute().top_0().left_0().size_full())
             .child(words)
             .child(control)
     }
 
-    fn control(
+    pub(super) fn control(
         &mut self,
         row: &'static Row,
         config: &Config,
@@ -119,7 +89,7 @@ impl Settings {
                 shown
             }
             Control::Level => vec![self.level(row, value, rest, cx).into_any_element()],
-            Control::Segments(choices) => self.side_by_side(row, choices, config, rest),
+            Control::Segments(choices) => self.side_by_side(row, choices, config, rest, cx),
             Control::List(choices) => {
                 let options = Options::fixed(choices, words(config, key));
                 vec![self.list(row, options, rest, cx).into_any_element()]
@@ -193,16 +163,20 @@ impl Settings {
         choices: &'static [Choice],
         config: &Config,
         rest: bool,
+        cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let options = Options::fixed(choices, words(config, row.key));
-        let choose = on_prefs(self, move |prefs, at: usize, _, cx| {
+        let settings = cx.weak_entity();
+        let choose = move |at: usize, _: &mut Window, cx: &mut App| {
             if let Some(choice) = choices.get(at) {
-                prefs.set(row.key, choice.value, cx);
+                let _ = settings.update(cx, |settings, cx| settings.set(row.key, choice.value, cx));
             }
-        });
+        };
         let group = segments(row.key, row.name, &options, rest, choose);
         let chosen = options.chosen.and_then(|at| choices.get(at));
-        let note = chosen.and_then(|choice| choice.note).map(|text| note(text.to_string()));
+        // What a setting does is not explained once more on the page of a game.
+        let explains = chosen.filter(|_| self.games.open().is_none());
+        let note = explains.and_then(|choice| choice.note).map(|text| note(text.to_string()));
         let shown = [group.into_any_element()].into_iter();
         shown.chain(note.map(|note| note.into_any_element())).collect()
     }
@@ -239,7 +213,9 @@ impl Settings {
             let to = LEVEL.clamp(to.round() as u32);
             let _ = settings.update(cx, |settings, cx| settings.set(row.key, to, cx));
         };
-        let slider = slider(row.key, row.name, LEVEL.part(value), &self.spots[row.key].grip, slide)
+        let paint = if sliding.is_none() && self.follows(row, cx) { FOLLOWING } else { SET };
+        let grip = &self.spots[row.key].grip;
+        let slider = slider(row.key, row.name, LEVEL.part(value), paint, grip, slide)
             .aria_numeric_value(value.into())
             .aria_min_numeric_value(LEVEL.least.into())
             .aria_max_numeric_value(LEVEL.most.into())
@@ -248,7 +224,7 @@ impl Settings {
             .on_key_down(cx.listener(move |settings, event: &KeyDownEvent, _, cx| {
                 if let Some(key) = OnSlider::of(key_of(event)) {
                     cx.stop_propagation();
-                    let now = number(&settings.prefs.read(cx).shown(), row.key);
+                    let now = settings.current(row, cx);
                     settings.set(row.key, key.apply(now, LEVEL), cx);
                 }
             }))
@@ -333,15 +309,40 @@ impl Settings {
             .named("Copy diagnostic info")
             .icon(if copied { icons::CHECK } else { icons::COPY })
             .on_click(cx.listener(|settings, _, _, cx| settings.copy_diagnostics(cx)));
-        self.frame(
-            DIAGNOSTICS,
+        let words = about(
             "Diagnostic info",
             "Your screens, your graphics cards and how Trix is set up, for a bug report. No \
              folder and no name is in it. It goes to your clipboard and nowhere else.",
-            None,
-            vec![button.into_any_element()],
-        )
+        );
+        self.frame(DIAGNOSTICS, words, column(vec![button.into_any_element()]))
     }
+}
+
+/// The beginning of every row. Where it is has to be known when Tab comes to it.
+pub(super) fn placed(name: &str, spot: &Spot) -> Stateful<Div> {
+    let name = SharedString::from(format!("row {name}"));
+    let bounds = spot.bounds.clone();
+    let place = canvas(move |now, _, _| bounds.set(now), |_, _, _, _| ());
+    div()
+        .id(name.clone())
+        .debug_selector(|| name.to_string())
+        .track_focus(&spot.focus)
+        .relative()
+        .child(place.absolute().top_0().left_0().size_full())
+}
+
+/// The name of a row, and what there is to know about it.
+pub(super) fn about(name: &'static str, help: impl Into<SharedString>) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(name))
+        .child(div().mt(px(2.0)).text_size(px(12.5)).text_color(FAINT).child(help.into()))
+}
+
+pub(super) fn column(control: Vec<AnyElement>) -> Div {
+    let column = div().flex_none().w(px(COLUMN)).flex().flex_col().items_end();
+    column.gap(px(6.0)).children(control)
 }
 
 /// Does something to the settings with whatever a control says.
@@ -370,7 +371,7 @@ pub(super) fn note(text: String) -> Div {
 }
 
 pub(super) fn small(
-    id: &'static str,
+    id: impl Into<ElementId>,
     label: &'static str,
     rests: bool,
     press: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,

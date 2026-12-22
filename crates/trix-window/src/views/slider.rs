@@ -36,6 +36,14 @@ pub enum Slide {
     Done,
 }
 
+/// The colours of the part that is full, and of the knob.
+#[derive(Debug, Clone, Copy)]
+pub struct Paint(pub Color, pub Color);
+
+pub const SET: Paint = Paint(ACCENT, WHITE);
+/// For one that shows what is set elsewhere, and is not set itself.
+pub const FOLLOWING: Paint = Paint(FOLLOWS, DIM);
+
 /// `part` is where the knob stands, from 0 to 1, and `on_slide` hears what becomes
 /// of it. Keys are left to whoever shows it, because a step is something else
 /// everywhere, and so is what a screen reader says.
@@ -43,6 +51,7 @@ pub fn slider(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     part: f32,
+    colors: Paint,
     grip: &Grip,
     on_slide: impl Fn(Slide, &mut App) + 'static,
 ) -> Stateful<Div> {
@@ -50,7 +59,7 @@ pub fn slider(
     let line = canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |bounds, hitbox, window, _| {
-            paint(bounds, part.clamp(0.0, 1.0), window);
+            paint(bounds, part.clamp(0.0, 1.0), colors, window);
             listen(bounds, hitbox, held, on_slide, window);
         },
     );
@@ -79,7 +88,7 @@ fn way(bounds: Bounds<Pixels>) -> (Pixels, Pixels) {
     (bounds.left() + px(KNOB / 2.0), (bounds.size.width - px(KNOB)).max(px(1.0)))
 }
 
-fn paint(bounds: Bounds<Pixels>, part: f32, window: &mut Window) {
+fn paint(bounds: Bounds<Pixels>, part: f32, Paint(full, knob): Paint, window: &mut Window) {
     let ((start, way), middle) = (way(bounds), bounds.center().y);
     let mut line = |from: Pixels, width: Pixels, height: f32, color: Color| {
         let origin = point(from, middle - px(height / 2.0));
@@ -87,8 +96,8 @@ fn paint(bounds: Bounds<Pixels>, part: f32, window: &mut Window) {
         window.paint_quad(quad.corner_radii(px(height / 2.0)));
     };
     line(start, way, THIN, WHITE.at(0x2E));
-    line(start, way * part, THIN, ACCENT);
-    line(start + way * part - px(KNOB / 2.0), px(KNOB), KNOB, WHITE);
+    line(start, way * part, THIN, full);
+    line(start + way * part - px(KNOB / 2.0), px(KNOB), KNOB, knob);
 }
 
 fn listen(

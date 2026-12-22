@@ -343,13 +343,15 @@ Then per-game settings and uploads, each with its own spec. The Tauri UI, its No
 - The version: `2.0.0-dev` becomes `2.0.0` in `Cargo.toml`. Delete `trix-ui` in the same commit (§12), and the `daemon-smoke`, `protocol-smoke` and `arm-cycle-leak` gates get `Trix.exe --background` instead of `trix-daemon.exe`.
 - `scripts/window-gates.ps1`: everything that needs the screen. Then once more the update from 1.6.1, by hand and through GitHub, from a temporary repository (§9).
 - A trial of the workflow on the branch before that: with `-dev` in the version it does everything but draft the release.
-- `docs/ship/README.txt` is written for 2.0 (2026-12-22). Its "about a quarter of the memory" holds: 68–98 MB against 372–388 MB (§10). Add per-game settings and uploads.
+- `docs/ship/README.txt` is written for 2.0 (2026-12-22). Its "about a quarter of the memory" holds: 68–98 MB against 372–388 MB (§10). Per-game settings are in it; add uploads.
 - Decide about code signing before 2.0. Not part of this design; it is the user's decision and may cost money.
 - README: no more "run `trix-ui.exe`", new size (13.5 MB for the one program, 6.1 MB as a zip; the three of 1.6.1 are 8.7 MB), new measurements (§10), and the numbers of lines and crates once `trix-ui` is gone.
 - Both zips, `SHA256SUMS.txt` covering both, version info and icon in the exe.
 - The new logo everywhere the old one is: exe icon, title bar, README, and the Discord application that the profile card takes its picture from (the user uploads it there).
 
-## 14. Later: per-game settings — outline approved, own spec
+## 14. Per-game settings — own spec, built
+
+Design, approved on 2026-12-22: `2026-12-22-trix-per-game-settings-design.md`. It departs from this outline in one point: the program in front is looked up once a second instead of being told by a hook. The outline:
 
 - Settings → Games. Add a game from the running programs or by choosing its file. Match by exe name; keep a display name and icon.
 - Per game, each "Default" or a value: replay seconds, quality (bitrate, peak, rate control), frame rate, microphone level, PC sound level, capture method. The RAM estimate shows there too.

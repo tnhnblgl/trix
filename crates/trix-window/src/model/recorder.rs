@@ -366,6 +366,7 @@ impl Recorder {
                     Err(message) => StateReport {
                         state: RecorderState::NotRecording,
                         problem: Some(Problem { reason: Reason::Capture, message }),
+                        game: None,
                     },
                 };
                 self.answered(state);
@@ -480,13 +481,13 @@ impl Recorder {
 
     pub fn pill(&self, now: Instant) -> Pill {
         if self.replacing {
-            return Pill { label: "Updating…", tone: Tone::Quiet, click: None };
+            return Pill::quiet("Updating…");
         }
         if self.starting() && now < self.waiting + GRACE {
-            return Pill { label: "Starting…", tone: Tone::Quiet, click: None };
+            return Pill::quiet("Starting…");
         }
         if self.request == Some(Request::Disarm) {
-            return Pill { label: "Pausing…", tone: Tone::Quiet, click: None };
+            return Pill::quiet("Pausing…");
         }
         let state = if self.starting() || self.stopped.is_some() {
             RecorderState::NotRecording
@@ -499,6 +500,10 @@ impl Recorder {
             RecorderState::Idle | RecorderState::NotRecording => {
                 ("Not recording", Tone::Warning, "Try again")
             }
+        };
+        let label = match &self.report.game {
+            Some(game) if state == RecorderState::Ready => format!("{label} · {game}"),
+            _ => label.to_string(),
         };
         let clickable = self.link == Link::Ours && self.request.is_none();
         Pill { label, tone, click: clickable.then_some(click) }
@@ -563,12 +568,20 @@ pub enum Tone {
 }
 
 /// The state in the title bar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pill {
-    pub label: &'static str,
+    /// With the name of the game that is being recorded with settings of its own.
+    pub label: String,
     pub tone: Tone,
     /// What a click does, if it does anything now.
     pub click: Option<&'static str>,
+}
+
+impl Pill {
+    /// Something is under way, and there is nothing to click.
+    fn quiet(label: &str) -> Self {
+        Self { label: label.to_string(), tone: Tone::Quiet, click: None }
+    }
 }
 
 /// The line under the title bar.
@@ -712,7 +725,7 @@ mod tests {
             self.recorder.pill(self.now)
         }
 
-        fn label(&self) -> &'static str {
+        fn label(&self) -> String {
             self.pill().label
         }
 
@@ -740,7 +753,7 @@ mod tests {
         assert_eq!(window.done(Outcome::Armed(Ok(json!({ "state": "ready" })))), None);
         assert_eq!(
             window.pill(),
-            Pill { label: "Ready", tone: Tone::Live, click: Some("Pause recording") }
+            Pill { label: "Ready".into(), tone: Tone::Live, click: Some("Pause recording") }
         );
         assert_eq!(window.bar(), None);
         assert_eq!(window.stopped(), None);
@@ -773,21 +786,47 @@ mod tests {
         assert_eq!(window.connect("paused"), None);
         assert_eq!(
             window.pill(),
-            Pill { label: "Paused", tone: Tone::Quiet, click: Some("Resume recording") }
+            Pill { label: "Paused".into(), tone: Tone::Quiet, click: Some("Resume recording") }
         );
+    }
+
+    /// Whoever comes here from a game sees that its own settings are in force.
+    #[test]
+    fn the_pill_names_the_game_that_is_recorded() {
+        let mut window = Window::ready();
+        let mut played = |state: &str, game: Value| {
+            let data = json!({ "state": state, "problem": null, "game": game });
+            window.on(Input::Event(Event::new("state_changed", data)));
+            window.label()
+        };
+        assert_eq!(played("ready", json!("Counter-Strike 2")), "Ready · Counter-Strike 2");
+        assert_eq!(played("paused", json!("Counter-Strike 2")), "Paused");
+        assert_eq!(played("not_recording", json!("Counter-Strike 2")), "Not recording");
+        assert_eq!(played("ready", json!(null)), "Ready");
+        let status = json!({ "state": "ready", "problem": null, "game": "Rust" });
+        window.connect_to("2.0.0", Some(MINE), "paused");
+        window.on(Input::PillClicked);
+        window.done(Outcome::Armed(Ok(status)));
+        assert_eq!(window.label(), "Ready · Rust", "the answer says it as well");
     }
 
     #[test]
     fn the_pill_pauses_and_resumes_and_takes_one_click_at_a_time() {
         let mut window = Window::ready();
         assert_eq!(window.on(Input::PillClicked), Some(Order::Disarm));
-        assert_eq!(window.pill(), Pill { label: "Pausing…", tone: Tone::Quiet, click: None });
+        assert_eq!(
+            window.pill(),
+            Pill { label: "Pausing…".into(), tone: Tone::Quiet, click: None }
+        );
         assert_eq!(window.on(Input::PillClicked), None, "it is being done already");
         window.done(Outcome::Disarmed(Ok(())));
         assert_eq!(window.label(), "Paused");
 
         assert_eq!(window.on(Input::PillClicked), Some(Order::Arm));
-        assert_eq!(window.pill(), Pill { label: "Starting…", tone: Tone::Quiet, click: None });
+        assert_eq!(
+            window.pill(),
+            Pill { label: "Starting…".into(), tone: Tone::Quiet, click: None }
+        );
         window.done(Outcome::Armed(Ok(json!({ "state": "ready" }))));
         assert_eq!(window.label(), "Ready");
     }
@@ -819,7 +858,7 @@ mod tests {
         window.wait(SECOND);
         assert_eq!(
             window.pill(),
-            Pill { label: "Not recording", tone: Tone::Warning, click: None },
+            Pill { label: "Not recording".into(), tone: Tone::Warning, click: None },
             "nothing to click: it is still being tried"
         );
         window.done(Outcome::Armed(Ok(json!({ "state": "ready" }))));
@@ -900,7 +939,7 @@ mod tests {
         assert_eq!(window.button(), Some(Button { label: "Try again", enabled: false }));
         assert_eq!(window.on(Input::FixClicked), None);
         window.done(Outcome::Armed(Ok(json!({ "state": "ready" }))));
-        assert_eq!((window.label(), window.bar()), ("Ready", None));
+        assert_eq!((window.label().as_str(), window.bar()), ("Ready", None));
     }
 
     /// The tray menu offers the same in that state.
@@ -965,7 +1004,7 @@ mod tests {
         assert_eq!(window.bar(), None, "the screen says it");
 
         assert_eq!(window.on(Input::StartClicked), Some(Order::Ensure));
-        assert_eq!((window.stopped(), window.label()), (None, "Starting…"));
+        assert_eq!((window.stopped(), window.label().as_str()), (None, "Starting…"));
     }
 
     #[test]
@@ -1024,7 +1063,7 @@ mod tests {
         assert_eq!(window.stopped(), Some("The recorder isn't answering"));
         // It was only slow.
         assert_eq!(window.connect("ready"), None);
-        assert_eq!((window.stopped(), window.label()), (None, "Ready"));
+        assert_eq!((window.stopped(), window.label().as_str()), (None, "Ready"));
     }
 
     #[test]
@@ -1102,7 +1141,7 @@ mod tests {
         window.done(Outcome::Unanswered);
         assert_eq!(window.label(), "Ready", "until the end of the connection is told");
         assert_eq!(window.on(Input::Disconnected), Some(Order::Ensure));
-        assert_eq!((window.label(), window.bar()), ("Starting…", None));
+        assert_eq!((window.label().as_str(), window.bar()), ("Starting…", None));
     }
 
     fn never_set_up() -> Input {
@@ -1149,7 +1188,10 @@ mod tests {
     fn an_update_may_take_the_recorder_away() {
         let mut window = Window::ready();
         assert_eq!(window.on(Input::Replacing(true)), None);
-        assert_eq!(window.pill(), Pill { label: "Updating…", tone: Tone::Quiet, click: None });
+        assert_eq!(
+            window.pill(),
+            Pill { label: "Updating…".into(), tone: Tone::Quiet, click: None }
+        );
         assert_eq!(window.on(Input::PillClicked), None);
         assert_eq!(window.on(Input::Event(Event::new("quitting", json!({})))), None);
         assert_eq!(window.on(Input::Disconnected), None);

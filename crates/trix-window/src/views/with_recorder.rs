@@ -29,18 +29,22 @@ use windows::core::w;
 use super::tests::{Opened, open_in, what_is_told};
 use crate::clock;
 use crate::link::Link;
-use crate::stand_in::{Props, StandIn};
+use crate::programs::{OfWindows, Programs};
+use crate::stand_in::{Props, StandIn, program};
 use crate::video::Said;
 use crate::world::World;
 
 /// What the window may say to it. Whoever sits at this computer would notice the rest:
 /// a sound, an Explorer window, something else on the clipboard.
-const HARMLESS: [&str; 16] = [
+const HARMLESS: [&str; 19] = [
     "arm",
     "audio.inputs",
     "config.get",
     "config.set",
     "encoders.list",
+    "games.list",
+    "games.remove",
+    "games.set",
     "library.delete",
     "library.export",
     "library.favorite",
@@ -146,6 +150,11 @@ impl Running {
 
     fn settings(&self) -> String {
         fs::read_to_string(self.home.join(r"trix\config.toml")).unwrap()
+    }
+
+    /// Those with settings of their own. The first one makes the file.
+    fn games(&self) -> String {
+        fs::read_to_string(self.home.join(r"trix\games.toml")).unwrap_or_default()
     }
 
     fn shots(&self) -> usize {
@@ -330,6 +339,27 @@ fn they_understand_each_other(cx: &mut TestAppContext) {
             && both.window.shows("clip_hotkey") == "f24"
     });
     assert!(!both.hears("Status F24 is already taken"));
+
+    // A game with settings of its own.
+    *both.window.desk.open.lock().unwrap() = vec![program("Şah.exe", "Şah")];
+    both.window.click("to-games");
+    both.window.click("add-game");
+    both.window.click("Şah");
+    both.until("a game", |both| both.running.games().contains("name = \"Şah\""));
+    assert!(both.hears("Heading Şah") && both.value("Frame rate") == 30.0);
+    both.window.click("fps-more");
+    both.until("a frame rate of its own", |both| both.running.games().contains("fps = 31"));
+    assert!(both.running.settings().contains("fps = 30"), "and all others keep the usual one");
+    let more = json!({ "exe": "şah.EXE", "name": "Satranç", "settings": { "fps": 144 } });
+    both.link.call("games.set", args(json!({ "game": more }))).unwrap();
+    both.until("what somebody else has set", |both| both.value("Frame rate") == 144.0);
+    assert!(both.hears("Heading Satranç"));
+    both.window.click("reset-fps");
+    both.until("the usual one again", |both| !both.running.games().contains("fps"));
+    both.window.click("remove-game");
+    both.until("none", |both| !both.running.games().contains("Satranç"));
+    assert!(both.hears("Button Add a game") && !both.hears("Button Satranç"));
+
     both.window.bring("diagnostics");
     both.window.click("copy-diagnostics");
     let told = |both: &mut Together<'_>| {
@@ -341,6 +371,38 @@ fn they_understand_each_other(cx: &mut TestAppContext) {
     let user = std::env::var("USERNAME").unwrap();
     assert!(!told.contains(&user) && !told.contains(":\\"), "{told}");
 
+    both.running.end(&both.link);
+}
+
+/// Every program that is open now is put on the list. So one of them is in front, whatever
+/// somebody does at this computer meanwhile.
+#[gpui::test]
+#[ignore = "needs target\\app\\Trix.exe, which shows a tray icon meanwhile"]
+fn the_recorder_knows_which_game_is_in_front(cx: &mut TestAppContext) {
+    let mut both = Together::open(cx, Running::start());
+    let playing = |both: &mut Together<'_>| {
+        let status = both.link.call("status", Map::new()).unwrap();
+        status["game"].as_str().map(str::to_string)
+    };
+    both.until("it listens", |both| both.link.is_connected());
+    assert_eq!(playing(&mut both), None);
+    let mut open = OfWindows.running();
+    open.push(program("explorer.exe", "The desktop"));
+    for game in &open {
+        both.link.call("games.set", args(json!({ "game": game }))).unwrap();
+    }
+    both.until("the one in front", |both| playing(both).is_some());
+    let name = playing(&mut both).unwrap();
+    let front: Vec<_> = open.iter().filter(|game| game.name == name).collect();
+    assert!(!front.is_empty());
+
+    // Its row says the same as the list of programs.
+    both.window.click("Settings");
+    both.until("its row", |both| both.hears(&format!("Button {name}")));
+    for game in front {
+        both.link.call("games.remove", args(json!({ "exe": game.exe }))).unwrap();
+    }
+    assert_ne!(playing(&mut both), Some(name), "it is not on the list any more");
     both.running.end(&both.link);
 }
 
