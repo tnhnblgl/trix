@@ -38,6 +38,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # The version is in rust-toolchain.toml and nowhere else. Without this
+      # step the first cargo call would fetch it anyway; here the download is
+      # its own line in the log, and a failure says what it is.
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustc --version
+
       - uses: actions/setup-node@v7
         with:
           node-version: 22

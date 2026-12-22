@@ -71,8 +71,10 @@ impl InputLevelMeter {
             return;
         }
         let peak = pcm
-            .chunks_exact(2)
-            .map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|s| i16::from_le_bytes(*s).unsigned_abs())
             .max()
             .unwrap_or(0);
         let scaled = (f32::from(peak) * gain).round().clamp(0.0, 32768.0) as u32;

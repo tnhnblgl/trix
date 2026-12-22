@@ -2,71 +2,40 @@
 //!
 //! Mostly transport-free: nothing here knows about pipes or requests, and for
 //! most methods [`crate::dispatch`] turns the return value into a response and
-//! decides what to broadcast. `record_saved_clip`, `record_saved_shot`, `arm`
-//! and `disarm` are the exceptions, and deliberately so: each of them is
-//! reached by a path that never passes through `dispatch` at all — a hotkey
+//! decides what to broadcast. `record_saved_clip`, `record_saved_shot` and
+//! `publish_state` are the exceptions, and deliberately so: what they announce
+//! also happens on paths that never pass through `dispatch` at all. A hotkey
 //! clip or screenshot calls straight into `Daemon::clip` / `Daemon::screenshot`,
-//! and the tray menu calls straight into `Daemon::arm` / `Daemon::disarm` — so
-//! `clip_saved`, `shot_saved`, `armed` and `disarmed` have to be broadcast from
-//! the one function every path actually goes through. See `record_saved_clip`'s
-//! comment for the bug that made that structural rather than a convention to
-//! remember, and `arm`'s for the second time the same bug arrived. All four
-//! broadcasts still happen after the `armed` lock is released, for the same
-//! reason every other event does, which is what keeps the lock ordering below
-//! trivially true regardless of which module is doing the broadcasting.
+//! the tray menu straight into `Daemon::arm` / `Daemon::disarm`, and the watch
+//! thread finds out by itself that a recording has ended. So `clip_saved`,
+//! `shot_saved`, `armed`, `disarmed` and `state_changed` have to be broadcast
+//! from the one function every path actually goes through. See
+//! `record_saved_clip`'s comment for the bug that made that structural rather
+//! than a convention to remember. All of it happens after the `recorder` lock
+//! is released, which keeps the lock ordering below true regardless of which
+//! module is doing the broadcasting.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Map, Value};
 use trix_core::{
+    blocked,
     capture::audio::{AudioGains, MAX_VOLUME_PERCENT},
     config::Config,
-    control,
-    control::SingleInstance,
     engine::EngineHandle,
     engine::EngineStatus,
     export, library, shot, stats,
 };
-use trix_proto::{ClipMeta, Event, ShotMeta};
+use trix_proto::{ClipMeta, Event, Problem, Reason, RecorderState, ShotMeta, StateReport};
 
 use crate::clients::Clients;
-
-/// The engine plus the single-instance slot it holds. Armed as a unit,
-/// disarmed as a unit — dropping this releases the encoder *and* the slot, so
-/// `trix replay` from a terminal works again the moment the daemon disarms.
-struct Armed {
-    engine: EngineHandle,
-    _slot: SingleInstance,
-    input: InputSelection,
-}
-
-/// What this recording opened, independent of subsequently saved settings.
-struct InputSelection {
-    device: String,
-    enabled: bool,
-}
-
-impl InputSelection {
-    fn from_config(config: &Config) -> Self {
-        Self { device: config.mic_device.clone(), enabled: config.mic_volume > 0 }
-    }
-
-    fn pending(&self, config: &Config) -> Vec<&'static str> {
-        let mut keys = Vec::new();
-        if self.device != config.mic_device {
-            keys.push("mic_device");
-        }
-        if self.enabled != (config.mic_volume > 0) {
-            keys.push("mic_volume");
-        }
-        keys
-    }
-}
+use crate::recorder::{Recorder, Session};
 
 /// What `status` answers with, and the payload of the `armed` event.
 ///
@@ -77,7 +46,10 @@ impl InputSelection {
 /// `clip_dir`. A UI binds to those names, so they do not get to drift — see
 /// `the_status_wire_shape_is_the_published_one` below.
 pub struct DaemonStatus {
-    pub armed: bool,
+    /// Whether it is recording, and if it should be and is not, why. `armed` on
+    /// the wire is the short form for clients that know nothing else; see
+    /// [`Self::armed`].
+    pub report: StateReport,
     /// `None` when disarmed — and also, for up to one 250 ms engine tick right
     /// after `arm` returns, when armed. [`EngineHandle::spawn`] returns as soon
     /// as the first capture session is live, but `EngineStatus.encoder` is only
@@ -113,6 +85,11 @@ pub struct DaemonStatus {
 }
 
 impl DaemonStatus {
+    /// Whether a clip would be saved right now.
+    pub fn armed(&self) -> bool {
+        self.report.state == RecorderState::Ready
+    }
+
     /// The wire object, built with explicit `Value::from` conversions rather
     /// than `serde_json::json!` or a `Serialize` derive: every arm of that
     /// macro other than its `true`/`false`/`null`/array/object literals expands
@@ -121,9 +98,8 @@ impl DaemonStatus {
     /// used here (integers, `f64`, `&str`) cannot fail, so there is nothing to
     /// unwrap.
     pub fn to_json(&self) -> serde_json::Value {
-        use serde_json::{Map, Value};
-        let mut fields = Map::new();
-        fields.insert("armed".to_string(), Value::Bool(self.armed));
+        let mut fields = self.report.to_fields();
+        fields.insert("armed".to_string(), Value::Bool(self.armed()));
         fields.insert(
             "encoder".to_string(),
             match &self.encoder {
@@ -265,10 +241,9 @@ use clip_paths::ClipPaths;
 /// What [`Daemon::arm`] did.
 ///
 /// No `newly_armed` flag: it existed so the dispatcher could broadcast `armed`
-/// only on a real transition, and now that `arm` broadcasts for itself, the
-/// early return for an already-armed daemon *is* that decision — it leaves
-/// before reaching the broadcast. A UI that reconnects and re-arms to sync its
-/// own toggle still makes no other client redraw.
+/// only on a real transition, and `publish_state` now sends nothing but
+/// transitions. A UI that reconnects and re-arms to sync its own toggle still
+/// makes no other client redraw.
 pub struct ArmOutcome {
     pub status: DaemonStatus,
 }
@@ -471,6 +446,33 @@ enum PlaySound {
     No,
 }
 
+/// What everyone was last told about the recording, so only changes are sent.
+struct Published {
+    report: StateReport,
+    /// Whether the user has heard about the loss that is going on, from the
+    /// window or from a notification. One loss is told once, however many
+    /// attempts it takes to repair.
+    announced: bool,
+}
+
+impl Published {
+    /// Takes in the current state. True if it takes a notification to tell the
+    /// user, because it is news and no window is open to show it.
+    fn update(&mut self, report: &StateReport, window_open: bool) -> bool {
+        self.report = report.clone();
+        if report.state != RecorderState::NotRecording {
+            self.announced = false;
+            return false;
+        }
+        let news = !std::mem::replace(&mut self.announced, true);
+        news && !window_open
+    }
+}
+
+/// How a recording is opened. A field of [`Daemon`] so that tests can bring
+/// recordings that need no screen.
+type OpenSession = Box<dyn Fn(Config, Arc<AudioGains>) -> Result<Session> + Send + Sync>;
+
 pub struct Daemon {
     pub config: Mutex<Config>,
     /// Where `config.set` persists. `None` means there is nowhere to save —
@@ -483,7 +485,12 @@ pub struct Daemon {
     /// itself, unconditionally, or a press the daemon received while the
     /// action queue was full never gets reported at all.
     pub clients: Arc<Clients>,
-    armed: Mutex<Option<Armed>>,
+    recorder: Mutex<Recorder>,
+    published: Mutex<Published>,
+    /// Set by every accepted `config.set` and taken by [`Self::watch`]: the
+    /// change may be what gets a stuck recording going again.
+    settings_changed: AtomicBool,
+    open: OpenSession,
     /// The library, scanned once at startup and updated incrementally.
     /// `library.list` never touches the disk after that (spec §5.2).
     pub library: Mutex<Vec<ClipMeta>>,
@@ -498,22 +505,20 @@ pub struct Daemon {
     pub(crate) gains: Arc<AudioGains>,
 }
 
-// Lock ordering, and the one rule that matters: `armed` is never held while
-// `clients` is locked. Arming, disarming, and clipping all take `armed`; every
-// event that results from them is broadcast by `dispatch` *after* those methods
-// have returned and released it. So a broadcast — which locks `clients` and
-// nothing else — can never deadlock against an arm, however many clients are
-// connected. `armed` may be held while `config` or `library` is taken (that is
-// the order `status` and `clip` use); the reverse never happens.
+// Lock ordering: `published`, then `recorder`, then `config` or `library`,
+// never the other way around. `clients` is taken alone or under `published`,
+// and never under `recorder`: a broadcast must not have to wait for an engine
+// to start, however many clients are connected.
 //
-// `armed` is deliberately held across the slow operations: `EngineHandle::spawn`
-// can take seconds, `EngineHandle::clip` blocks until the mux completes, and
-// `disarm` holds it until `EngineHandle::stop` has joined *and* the
-// single-instance slot has been released. A concurrent `status` waits that out,
-// which is the right trade — the alternative is two threads racing to spawn two
-// engines, a `disarm` tearing the ring down in the middle of a clip's write, or
-// a daemon that answers `armed: false` while it is still holding the slot that
-// makes the next `arm` fail.
+// `recorder` is deliberately held across the slow operations:
+// `EngineHandle::spawn` can take seconds, `EngineHandle::clip` blocks until the
+// mux completes, and `disarm` holds it until `EngineHandle::stop` has joined
+// *and* the single-instance slot has been released. A concurrent `status` waits
+// that out, which is the right trade — the alternative is two threads racing to
+// spawn two engines, a `disarm` tearing the ring down in the middle of a clip's
+// write, or a daemon that answers `armed: false` while it is still holding the
+// slot that makes the next `arm` fail. The exception is the check of the clips
+// folder, which can hang for half a minute on a network drive: see `attempt`.
 
 /// [`library::scan`] with the measurement around it.
 ///
@@ -596,126 +601,184 @@ impl Daemon {
             config: Mutex::new(config),
             config_path,
             clients: Arc::new(Clients::default()),
-            armed: Mutex::new(None),
+            recorder: Mutex::new(Recorder::default()),
+            published: Mutex::new(Published {
+                report: StateReport::of(RecorderState::Idle),
+                announced: false,
+            }),
+            settings_changed: AtomicBool::new(false),
+            open: Box::new(Session::open),
             library: Mutex::new(library),
             gains,
         }
     }
 
-    /// Starts capture. Idempotent: arming an already-armed daemon reports the
-    /// current state rather than erroring, because a UI reconnecting after its
-    /// own restart has no way to know whether the daemon it just found is
-    /// already armed.
-    pub fn arm(&self) -> Result<ArmOutcome> {
-        let mut armed = self.lock_armed();
-        if armed.is_some() {
-            return Ok(ArmOutcome { status: self.status_of(armed.as_ref()) });
-        }
-
-        // Before the slot and before the engine. An unusable clip directory is
-        // the one arm failure a user fixes in ten seconds — plug the drive back
-        // in, or pick another folder — and arming is the moment they are
-        // present and paying attention. The alternative is a green tray icon
-        // over a replay ring whose clips can never be saved, discovered an hour
-        // later at the exact moment they wanted one. `clip_dir` is read per
-        // clip rather than baked into the engine, so this is the last check
-        // that happens before the ring starts filling.
-        //
-        // Cheap enough to be unconditional: one directory create and one probe
-        // file against an `arm` that takes seconds to bring a hardware encoder
-        // up. Taking `config` under `armed` keeps the documented lock order.
-        // Bare "cannot arm", not a second sentence naming the directory:
-        // `ensure_writable` already names it and gives the OS's reason, and
-        // repeating it produced "cannot arm: the clip directory D:\x is not
-        // usable: could not create clip directory D:\x: …".
-        library::ensure_writable(&self.lock_config().clip_dir_path()).context("cannot arm")?;
-
-        // The slot first, then the engine. With a `trix replay` session holding
-        // the slot, "another trix capture session … is already running" is the
-        // message the user can act on; taking the slot first is what makes it
-        // win over the confusing encoder-in-use error the engine would
-        // otherwise produce.
-        let slot = control::acquire_single_instance()?;
-        let config = self.lock_config().clone();
-        // `spawn` returns only once the first capture session is live, so a
-        // hardware failure ("no hardware encoder on the capture adapter")
-        // arrives here verbatim instead of being lost on the engine thread.
-        // Deliberately unbounded by a timeout: an honest arm takes seconds, and
-        // interrupting one needs a thread-teardown design this task does not
-        // have. On the `?`, `slot` drops and the single-instance mutex is
-        // released before the error goes back — a failed arm must not leave the
-        // CLI locked out.
-        let input = InputSelection::from_config(&config);
-        let engine = EngineHandle::spawn(config, Arc::clone(&self.gains))?;
-        *armed = Some(Armed { engine, _slot: slot, input });
-        // Here rather than in the tray's own handler: `arm` is reached from the
-        // tray menu, the control socket, and the desktop UI in stage 4, and an
-        // icon that only tracked its own menu would show "idle" through a
-        // UI-initiated recording. A no-op when there is no window.
-        crate::window::publish_armed(true);
-        let status = self.status_of(armed.as_ref());
-        // Released before the broadcast below, so `clients` is never taken
-        // while `armed` is held — the lock ordering at the top of this file.
-        drop(armed);
-        // Broadcast here rather than in `dispatch::arm`, for the reason
-        // `record_saved_clip` gives: the tray menu calls this function
-        // directly and never passes through `dispatch`, so an event left at
-        // that one call site simply did not happen for the tray. A desktop UI
-        // left open while the user armed from the tray went on showing "idle"
-        // indefinitely — `armed`/`disarmed` are the only signal it gets, and
-        // it does not poll. Emitting from the one function both paths go
-        // through is what makes that structural.
-        self.clients.broadcast(&Event::new("armed", status.to_json()));
-        Ok(ArmOutcome { status })
+    /// A daemon whose recordings come from `open` instead of the screen.
+    #[cfg(test)]
+    pub(crate) fn with_open(
+        mut self,
+        open: impl Fn(Config, Arc<AudioGains>) -> Result<Session> + Send + Sync + 'static,
+    ) -> Self {
+        self.open = Box::new(open);
+        self
     }
 
-    /// Stops capture and releases the single-instance slot. `Ok(false)` means
-    /// the daemon was already idle — a no-op rather than an error, so a UI
-    /// syncing its toggle after a reconnect never sees a spurious failure.
+    /// Starts recording. Idempotent: a daemon that is already recording reports
+    /// its state rather than an error, because a UI reconnecting after its own
+    /// restart has no way to know which of the two it has just found.
+    ///
+    /// An error answers this call and is not the end of it. The state becomes
+    /// `not_recording` with the reason, and [`Self::watch`] goes on trying
+    /// until it works or somebody pauses.
+    pub fn arm(&self) -> Result<ArmOutcome> {
+        let now = Instant::now();
+        let outcome = self.attempt(|recorder| !recorder.recording(now));
+        self.publish_state(Instant::now());
+        outcome.map(|status| ArmOutcome { status })
+    }
+
+    /// [`Self::arm`] for somebody who clicked in the tray menu and has no
+    /// window to read an answer in. A failure is shown again even if the same
+    /// loss has been told before; otherwise "Try again" would do nothing that
+    /// anyone can see.
+    pub fn arm_from_tray(&self) -> Result<ArmOutcome> {
+        self.lock_published().announced = false;
+        self.arm()
+    }
+
+    /// Stops recording, and trying to, and releases the single-instance slot.
+    /// `Ok(false)` means there was nothing to stop — a no-op rather than an
+    /// error, so a UI syncing its toggle after a reconnect never sees a
+    /// spurious failure.
+    ///
+    /// The lock is held until the engine has joined and the slot is back. A
+    /// concurrent caller waits that out and then gets a true answer, instead of
+    /// `armed: false` about a daemon whose next `arm` would fail on its own
+    /// slot, "already running", pointing at a CLI that is not running.
     pub fn disarm(&self) -> Result<bool> {
-        // The guard is bound, not left as a temporary of a `let-else`: a
-        // temporary is released at the end of its statement, which would leave
-        // `armed` reading `None` for the whole of the teardown below — while
-        // the engine is still joining and the single-instance slot is still
-        // held. In that window `status` reports `armed: false` about a daemon
-        // that is still finalizing, and an `arm` racing it fails with "another
-        // trix capture session (record or replay) is already running", pointing
-        // the user at a CLI that is not running. Holding it means a concurrent
-        // caller waits out the teardown and then gets a true answer.
-        //
-        // This does not touch the lock ordering: `clients` is still never taken
-        // while `armed` is held. Nothing in here locks `clients` — the
-        // `disarmed` event is broadcast at the end of this function, after the
-        // guard is dropped — and `engine.stop()` is `trix-core`, which has no
-        // idea the registry exists.
-        let mut armed = self.lock_armed();
-        let Some(state) = armed.take() else { return Ok(false) };
-        let Armed { engine, _slot, .. } = state;
-        // Whatever the rebuild loop finally returned is logged, not propagated.
-        // By the time it is known, capture *is* stopped and the daemon *is*
-        // idle; reporting that as a failed disarm would leave a UI's toggle
-        // disagreeing with reality, which is the one outcome worth avoiding
-        // here. The daemon log keeps the detail.
-        if let Err(e) = engine.stop() {
-            tracing::warn!(error = %format!("{e:#}"), "the engine reported an error on the way out");
+        let stopped = self.lock_recorder().pause();
+        if stopped {
+            self.publish_state(Instant::now());
         }
-        // Only now, with the encoder actually released, is the slot handed
-        // back — otherwise a `trix replay` racing the disarm could win the slot
-        // and then fail on a still-busy encoder. The `armed` guard goes last,
-        // so no other caller can observe the daemon as idle until the slot it
-        // was holding is genuinely free.
-        drop(_slot);
-        drop(armed);
-        // After the slot is back, so the icon never says "idle" about a daemon
-        // that is still holding the encoder. See the note in `arm`.
-        crate::window::publish_armed(false);
-        // Same reasoning as the `armed` broadcast in `arm`, and the same
-        // bug without it: disarming from the tray left an open UI showing
-        // "armed", and its own disarm button could not fix it — that call
-        // returns `Ok(false)` for an already-idle daemon, which broadcasts
-        // nothing, so the toggle stayed wrong until the app restarted.
-        self.clients.broadcast(&Event::new("disarmed", Value::Object(Map::new())));
-        Ok(true)
+        Ok(stopped)
+    }
+
+    /// One look at the recording: notice an engine that has ended, try again
+    /// when it is time, and tell everyone what changed. Called every second by
+    /// `watch.rs`.
+    pub fn watch(&self) {
+        self.watch_at(Instant::now());
+    }
+
+    pub(crate) fn watch_at(&self, now: Instant) {
+        {
+            let mut recorder = self.lock_recorder();
+            recorder.reap(now);
+            if self.settings_changed.swap(false, Ordering::AcqRel) {
+                recorder.hurry(now);
+            }
+        }
+        if let Err(e) = self.attempt(|recorder| recorder.due(now)) {
+            tracing::warn!(error = %format!("{e:#}"), "still not recording");
+        }
+        self.publish_state(now);
+    }
+
+    /// One try at recording, if `wanted` says so. Answers with the state right
+    /// after it, from under the same lock, so the answer cannot describe what
+    /// somebody else did next.
+    ///
+    /// `wanted` is asked twice, because the clips folder is checked in between
+    /// and without the lock: a network drive that is gone answers after half a
+    /// minute, and `status`, the clip hotkey and "Pause" must not hang with it.
+    /// Whatever was decided meanwhile is seen by the second question.
+    fn attempt(&self, wanted: impl Fn(&Recorder) -> bool) -> Result<DaemonStatus> {
+        {
+            let mut recorder = self.lock_recorder();
+            recorder.reap(Instant::now());
+            if !wanted(&recorder) {
+                return Ok(self.status_of(&recorder, Instant::now()));
+            }
+        }
+
+        // Before the slot and before the engine. An unusable clips folder is
+        // the one failure a user fixes in ten seconds — plug the drive back in,
+        // or pick another folder. The alternative is a green light over a
+        // replay whose clips can never be saved, discovered an hour later at
+        // the exact moment they wanted one. The folder is read per clip rather
+        // than baked into the engine, so this is the last check before the ring
+        // starts filling.
+        let folder = library::ensure_writable(&self.clip_dir());
+
+        let mut recorder = self.lock_recorder();
+        if !wanted(&recorder) {
+            return Ok(self.status_of(&recorder, Instant::now()));
+        }
+        // An engine that is still rebuilding holds the slot and the encoder.
+        recorder.release();
+        let config = self.lock_config().clone();
+        let opened = match folder {
+            Ok(()) => {
+                (self.open)(config, Arc::clone(&self.gains)).map_err(|e| (blocked::problem(&e), e))
+            }
+            // Bare "cannot arm", not a second sentence naming the directory:
+            // `ensure_writable` already names it and gives the OS's reason.
+            Err(e) => Err((
+                Problem { reason: Reason::ClipDir, message: format!("{e:#}") },
+                e.context("cannot arm"),
+            )),
+        };
+        match opened {
+            Ok(session) => recorder.started(session),
+            Err((problem, error)) => {
+                recorder.failed(problem, Instant::now());
+                return Err(error);
+            }
+        }
+        Ok(self.status_of(&recorder, Instant::now()))
+    }
+
+    /// Tells clients and the tray what has changed since they were last told.
+    ///
+    /// Here rather than at each place that changes something, for the reason
+    /// `record_saved_clip` gives: the tray menu and the watch thread never pass
+    /// through `dispatch`, and a UI that is not told goes on showing the old
+    /// state indefinitely, because it does not poll.
+    ///
+    /// Reads the state itself instead of being handed one. When two threads
+    /// publish at once they take turns, and the second one sends what is true
+    /// by then.
+    fn publish_state(&self, now: Instant) {
+        let mut published = self.lock_published();
+        let status = self.status_of(&self.lock_recorder(), now);
+        let report = &status.report;
+        let changed = *report != published.report;
+        let was_armed = published.report.state == RecorderState::Ready;
+        let notify = published.update(report, self.clients.any());
+        if !changed && !notify {
+            return;
+        }
+        if changed {
+            match &report.problem {
+                Some(problem) => {
+                    tracing::warn!(
+                        reason = problem.reason.as_str(),
+                        error = %problem.message,
+                        "not recording"
+                    );
+                }
+                None => tracing::info!(state = report.state.as_str(), "recorder state changed"),
+            }
+            // For clients that know nothing but these two.
+            if status.armed() && !was_armed {
+                self.clients.broadcast(&Event::new("armed", status.to_json()));
+            } else if was_armed && !status.armed() {
+                self.clients.broadcast(&Event::new("disarmed", Value::Object(Map::new())));
+            }
+            self.clients.broadcast(&Event::new("state_changed", Value::Object(report.to_fields())));
+        }
+        // A no-op when there is no window, as in unit tests.
+        crate::window::publish_state(report, notify);
     }
 
     /// Saves a clip from the live ring. `Ok(None)` means there is no footage
@@ -736,13 +799,7 @@ impl Daemon {
     /// Emitting from inside the function every caller must go through is what
     /// makes that structural rather than a rule to remember.
     pub fn clip(&self) -> Result<Option<ClipMeta>> {
-        let saved = {
-            let armed = self.lock_armed();
-            let Some(state) = armed.as_ref() else {
-                bail!("not armed — send arm first");
-            };
-            state.engine.clip()?
-        };
+        let saved = self.ask_engine("not armed — send arm first", EngineHandle::clip)?;
         if let Some(meta) = &saved {
             // The one path the chime belongs to: something was captured off
             // the live ring, and the user may well be mid-game with no window
@@ -759,14 +816,9 @@ impl Daemon {
     /// correct inside fullscreen games. The wording mirrors [`Self::clip`]'s
     /// because it is the same failure.
     pub fn screenshot(&self) -> Result<ShotMeta> {
-        let meta = {
-            let armed = self.lock_armed();
-            let Some(state) = armed.as_ref() else {
-                bail!("not armed — arm Trix to take a screenshot");
-            };
-            state.engine.screenshot()?
-        };
-        // After the `armed` lock is released, mirroring `record_saved_clip`
+        let meta =
+            self.ask_engine("not armed — arm Trix to take a screenshot", EngineHandle::screenshot)?;
+        // After the `recorder` lock is released, mirroring `record_saved_clip`
         // below: Task 7's hotkey path calls this function directly, the same
         // way `window::handle_action` calls `Daemon::clip` directly, so the
         // broadcast has to live here rather than in the dispatcher or it goes
@@ -775,6 +827,19 @@ impl Daemon {
         // mistake.
         self.record_saved_shot(&meta);
         Ok(meta)
+    }
+
+    /// Asks the live engine for something, or says why there is none. `idle` is
+    /// the answer while nobody has asked for a recording.
+    fn ask_engine<T>(&self, idle: &str, ask: impl FnOnce(&EngineHandle) -> Result<T>) -> Result<T> {
+        let mut recorder = self.lock_recorder();
+        // An engine that died within the last second has not been noticed yet.
+        // It would answer "engine thread is gone", which helps nobody.
+        recorder.reap(Instant::now());
+        match recorder.session() {
+            Some(session) => ask(session.engine()),
+            None => bail!(recorder.refusal(idle)),
+        }
     }
 
     /// One page of screenshots, newest first.
@@ -876,7 +941,7 @@ impl Daemon {
     /// both redundant and, mid-game, actively confusing.
     fn record_saved_clip(&self, meta: &ClipMeta, sound: PlaySound) {
         // Read before the library lock is taken, not after. `config` is only
-        // ever held alone or under `armed` (see the lock ordering above), and
+        // ever held alone or under `recorder` (see the lock ordering above), and
         // taking it after `library` here would introduce the first place in
         // the daemon where those two are held the other way round.
         //
@@ -951,7 +1016,7 @@ impl Daemon {
     /// enforce here, because [`Self::shots_list`] scans the folder on demand.
     fn record_saved_shot(&self, meta: &ShotMeta) {
         // `config` is read fresh here rather than threaded down from
-        // `screenshot`, which already reads it after the `armed` lock is
+        // `screenshot`, which already reads it after the `recorder` lock is
         // released — see the lock ordering note at the top of this file.
         let play_sound = self.lock_config().screenshot_sound;
 
@@ -975,19 +1040,17 @@ impl Daemon {
     }
 
     pub fn status(&self) -> DaemonStatus {
-        let armed = self.lock_armed();
-        self.status_of(armed.as_ref())
+        self.status_of(&self.lock_recorder(), Instant::now())
     }
 
     pub(crate) fn input_level(&self) -> Value {
-        let armed = self.lock_armed();
-        let pending = armed
-            .as_ref()
-            .map(|state| state.input.pending(&self.lock_config()))
-            .unwrap_or_default();
+        let recorder = self.lock_recorder();
+        let session = recorder.session();
+        let pending =
+            session.map(|session| session.input().pending(&self.lock_config())).unwrap_or_default();
         let level = self.gains.input_level();
         let mut fields = Map::new();
-        fields.insert("active".into(), Value::Bool(armed.is_some() && level.active));
+        fields.insert("active".into(), Value::Bool(session.is_some() && level.active));
         fields.insert("peak".into(), Value::from(level.peak));
         fields.insert(
             "requires_rearm".into(),
@@ -996,11 +1059,12 @@ impl Daemon {
         Value::Object(fields)
     }
 
-    /// Takes the `armed` slot as an argument rather than locking it, so `arm`
-    /// can build the outcome's status without dropping and retaking the lock —
+    /// Takes the recorder as an argument rather than locking it, so `arm` can
+    /// build the outcome's status without dropping and retaking the lock —
     /// which would leave a window where the answer describes a different state
     /// than the one just entered.
-    fn status_of(&self, armed: Option<&Armed>) -> DaemonStatus {
+    fn status_of(&self, recorder: &Recorder, now: Instant) -> DaemonStatus {
+        let report = recorder.report(now);
         let config = self.lock_config();
         let clip_dir = config.clip_dir_path().to_string_lossy().into_owned();
         // Read from the pump rather than carried on `Daemon`: the pump is what
@@ -1012,14 +1076,14 @@ impl Daemon {
         let clip_hotkey_bound = crate::window::hotkey_bound(crate::window::HotkeyKind::Clip);
         let screenshot_hotkey_bound =
             crate::window::hotkey_bound(crate::window::HotkeyKind::Screenshot);
-        match armed {
+        match recorder.session() {
             // Armed: every field comes from the engine, so a `monitor_index`
             // changed in config since arming still reports what is *actually*
             // being captured.
-            Some(state) => {
-                let engine = state.engine.status();
+            Some(session) => {
+                let engine = session.engine().status();
                 DaemonStatus {
-                    armed: true,
+                    report,
                     encoder: match engine.encoder.is_empty() {
                         true => None,
                         false => Some(engine.encoder),
@@ -1038,7 +1102,7 @@ impl Daemon {
             // armed — clipping is what arming is *for*, so a dead hotkey is
             // worth reporting to a user who has not armed yet most of all.
             None => DaemonStatus {
-                armed: false,
+                report,
                 encoder: None,
                 monitor_index: config.monitor_index,
                 ring_seconds_used: 0.0,
@@ -1127,10 +1191,10 @@ impl Daemon {
     ///
     /// Locks `config` internally and hands back an owned path rather than the
     /// guard, following [`Self::clip_dir`] and [`Self::clip_hotkey`] above:
-    /// `config` is only ever taken alone or under `armed` (see the lock
+    /// `config` is only ever taken alone or under `recorder` (see the lock
     /// ordering note near the top of this file), and a method that handed the
     /// guard itself out to callers crate-wide would let a future one hold it
-    /// across a call that also wants `armed` or `clients`.
+    /// across a call that also wants `recorder` or `clients`.
     pub(crate) fn custom_sound_source(&self) -> Option<PathBuf> {
         let config = self.lock_config();
         resolve_sound(&config, self.config_path.as_deref())
@@ -1199,8 +1263,8 @@ impl Daemon {
         // concurrent `status` waits out a small write to local disk; the
         // alternative is a settings page that sometimes does not stick. This
         // does not touch the lock ordering documented above — `config` is only
-        // ever taken alone or under `armed`, never the other way around, and
-        // nothing here locks `armed` or `clients`.
+        // ever taken alone or under `recorder`, never the other way around, and
+        // nothing here locks `recorder` or `clients`.
         let mut config = self.lock_config();
         let base = config_object(&config)?;
         let mut merged = base.clone();
@@ -1456,6 +1520,7 @@ impl Daemon {
             }
         }
 
+        self.settings_changed.store(true, Ordering::Release);
         Ok(ConfigUpdate { accepted, requires_rearm, clip_dir_resolved })
     }
 
@@ -1504,13 +1569,17 @@ impl Daemon {
 
     // --- Statistics ---------------------------------------------------------
 
-    /// The live engine's counters, or `None` when nothing is armed.
+    /// The live engine's counters, or `None` when nothing is being recorded.
     ///
     /// Private: [`Self::stats_json`] two methods below is the only caller, and
     /// a second one would be a second place that has to know `EngineStatus`
     /// only exists while armed.
     fn engine_status(&self) -> Option<EngineStatus> {
-        self.lock_armed().as_ref().map(|state| state.engine.status())
+        let recorder = self.lock_recorder();
+        if !recorder.recording(Instant::now()) {
+            return None;
+        }
+        recorder.session().map(|session| session.engine().status())
     }
 
     /// How long the stats thread waits between `stats` events.
@@ -1996,8 +2065,12 @@ impl Daemon {
     // panicking call on a path reachable straight from a socket message, and
     // the Global Constraints forbid those outright. See the same note in
     // `clients.rs`.
-    fn lock_armed(&self) -> MutexGuard<'_, Option<Armed>> {
-        self.armed.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn lock_recorder(&self) -> MutexGuard<'_, Recorder> {
+        self.recorder.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_published(&self) -> MutexGuard<'_, Published> {
+        self.published.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn lock_config(&self) -> MutexGuard<'_, Config> {
@@ -2476,16 +2549,46 @@ mod tests {
     fn disarm_when_idle_is_not_an_error() {
         let daemon = idle("disarm", Config::default());
         assert!(daemon.disarm().is_ok());
-        assert!(!daemon.status().armed);
+        assert!(!daemon.status().armed());
+    }
+
+    /// Somebody pauses, or starts a recording, while a retry is still waiting
+    /// for a slow clips folder. The retry has to find that out.
+    #[test]
+    fn an_attempt_that_is_no_longer_wanted_opens_nothing() {
+        let (daemon, dir) = writable("second-thoughts");
+        let daemon = daemon.with_open(|_, _| panic!("nobody wants this any more"));
+        let asked = std::cell::Cell::new(0);
+        let first_time_only = |_: &Recorder| asked.replace(asked.get() + 1) == 0;
+        assert!(daemon.attempt(first_time_only).is_ok());
+        assert_eq!(asked.get(), 2, "before the folder check and after it");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn one_loss_is_told_once_and_not_over_an_open_window() {
+        let lost = |message: &str| StateReport {
+            state: RecorderState::NotRecording,
+            problem: Some(Problem { reason: Reason::Capture, message: message.to_string() }),
+        };
+        let ready = StateReport::of(RecorderState::Ready);
+        let mut published = Published { report: ready.clone(), announced: false };
+
+        assert!(published.update(&lost("gone"), false), "nobody is looking at a window");
+        assert!(!published.update(&lost("still gone"), false), "one loss, not one per retry");
+        assert!(!published.update(&ready, false));
+        assert!(published.update(&lost("gone"), false), "the next loss is news again");
+
+        published.update(&ready, true);
+        assert!(!published.update(&lost("gone"), true), "the window shows it");
+        assert!(!published.update(&lost("gone"), false), "and it was read there before closing");
     }
 
     /// `disarm` broadcasts from inside `Daemon` rather than from `dispatch`,
     /// so the tray menu's disarm reaches an open UI. This pins the half of
     /// that which needs no capture hardware: the already-idle path must stay
     /// silent. A `disarmed` event for a daemon that was already idle would
-    /// tell every client to re-read a state that never changed, and moving
-    /// the broadcast above the `armed.take()` check is exactly how that
-    /// happens.
+    /// tell every client to re-read a state that never changed.
     #[test]
     fn disarm_when_idle_broadcasts_nothing() {
         let daemon = idle("disarm-silent", Config::default());
@@ -2508,7 +2611,8 @@ mod tests {
         let config = Config { replay_seconds: 30, monitor_index: 1, ..Config::default() };
         let daemon = idle("status", config);
         let status = daemon.status();
-        assert!(!status.armed);
+        assert!(!status.armed());
+        assert_eq!(status.report, StateReport::of(RecorderState::Idle));
         assert_eq!(status.ring_seconds_total, 30);
         assert_eq!(status.monitor_index, 1);
         assert_eq!(status.ring_seconds_used, 0.0);
@@ -2540,15 +2644,19 @@ mod tests {
                 "clip_hotkey_bound",
                 "encoder",
                 "monitor_index",
+                "problem",
                 "ring_seconds_total",
                 "ring_seconds_used",
                 "screenshot_hotkey_bound",
+                "state",
                 "version",
             ],
             "the status key set is published; a UI binds to exactly these"
         );
 
         assert_eq!(object.get("armed"), Some(&serde_json::Value::Bool(false)));
+        assert_eq!(object.get("state").and_then(|v| v.as_str()), Some("idle"));
+        assert_eq!(object.get("problem"), Some(&serde_json::Value::Null));
         assert_eq!(object.get("encoder"), Some(&serde_json::Value::Null));
         // The two hotkey fields are asserted for presence above and for their
         // *values* in `the_hotkey_tri_state_survives_the_wire` below, not
@@ -2573,7 +2681,7 @@ mod tests {
     #[test]
     fn the_hotkey_tri_state_survives_the_wire() {
         let status = |clip: Option<bool>, shot: Option<bool>| DaemonStatus {
-            armed: false,
+            report: StateReport::of(RecorderState::Idle),
             encoder: None,
             monitor_index: 0,
             ring_seconds_used: 0.0,
@@ -2936,7 +3044,7 @@ mod tests {
     #[test]
     fn microphone_pending_changes_survive_a_ui_reconnect() {
         let config = Config { mic_device: "first".into(), mic_volume: 100, ..Config::default() };
-        let selection = InputSelection::from_config(&config);
+        let selection = crate::recorder::InputSelection::from_config(&config);
         assert!(selection.pending(&config).is_empty());
         let mut changed = config.clone();
         changed.mic_device = "second".into();
@@ -2990,7 +3098,7 @@ mod tests {
         assert_eq!(update.accepted.get("auto_arm"), Some(&Value::Bool(true)));
         assert!(daemon.auto_arm(), "the daemon must read back what was saved");
         assert!(update.requires_rearm.is_empty(), "auto_arm has nothing to do with a session");
-        assert!(!daemon.status().armed, "setting auto_arm must not arm the daemon now");
+        assert!(!daemon.status().armed(), "setting auto_arm must not arm the daemon now");
         cleanup(&dir);
     }
 

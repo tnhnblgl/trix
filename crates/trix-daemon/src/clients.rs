@@ -81,6 +81,12 @@ impl Clients {
         }
     }
 
+    /// Whether anything is connected, which in practice means a window that
+    /// shows the recorder's state.
+    pub fn any(&self) -> bool {
+        !self.lock().is_empty()
+    }
+
     /// True while at least one client wants `stats`. The stats thread checks
     /// this before doing any work.
     pub fn any_stats_subscribers(&self) -> bool {

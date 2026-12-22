@@ -51,11 +51,11 @@ pub fn pick(current: &Path) -> Result<Option<PathBuf>> {
 /// The dialog itself, on a thread that owns its apartment. See [`pick`].
 ///
 /// Deliberately **unowned**. The obvious owner would be the daemon's window,
-/// and it is the wrong one: that window is `HWND_MESSAGE`, which by definition
-/// has no z-order and never becomes visible, so a dialog owned by it inherits a
-/// position in no z-order at all. An unowned dialog is a normal top-level
-/// window that activates normally — and the click that opened the tray menu has
-/// already given this process the right to come to the foreground.
+/// and it is the wrong one: that window is never shown, and an owned dialog has
+/// no taskbar button of its own, so once covered it could not be found again.
+/// An unowned dialog is a normal top-level window that activates normally — and
+/// the click that opened the tray menu has already given this process the right
+/// to come to the foreground.
 fn show(current: &Path) -> Result<Option<PathBuf>> {
     let _apartment = Apartment::enter()?;
 

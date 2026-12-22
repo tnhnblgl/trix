@@ -510,8 +510,22 @@ try {
     # because Step 8 proved it was held a moment ago: on its own this is an
     # exit-0 that would also hold for a daemon that never took the slot at all.
     Write-Host "[10/10] Confirming the single-instance slot is free again (trix.exe replay --exit-after 3)..."
-    $replayOutput = & $TrixPath replay --exit-after 3
-    $replayExit = $LASTEXITCODE
+    # With a config of its own and another hotkey, like in daemon-smoke.ps1: the
+    # daemon holds the clip hotkey for as long as it runs, and `trix replay`
+    # gives up when it cannot have its hotkey.
+    $cliAppData = Join-Path $env:TEMP "trix-protocol-smoke-cli-$PID"
+    New-Item -ItemType Directory -Force (Join-Path $cliAppData 'trix') | Out-Null
+    'clip_hotkey = "ctrl+alt+shift+f7"' |
+        Out-File -FilePath (Join-Path $cliAppData 'trix\config.toml') -Encoding utf8
+    $realAppData = $env:APPDATA
+    $env:APPDATA = $cliAppData
+    try {
+        $replayOutput = & $TrixPath replay --exit-after 3
+        $replayExit = $LASTEXITCODE
+    } finally {
+        $env:APPDATA = $realAppData
+        Remove-Item -Recurse -Force $cliAppData -ErrorAction SilentlyContinue
+    }
     $replayOutput | ForEach-Object { Write-Host "  | $_" }
     Confirm-Check "trix.exe replay --exit-after 3 exits 0 now that the daemon has disarmed" `
         ($replayExit -eq 0) "exit code=$replayExit"

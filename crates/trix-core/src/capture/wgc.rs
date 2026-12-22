@@ -11,7 +11,7 @@ use std::sync::mpsc::{self, Sender};
 
 use anyhow::{Result, anyhow};
 use windows_capture::{
-    capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
+    capture::{CaptureControl, Context, GraphicsCaptureApiError, GraphicsCaptureApiHandler},
     frame::Frame,
     graphics_capture_api::InternalCaptureControl,
     monitor::Monitor,
@@ -22,6 +22,7 @@ use windows_capture::{
 };
 
 use super::source::{Flow, FrameSink, MonitorInfo, SinkRef, SourceFrame};
+use crate::blocked::Blocked;
 
 /// A running WGC session. Owns the capture thread; dropping it without
 /// `stop` leaves that thread running, exactly as `CaptureControl` does.
@@ -108,7 +109,17 @@ impl<S: FrameSink> GraphicsCaptureApiHandler for Adapter<S> {
 /// Resolves Trix's zero-based monitor index to the crate's one-based one.
 fn monitor_for(monitor_index: u32) -> Result<Monitor> {
     Monitor::from_index(monitor_index as usize + 1)
-        .map_err(|e| anyhow!("monitor {monitor_index} not available: {e}"))
+        .map_err(|e| Blocked::Monitor { index: monitor_index, detail: e.to_string() }.into())
+}
+
+/// Keeps an error of our own whole. The crate wraps what the sink's setup
+/// returned, and formatting the wrapper would turn "no hardware encoder" into
+/// text that nothing further up recognises (see `blocked.rs`).
+fn start_error(error: GraphicsCaptureApiError<anyhow::Error>) -> anyhow::Error {
+    match error {
+        GraphicsCaptureApiError::NewHandlerError(ours) => ours.context("failed to start capture"),
+        other => anyhow!("failed to start capture: {other}"),
+    }
 }
 
 pub(super) fn monitor_info(monitor_index: u32) -> Result<MonitorInfo> {
@@ -140,8 +151,7 @@ pub(super) fn start<S: FrameSink>(
         ColorFormat::Bgra8,
         AdapterFlags { flags, publish },
     );
-    let control = Adapter::<S>::start_free_threaded(settings)
-        .map_err(|e| anyhow!("failed to start capture: {e}"))?;
+    let control = Adapter::<S>::start_free_threaded(settings).map_err(start_error)?;
     // Sent from `Adapter::new`, which has already run and succeeded by the
     // time `start_free_threaded` returns.
     let sink = published

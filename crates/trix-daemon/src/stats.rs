@@ -38,10 +38,10 @@ pub const STATS_POLL: Duration = Duration::from_millis(250);
 /// checked first because it is the cheap check and the common case: a daemon
 /// with no UI attached does no work here beyond waking up. **Nothing due yet**
 /// is checked second, and everything expensive lives below it: `stats_json`
-/// takes the `armed` lock, clones `EngineStatus`, issues a
+/// takes the `recorder` lock, clones `EngineStatus`, issues a
 /// `K32GetProcessMemoryInfo` syscall and builds an eleven-entry map, and at
 /// `stats_seconds = 3600` all but one in 14,400 of those samples would be
-/// thrown away — while contending four times a second for the same `armed`
+/// thrown away — while contending four times a second for the same `recorder`
 /// lock `clip` needs. **Nothing armed** is last, and is `stats_json` answering
 /// `None`: there are no counters to report, and the tick is skipped rather
 /// than broadcasting a payload of zeroes that a live meter would render as a
@@ -51,7 +51,7 @@ pub const STATS_POLL: Duration = Duration::from_millis(250);
 ///
 /// The thread runs for the life of the process and is never joined — like the
 /// shutdown watcher in `main.rs`, `std::process::exit` takes it with us. It
-/// holds only a `Weak<Daemon>`, takes the `clients` and `armed` locks briefly
+/// holds only a `Weak<Daemon>`, takes the `clients` and `recorder` locks briefly
 /// and one at a time, and cannot deadlock against a broadcast: it never holds
 /// one while taking the other.
 pub fn spawn_stats_thread(daemon: Arc<Daemon>, poll: Duration) -> Result<()> {
@@ -108,7 +108,7 @@ fn spawn_sampling(
                 }
 
                 // Below both gates: nothing above this line has measured
-                // anything or taken the `armed` lock.
+                // anything or taken the `recorder` lock.
                 let Some(data) = sample(&daemon) else { continue };
 
                 // `checked_add` rather than `+`: the interval comes from

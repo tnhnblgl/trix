@@ -368,8 +368,8 @@ fn analyze_f32(pcm: &[u8]) -> (f32, f32) {
     let mut peak = 0.0f32;
     let mut sum_sq = 0.0f64;
     let samples = pcm.len() / 4;
-    for chunk in pcm.chunks_exact(4) {
-        let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for chunk in pcm.as_chunks::<4>().0 {
+        let s = f32::from_le_bytes(*chunk);
         peak = peak.max(s.abs());
         sum_sq += f64::from(s) * f64::from(s);
     }
@@ -564,8 +564,9 @@ mod tests {
         let mut pcm = Vec::new();
         mixer.pump(3_000_000, &mut |_, data| pcm.extend_from_slice(data));
         assert_eq!(mixer.frames_emitted(), 9601);
+        let (frames, _) = pcm.as_chunks::<4>();
         let frames: Vec<_> =
-            pcm.chunks_exact(4).map(|frame| i16::from_le_bytes([frame[0], frame[1]])).collect();
+            frames.iter().map(|frame| i16::from_le_bytes([frame[0], frame[1]])).collect();
         assert_eq!(frames[0], 1000);
         assert_eq!(frames[4800], 2000);
         assert_eq!(frames[9600], 3000);

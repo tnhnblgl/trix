@@ -22,6 +22,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
 use windows::core::BOOL;
 
+use crate::blocked::Blocked;
+
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static FINALIZED: AtomicBool = AtomicBool::new(false);
 
@@ -95,10 +97,7 @@ pub fn acquire_single_instance() -> Result<SingleInstance> {
         let handle = CreateMutexW(None, false, &name).context("CreateMutexW")?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = CloseHandle(handle);
-            bail!(
-                "another trix capture session (record or replay) is already \
-                 running — stop it before starting a new one"
-            );
+            return Err(Blocked::Busy.into());
         }
         Ok(SingleInstance(handle))
     }

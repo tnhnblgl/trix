@@ -52,7 +52,7 @@ use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow};
 use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
@@ -71,6 +71,7 @@ use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::core::Interface as _;
 
 use super::source::{Flow, FrameSink, SinkRef, SourceFrame};
+use crate::blocked::Blocked;
 
 /// How long `AcquireNextFrame` waits before reporting no new frame.
 ///
@@ -216,10 +217,9 @@ fn resolve_output(factory: &IDXGIFactory1, monitor_index: u32) -> Result<Target>
         adapter_index += 1;
     }
 
-    bail!(
-        "monitor {monitor_index} does not exist — DXGI reports {seen} desktop-attached \
-         monitor(s). Run `trix probe` to list them."
-    )
+    let detail =
+        format!("DXGI reports {seen} desktop-attached monitor(s). Run `trix probe` to list them.");
+    Err(Blocked::Monitor { index: monitor_index, detail }.into())
 }
 
 fn wide_to_string(wide: &[u16]) -> String {
@@ -804,10 +804,10 @@ mod tests {
             assert_eq!(target.name, monitor.name, "monitor {} names disagree", monitor.index);
         }
 
-        assert!(
-            resolve_output(&factory, listed.len() as u32).is_err(),
-            "one past the end must be an error, not the last monitor again"
-        );
+        let error = resolve_output(&factory, listed.len() as u32)
+            .err()
+            .expect("one past the end must be an error, not the last monitor again");
+        assert_eq!(crate::blocked::problem(&error).reason, trix_proto::Reason::Monitor);
     }
 
     /// The pre-acquire wait. What matters is that the loop never sleeps

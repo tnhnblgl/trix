@@ -20,7 +20,7 @@
 //!
 //! **Why the pump thread.** A low-level hook is installed from a thread that
 //! pumps messages and its callback is delivered on that thread. The daemon
-//! already has exactly one such thread — the message-only window in
+//! already has exactly one such thread — the one of the hidden window in
 //! [`crate::window`] — so this module adds a hook, not a thread, and inherits
 //! that module's standing rule that the pump never blocks. That rule is load
 //! bearing here: Windows silently removes a hook whose callback overruns

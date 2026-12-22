@@ -63,10 +63,10 @@ fn apply_gain(pcm: &mut [u8], gain: f32) {
     if gain == 1.0 {
         return;
     }
-    for sample in pcm.chunks_exact_mut(2) {
-        let value = f32::from(i16::from_le_bytes([sample[0], sample[1]]));
+    for sample in pcm.as_chunks_mut::<2>().0 {
+        let value = f32::from(i16::from_le_bytes(*sample));
         let scaled = (value * gain).round().clamp(f32::from(i16::MIN), f32::from(i16::MAX));
-        sample.copy_from_slice(&(scaled as i16).to_le_bytes());
+        *sample = (scaled as i16).to_le_bytes();
     }
 }
 
@@ -78,14 +78,12 @@ fn apply_gain(pcm: &mut [u8], gain: f32) {
 /// glitch. Summing in i32 and clamping means a loud game plus a loud voice
 /// distorts; wrapping would invert the waveform and produce a scream.
 fn mix_into(dst: &mut [u8], src: &[u8], gain: f32) {
-    let common = dst.len().min(src.len());
-    let whole_samples = common - (common % 2);
-    let pairs = dst[..whole_samples].chunks_exact_mut(2).zip(src[..whole_samples].chunks_exact(2));
-    for (into, from) in pairs {
-        let a = i32::from(i16::from_le_bytes([into[0], into[1]]));
-        let b = (f32::from(i16::from_le_bytes([from[0], from[1]])) * gain).round() as i32;
+    // `zip` stops at the shorter of the two.
+    for (into, from) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src.as_chunks::<2>().0) {
+        let a = i32::from(i16::from_le_bytes(*into));
+        let b = (f32::from(i16::from_le_bytes(*from)) * gain).round() as i32;
         let sum = (a + b).clamp(i32::from(i16::MIN), i32::from(i16::MAX));
-        into.copy_from_slice(&(sum as i16).to_le_bytes());
+        *into = (sum as i16).to_le_bytes();
     }
 }
 
@@ -428,7 +426,7 @@ mod tests {
 
     /// Reads a little-endian i16 PCM buffer back into sample values.
     fn samples(pcm: &[u8]) -> Vec<i16> {
-        pcm.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()
+        pcm.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)).collect()
     }
 
     #[test]

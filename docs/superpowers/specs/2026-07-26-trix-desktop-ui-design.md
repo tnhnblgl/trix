@@ -157,8 +157,8 @@ left to be reverse-engineered out of `dispatch.rs`.
 
 | Command | Arguments | Returns (`data`) |
 |---|---|---|
-| `status` | — | `{armed, encoder, monitor_index, ring_seconds_used, ring_seconds_total, version, clip_dir}`. `encoder` is `null` when disarmed, and may be `null` for up to one engine tick after `arm` |
-| `arm` | — | the same object `status` returns. Idempotent: re-arming an armed daemon answers normally and broadcasts no `armed` event |
+| `status` | — | `{armed, state, problem, encoder, monitor_index, ring_seconds_used, ring_seconds_total, version, clip_dir}`. `encoder` is `null` when disarmed, and may be `null` for up to one engine tick after `arm`. `state` is `idle`, `ready`, `paused` or `not_recording`; `problem` is `{reason, message}` while it is `not_recording` and `null` otherwise, with `reason` one of `clip_dir`, `monitor`, `encoder`, `busy`, `capture`. `armed` is true exactly when `state` is `ready`. `state` and `problem` are new in 2.0 |
+| `arm` | — | the same object `status` returns. Idempotent: re-arming an armed daemon answers normally and broadcasts no `armed` event. Since 2.0 a failed `arm` still answers with its error, and the daemon then keeps trying on its own until it works or a client sends `disarm` |
 | `disarm` | — | `{}`. Idempotent: disarming an idle daemon is `ok:true` and broadcasts nothing |
 | `clip` | — | the `ClipMeta` (§5.2) of the clip just saved, bare. An empty ring is an *error* response, not an `ok` with no clip |
 | `config.get` | — | every `Config` key, plus `clip_dir_resolved` — the absolute directory an empty `clip_dir` actually resolves to — and `config_file_exists` — whether this daemon's config file is present on disk (§7.4: no file means first run). Like `clip_dir_resolved`, `config_file_exists` is not a config key and is not settable. **`autostart` is read live from the registry, not from the config file** (§7.3): a user who deleted the `Run` entry by hand has disabled autostart whatever the file says, so the file's value is advisory and this is the answer to trust |
@@ -180,8 +180,13 @@ reaching the filesystem.
 
 ### 4.4 Events
 
-`armed`, `disarmed`, `clip_saved`, `hotkey_pressed`, `hotkey_rebound`, `config_changed`,
-`export_progress`, `export_done`, `error`, and `stats`.
+`armed`, `disarmed`, `state_changed`, `clip_saved`, `hotkey_pressed`, `hotkey_rebound`,
+`config_changed`, `export_progress`, `export_done`, `error`, and `stats`.
+
+`state_changed` (2.0) carries `{state, problem}` as `status` does and is sent on every change of
+either. `armed` and `disarmed` are sent when `state` becomes `ready` and stops being `ready`,
+whatever the cause: a lost screen counts as `disarmed` after five seconds, and `armed` follows when
+recording works again.
 
 `clip_saved` carries the saved `ClipMeta` plus `removed_ids` for clips pruned by the storage
 ceiling, and `library_total` / `library_bytes` for the resulting cached library. Clients reconcile

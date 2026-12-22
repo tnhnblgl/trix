@@ -23,6 +23,7 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::core::Interface;
 
+use crate::blocked::Blocked;
 use crate::encode::mf::{
     RecorderSettings, allocated_string, apply_rate_control, set_codec_u32, video_type,
 };
@@ -373,7 +374,7 @@ fn activate_hardware_encoder(device: &ID3D11Device) -> Result<(IMFTransform, IMF
         )
         .context("MFTEnum2")?;
         if count == 0 || activates.is_null() {
-            bail!("no hardware H.264 encoder on the capture adapter");
+            return Err(Blocked::Encoder.into());
         }
 
         // Take ownership of the first (best) activate; free the rest + array.

@@ -11,12 +11,13 @@
 
 use std::sync::{
     Arc, Mutex,
-    mpsc::{Sender, channel},
+    mpsc::{Receiver, Sender, channel},
 };
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use anyhow::{Context as _, Result, anyhow};
-use trix_proto::{ClipMeta, ShotMeta};
+use trix_proto::{ClipMeta, Problem, ShotMeta};
 
 use crate::{capture::audio::AudioGains, config::Config, replay};
 
@@ -53,6 +54,28 @@ pub struct EngineStatus {
     pub frames: u64,
     pub dropped: u64,
     pub paced: u64,
+    /// Set while there is no live capture session to record from.
+    pub interruption: Option<Interruption>,
+}
+
+/// Capture was running and is gone; the rebuild loop is trying to bring it
+/// back. Nothing is being recorded meanwhile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Interruption {
+    /// When it went.
+    pub since: Instant,
+    /// Why, as the newest attempt saw it.
+    pub problem: Problem,
+}
+
+impl EngineStatus {
+    /// Keeps the first moment and takes the newest reason: a driver reset that
+    /// turns out to be an unplugged monitor should end up saying so.
+    pub(crate) fn interrupted(&mut self, problem: Problem) {
+        let since = self.interruption.take().map_or_else(Instant::now, |earlier| earlier.since);
+        self.interruption = Some(Interruption { since, problem });
+        self.ring_seconds_used = 0.0;
+    }
 }
 
 /// An armed engine running on its own thread.
@@ -67,7 +90,6 @@ impl EngineHandle {
     /// answering an `arm` command can report "no hardware encoder available"
     /// synchronously instead of optimistically claiming success.
     pub fn spawn(config: Config, gains: Arc<AudioGains>) -> Result<Self> {
-        let (tx, rx) = channel();
         // The readiness channel carries the first session's status, not just a
         // unit: it already fires at exactly the moment capture goes live, and
         // widening it is cheaper and less racy than a second handshake.
@@ -80,10 +102,9 @@ impl EngineHandle {
         }));
         let thread_status = Arc::clone(&status);
 
-        let join = std::thread::Builder::new()
-            .name("trix-engine".into())
-            .spawn(move || replay::run_driven(&config, gains, rx, thread_status, Some(ready_tx)))
-            .context("failed to spawn the engine thread")?;
+        let mut engine = Self::start_with(Arc::clone(&status), move |commands| {
+            replay::run_driven(&config, gains, commands, thread_status, Some(ready_tx))
+        })?;
 
         // A failure before the first session starts arrives here; a failure
         // after it is handled by the rebuild loop and surfaces on stop().
@@ -95,17 +116,40 @@ impl EngineHandle {
                 // encoder, a 0x0 geometry, and — during a rebuild — a stale
                 // snapshot in which a dead ring looks fully buffered.
                 *status.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = first;
-                Ok(Self { tx, status, join: Some(join) })
+                Ok(engine)
             }
             Ok(Err(e)) => Err(e),
             // The channel closed without a message: the thread ended before it
             // could report. Its own Result is the better error.
-            Err(_) => match join.join() {
-                Ok(Err(e)) => Err(e),
-                Ok(Ok(())) => Err(anyhow!("engine thread ended before capture started")),
-                Err(_) => Err(anyhow!("engine thread panicked during startup")),
+            Err(_) => match engine.join.take().map(JoinHandle::join) {
+                Some(Ok(Err(e))) => Err(e),
+                Some(Err(_)) => Err(anyhow!("engine thread panicked during startup")),
+                Some(Ok(Ok(()))) | None => {
+                    Err(anyhow!("engine thread ended before capture started"))
+                }
             },
         }
+    }
+
+    /// Runs `body` as the engine's thread. [`Self::spawn`] is this with a real
+    /// recording. The daemon's tests bring a body of their own, because a real
+    /// one needs a screen, an encoder and the only recording slot there is.
+    pub fn start_with(
+        status: Arc<Mutex<EngineStatus>>,
+        body: impl FnOnce(Receiver<EngineCommand>) -> Result<()> + Send + 'static,
+    ) -> Result<Self> {
+        let (tx, commands) = channel();
+        let join = std::thread::Builder::new()
+            .name("trix-engine".into())
+            .spawn(move || body(commands))
+            .context("failed to spawn the engine thread")?;
+        Ok(Self { tx, status, join: Some(join) })
+    }
+
+    /// Whether the engine's thread is over. Nobody having called
+    /// [`Self::stop`], that means it gave up, and `stop` returns why.
+    pub fn is_finished(&self) -> bool {
+        self.join.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     /// The latest snapshot the control loop published. A poisoned lock is
@@ -173,6 +217,24 @@ mod tests {
         assert_eq!(status.ring_seconds_used, 0.0);
         assert_eq!(status.ring_seconds_total, 0);
         assert_eq!((status.frames, status.dropped, status.paced), (0, 0, 0));
+        assert!(status.interruption.is_none());
+    }
+
+    /// The rebuild loop gives up after a minute without a screen, and then this
+    /// is the only thing that tells a caller still holding the handle.
+    #[test]
+    fn an_engine_that_ended_by_itself_says_so() {
+        let engine = EngineHandle::start_with(Arc::default(), |_commands| {
+            Err(anyhow!("the display went away"))
+        })
+        .expect("a thread");
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !engine.is_finished() {
+            assert!(Instant::now() < deadline, "a finished thread must be seen as one");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(engine.clip().is_err(), "there is nobody left to answer");
+        assert_eq!(engine.stop().unwrap_err().to_string(), "the display went away");
     }
 
     /// `arm` must answer with the encoder it got, not `null`.
@@ -216,13 +278,15 @@ mod tests {
             gpu_priority: "normal".into(),
             ..Config::default()
         };
-        let error = match EngineHandle::spawn(config, AudioGains::new(100, 100)) {
+        let problem = match EngineHandle::spawn(config, AudioGains::new(100, 100)) {
             Ok(_) => panic!("monitor 99 must not produce a live engine"),
-            Err(e) => format!("{e:#}"),
+            Err(e) => crate::blocked::problem(&e),
         };
+        assert_eq!(problem.reason, trix_proto::Reason::Monitor);
         assert!(
-            error.contains("monitor 99 not available"),
-            "the caller needs the real reason, got: {error}"
+            problem.message.contains("monitor 99 not available"),
+            "the caller needs the real reason, got: {}",
+            problem.message
         );
     }
 }

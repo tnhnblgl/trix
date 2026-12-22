@@ -115,11 +115,13 @@ fn read_sz(key: &Key, name: &str) -> Option<String> {
         return None;
     }
     // REG_SZ is UTF-16, and the terminating NUL is part of the stored value.
-    // `chunks_exact` drops a trailing odd byte rather than panicking on a
+    // `as_chunks` leaves a trailing odd byte out rather than panicking on a
     // value some other program wrote at an odd length.
     let wide: Vec<u16> = bytes[..len as usize]
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
         .take_while(|&unit| unit != 0)
         .collect();
     Some(String::from_utf16_lossy(&wide))

@@ -3,7 +3,7 @@
 //! Events are broadcast here rather than inside [`Daemon`] for two reasons.
 //! The state type stays free of transport concerns, and — the load-bearing
 //! one — every broadcast happens *after* the state method has returned and
-//! released the `armed` lock, which is what makes the lock ordering documented
+//! released the `recorder` lock, which is what makes the lock ordering documented
 //! in `state.rs` true by construction rather than by discipline.
 
 use std::sync::Arc;

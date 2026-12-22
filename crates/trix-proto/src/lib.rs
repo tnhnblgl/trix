@@ -10,9 +10,11 @@
 
 pub mod command;
 pub mod message;
+pub mod state;
 
 pub use command::{Command, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT};
 pub use message::{
     ClipMeta, Event, MAX_LINE_BYTES, RESERVED_ID, Request, Response, ShotMeta, decode_request,
     encode_line,
 };
+pub use state::{Problem, Reason, RecorderState, StateReport};

@@ -3,8 +3,8 @@
 //! Two Win32 facilities the daemon needs are bound to a window and a message
 //! queue: `Shell_NotifyIconW` (Task 8) delivers tray callbacks to an `HWND`,
 //! and `RegisterHotKey` posts `WM_HOTKEY` to the registering *thread's* queue.
-//! Both are served by the single message-only window created here, so stage 3
-//! adds one thread rather than two.
+//! Both are served by the single hidden window created here, so stage 3 adds
+//! one thread rather than two.
 //!
 //! **The pump thread never calls into `Daemon`.** `Daemon::clip` blocks for a
 //! multi-second mux and `Daemon::arm` for a multi-second capture startup; a
@@ -28,14 +28,15 @@ use anyhow::{Context as _, Result};
 use serde_json::{Map, Value};
 use trix_core::config::HotkeyMode;
 use trix_core::control::Hotkey;
-use trix_proto::Event;
+use trix_proto::{Event, RecorderState, StateReport};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
+use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, WM_APP, WM_CLOSE, WM_HOTKEY,
+    WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::HSTRING;
 
@@ -44,14 +45,18 @@ use crate::hook;
 use crate::state::Daemon;
 use crate::tray::{self, Tray};
 
-/// What the tray icon is currently showing, and what the menu's toggle item
-/// reads. The pump reads this instead of taking `Daemon`'s `armed` mutex —
-/// that mutex is held across engine startup and teardown, and blocking the
-/// pump on it is exactly what this module's comment forbids.
-static ARMED_MIRROR: AtomicBool = AtomicBool::new(false);
+/// What the tray icon is currently showing, and what the menu's first item
+/// goes by. The pump reads this instead of asking `Daemon` — whose lock is held
+/// across engine startup and teardown, and blocking the pump on it is exactly
+/// what this module's comment forbids. This one is only ever held for a copy.
+static SHOWN: Mutex<StateReport> = Mutex::new(StateReport::of(RecorderState::Idle));
+
+fn shown() -> StateReport {
+    SHOWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+}
 
 /// The pump's window, for code that is not on the pump thread. Zero until the
-/// window exists, which is what makes [`publish_armed`] a no-op in unit tests
+/// window exists, which is what makes [`publish_state`] a no-op in unit tests
 /// and in `trix.exe`, neither of which has a tray.
 static WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -129,11 +134,11 @@ pub enum Action {
     /// The screenshot hotkey was pressed. Like [`Self::Clip`] this has no tray
     /// menu item, so `WM_HOTKEY` is the only thing that produces it.
     Screenshot,
-    /// Tray menu's arm/disarm item. Which of the two it produces is decided
-    /// where the menu is built, from the same `ARMED_MIRROR` read that chose
-    /// the item's label -- there is deliberately no "toggle" variant, because
-    /// one would have to re-read the mirror on the worker thread and could
-    /// then act on a state the user never saw.
+    /// Tray menu's first item. Which of the two it produces is decided where
+    /// the menu is built, from the same read that chose the item's label (see
+    /// [`toggle_item`]) -- there is deliberately no "toggle" variant, because
+    /// one would have to read the state again on the worker thread and could
+    /// then act on one the user never saw.
     Arm,
     Disarm,
     /// Tray menu's "Open Trix" and a left click on the icon: launch the
@@ -223,9 +228,10 @@ pub(crate) fn offer(tx: &SyncSender<Action>, action: Action) -> bool {
 
 /// Posted to the window to ask its pump to exit.
 pub(crate) const WM_TRIX_QUIT: u32 = WM_APP + 0x10;
-/// Posted to the window when the daemon arms or disarms; `wparam` is the new
-/// state. The icon is only ever changed on the thread that owns it.
-pub(crate) const WM_TRIX_ARMED: u32 = WM_APP + 0x11;
+/// Posted to the window when [`SHOWN`] has changed; `wparam` is 1 if that also
+/// takes a Windows notification. The icon is only ever changed on the thread
+/// that owns it.
+pub(crate) const WM_TRIX_STATE: u32 = WM_APP + 0x11;
 /// Asks the pump to re-register whichever hotkeys are pending in
 /// [`PENDING_HOTKEY`] — one message can cover a rebind of either key, or both.
 pub(crate) const WM_TRIX_REHOTKEY: u32 = WM_APP + 0x12;
@@ -379,26 +385,37 @@ thread_local! {
     static CLIENTS: std::cell::RefCell<Option<Arc<Clients>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Records the armed state and asks the pump to repaint the tray icon.
+/// Hands the pump the recorder's state to show, and with `notify` also asks for
+/// a Windows notification about it.
 ///
-/// Called from wherever the state actually changes — `Daemon::arm` and
-/// `Daemon::disarm` — rather than from the tray's own handler, so the icon is
-/// still correct when something else arms the daemon: the control socket
-/// today, the desktop UI in stage 4. A tray icon that only tracks its own menu
-/// would show "idle" through a UI-initiated recording.
-pub fn publish_armed(armed: bool) {
-    ARMED_MIRROR.store(armed, Ordering::Relaxed);
+/// Called by `Daemon::publish_state`, which every change passes through, rather
+/// than from the tray's own handler: an icon that only tracks its own menu would
+/// show "idle" through a recording the window started, and "ready" over one that
+/// was lost.
+pub fn publish_state(report: &StateReport, notify: bool) {
     let hwnd = WINDOW_HWND.load(Ordering::Relaxed);
     if hwnd == 0 {
         return; // no window: unit tests, and `trix.exe`
     }
+    *SHOWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = report.clone();
     unsafe {
         let _ = PostMessageW(
             Some(HWND(hwnd as *mut core::ffi::c_void)),
-            WM_TRIX_ARMED,
-            WPARAM(usize::from(armed)),
+            WM_TRIX_STATE,
+            WPARAM(usize::from(notify)),
             LPARAM(0),
         );
+    }
+}
+
+/// The tray menu's first item in each state: what it says, and what a click on
+/// it does.
+fn toggle_item(state: RecorderState) -> (&'static str, Action) {
+    match state {
+        RecorderState::Idle => ("Start recording", Action::Arm),
+        RecorderState::Ready => ("Pause", Action::Disarm),
+        RecorderState::Paused => ("Resume", Action::Arm),
+        RecorderState::NotRecording => ("Try again", Action::Arm),
     }
 }
 
@@ -663,11 +680,13 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
-        WM_TRIX_ARMED => {
-            let armed = wparam.0 != 0;
+        WM_TRIX_STATE => {
             TRAY.with(|t| {
                 if let Some(tray) = t.borrow_mut().as_mut() {
-                    tray.set_armed(armed);
+                    tray.set_report(shown());
+                    if wparam.0 != 0 {
+                        tray.announce();
+                    }
                 }
             });
             LRESULT(0)
@@ -718,23 +737,21 @@ unsafe extern "system" fn wnd_proc(
             // Without NOTIFYICON_VERSION_4 (which we do not ask for) the
             // callback's lparam is the mouse message itself.
             let action = match lparam.0 as u32 {
-                // Left click opens the UI.
-                WM_LBUTTONUP => Some(Action::OpenApp),
+                // Left click opens the UI, and so does a click on the
+                // notification, which offers exactly that.
+                WM_LBUTTONUP | NIN_BALLOONUSERCLICK => Some(Action::OpenApp),
                 WM_RBUTTONUP => {
                     // The menu is modal and pumps its own messages, but it is
                     // driven by the user and returns promptly, so it is the
                     // one thing this thread is allowed to do inline.
-                    let armed = ARMED_MIRROR.load(Ordering::Relaxed);
-                    match unsafe { tray::show_menu(hwnd, armed) } {
-                        // Decided here, from the same read that labelled the
-                        // item, rather than re-read on the worker thread: an
-                        // `arm` from the socket or the UI takes seconds and
-                        // publishes at the end, so it can flip the mirror
-                        // while this menu is open. Deciding later turned a
-                        // click on "Arm" into a disarm.
-                        Some(tray::ID_TOGGLE) => {
-                            Some(if armed { Action::Disarm } else { Action::Arm })
-                        }
+                    let (label, toggle) = toggle_item(shown().state);
+                    match unsafe { tray::show_menu(hwnd, label) } {
+                        // Decided above, with the label, rather than read
+                        // again now: an `arm` from the socket or the UI takes
+                        // seconds and publishes at the end, so the state can
+                        // change while this menu is open. Deciding later
+                        // turned a click on "Arm" into a disarm.
+                        Some(tray::ID_TOGGLE) => Some(toggle),
                         Some(tray::ID_OPEN_UI) => Some(Action::OpenApp),
                         Some(tray::ID_OPEN_FOLDER) => Some(Action::OpenClipsFolder),
                         Some(tray::ID_CHANGE_FOLDER) => Some(Action::ChangeClipsFolder),
@@ -755,6 +772,14 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TRIX_QUIT => {
             unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        // Somebody outside asks Trix to close: an installer, or `taskkill`.
+        // Windows' own answer would be to destroy this window and leave a
+        // recorder running without an icon or hotkeys.
+        WM_CLOSE => {
+            tracing::info!("asked to close");
+            trix_core::control::request_shutdown();
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -807,11 +832,7 @@ pub fn spawn(
                 }
             };
             WINDOW_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
-            // A message-only window cannot be found with `FindWindowEx` from
-            // another process, so this line is the only way anything outside
-            // the daemon can name it — which is what diagnosing "the tray
-            // icon never appeared" needs.
-            tracing::debug!(hwnd = hwnd.0 as isize, "message-only window created");
+            tracing::debug!(hwnd = hwnd.0 as isize, "hidden window created");
 
             // Registered before the icon is added, so a shell that restarts
             // during startup is still caught.
@@ -823,7 +844,7 @@ pub fn spawn(
                 },
                 Ordering::Relaxed,
             );
-            match unsafe { Tray::add(hwnd) } {
+            match unsafe { Tray::add(hwnd, shown()) } {
                 Ok(tray) => TRAY.with(|t| *t.borrow_mut() = Some(tray)),
                 // The daemon is still fully usable over the pipe and the
                 // hotkey without an icon, so this is not worth refusing to
@@ -879,10 +900,13 @@ pub fn spawn(
     Ok(WindowHandle { hwnd, join: Some(join), finished })
 }
 
-/// Registers the class (idempotent per process) and creates a message-only
-/// window. `HWND_MESSAGE` gives a window with no taskbar presence, no paint
-/// cycle, and no z-order — it exists purely to receive messages, which is
-/// exactly what the hotkey and the tray need.
+/// Registers the class (idempotent per process) and creates the window, which
+/// is never shown: it exists purely to receive messages.
+///
+/// A hidden top-level window and not a message-only one (`HWND_MESSAGE`), as it
+/// was until 2.0. Windows broadcasts to top-level windows only, so
+/// `TaskbarCreated` never arrived: an icon was gone for good once Explorer
+/// restarted, and never appeared when Trix was up before the taskbar at login.
 unsafe fn create_window() -> Result<HWND> {
     let class = HSTRING::from("TrixDaemonWindow");
     let instance = unsafe { GetModuleHandleW(None) }.context("GetModuleHandleW")?;
@@ -897,15 +921,15 @@ unsafe fn create_window() -> Result<HWND> {
     unsafe { RegisterClassW(&wc) };
     let hwnd = unsafe {
         CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            WS_EX_TOOLWINDOW,
             windows::core::PCWSTR(class.as_ptr()),
             &HSTRING::from("Trix"),
-            WINDOW_STYLE(0),
+            WS_POPUP,
             0,
             0,
             0,
             0,
-            Some(HWND_MESSAGE),
+            None,
             None,
             Some(instance.into()),
             None,
@@ -992,8 +1016,18 @@ pub fn handle_action(daemon: &Arc<Daemon>, action: Action) {
                 }),
             ));
         }
-        Action::Arm => set_armed(daemon, true),
-        Action::Disarm => set_armed(daemon, false),
+        // Both take seconds, which is why they only ever run on the worker
+        // thread, and `Daemon` publishes the result of either.
+        Action::Arm => {
+            if let Err(e) = daemon.arm_from_tray() {
+                tracing::warn!(error = %format!("{e:#}"), "the tray could not start recording");
+            }
+        }
+        Action::Disarm => {
+            if let Err(e) = daemon.disarm() {
+                tracing::warn!(error = %format!("{e:#}"), "the tray could not pause recording");
+            }
+        }
         Action::OpenApp => open_app(daemon),
         Action::OpenClipsFolder => open_clips_folder(daemon),
         Action::ChangeClipsFolder => change_clips_folder(daemon),
@@ -1214,21 +1248,25 @@ fn choose_clip_sound(daemon: &Arc<Daemon>) {
     }
 }
 
-/// Arms or disarms, and lets `Daemon` publish the result. Both calls are
-/// multi-second, which is why this only ever runs on the worker thread.
-fn set_armed(daemon: &Arc<Daemon>, armed: bool) {
-    let result = if armed { daemon.arm().map(|_| ()) } else { daemon.disarm().map(|_| ()) };
-    if let Err(e) = result {
-        let verb = if armed { "arm" } else { "disarm" };
-        tracing::warn!(error = %format!("{e:#}"), "the tray could not {verb} the daemon");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc::sync_channel;
 
     use super::*;
+
+    /// The item must say what it is about to do. Nothing else tells a user
+    /// whether the click starts a recording or ends one.
+    #[test]
+    fn the_first_menu_item_does_what_it_says() {
+        for (state, label, action) in [
+            (RecorderState::Idle, "Start recording", Action::Arm),
+            (RecorderState::Ready, "Pause", Action::Disarm),
+            (RecorderState::Paused, "Resume", Action::Arm),
+            (RecorderState::NotRecording, "Try again", Action::Arm),
+        ] {
+            assert_eq!(toggle_item(state), (label, action), "{state:?}");
+        }
+    }
 
     /// The pump must never block on a full action queue. A user mashing the
     /// hotkey during a slow mux would otherwise freeze the tray icon and the

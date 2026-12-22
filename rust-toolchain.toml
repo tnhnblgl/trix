@@ -1,0 +1,7 @@
+# One Rust version for the recorder, the window and the release build.
+# 1.100.1 because gpui 0.3 needs it: docs/superpowers/specs/
+# 2026-12-18-trix-native-app-design.md, sections 2 and 5.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy"]

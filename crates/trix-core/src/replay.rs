@@ -18,10 +18,11 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use trix_proto::{ClipMeta, ShotMeta};
+use trix_proto::{ClipMeta, Problem, Reason, ShotMeta};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 
 use crate::{
+    blocked,
     capture::audio::{
         AudioGains, AudioMixer, ENCODER_BLOCK_ALIGN, SAMPLE_RATE, SILENCE_GRACE_100NS,
         dur_100ns_to_frames, frames_to_100ns,
@@ -727,7 +728,25 @@ enum SessionEnd {
     Shutdown,
     /// The capture item closed or the pipeline errored (monitor unplug,
     /// display topology change, GPU driver reset): eligible for rebuild.
-    Died,
+    /// Carries the pipeline's error, if it left one.
+    Died(Option<anyhow::Error>),
+}
+
+/// How long the display gets to settle before capture is rebuilt.
+const SETTLE: Duration = Duration::from_secs(2);
+/// A session that lasted this long worked. What ends it is a new event, not
+/// the previous one still going on.
+const PROVEN: Duration = Duration::from_secs(10);
+/// How many tries in a row may fail before the engine gives up.
+const MAX_FAILURES: u32 = 30;
+
+/// Whether a running session counts as recording again after a loss.
+///
+/// Normally at once. After three short-lived sessions in a row the next one
+/// has to last first: an engine that comes up and dies every few seconds wipes
+/// the replay each time, and must not look like one that is recording.
+fn settled(failures: u32, session_age: Duration) -> bool {
+    failures < 3 || session_age >= PROVEN
 }
 
 pub fn run(config: &Config, options: ReplayOptions) -> Result<()> {
@@ -801,11 +820,8 @@ fn run_driven_inner(
 ) -> Result<()> {
     let run_started = Instant::now();
     let mut auto_clip_fired = false;
-    let mut ever_ran = false;
-    let mut failures = 0u32;
-    loop {
-        let session_started = Instant::now();
-        match run_session(
+    rebuild_loop(commands, status, SETTLE, options.print_clips, |failures| {
+        run_session(
             config,
             gains,
             &options,
@@ -815,19 +831,47 @@ fn run_driven_inner(
             ready,
             run_started,
             &mut auto_clip_fired,
-        ) {
+            failures,
+        )
+    })
+}
+
+/// The loop itself, apart from what a session is, so that a test can run it
+/// without a screen. `session` is told how many tries in a row have failed.
+fn rebuild_loop(
+    commands: &Receiver<EngineCommand>,
+    status: &Mutex<EngineStatus>,
+    settle: Duration,
+    print: bool,
+    mut session: impl FnMut(u32) -> Result<SessionEnd>,
+) -> Result<()> {
+    let interrupted = |problem| {
+        status.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).interrupted(problem);
+    };
+    let mut ever_ran = false;
+    let mut failures = 0u32;
+    loop {
+        let session_started = Instant::now();
+        match session(failures) {
             Ok(SessionEnd::Shutdown) => return Ok(()),
-            Ok(SessionEnd::Died) => {
+            Ok(SessionEnd::Died(error)) => {
                 ever_ran = true;
+                interrupted(error.as_ref().map_or_else(
+                    || Problem {
+                        reason: Reason::Capture,
+                        message: "the capture session closed".to_string(),
+                    },
+                    blocked::problem,
+                ));
                 // A session that held for a while earns its failure budget
                 // back; one dying right after a rebuild burns it.
-                if session_started.elapsed() >= Duration::from_secs(10) {
+                if session_started.elapsed() >= PROVEN {
                     failures = 0;
                 } else {
                     failures += 1;
                 }
-                // Gated on the same signal the banner at the bottom of
-                // `start_session` uses. `run_driven` passes `print_clips:
+                // `print` is the same signal the banner at the bottom of
+                // `start_session` goes by. `run_driven` passes `print_clips:
                 // false` precisely so the daemon stays silent on stdout, and
                 // this line escaped it. Beyond the inconsistency, `println!`
                 // panics when the write fails, and this is a `panic = "abort"`
@@ -836,7 +880,7 @@ fn run_driven_inner(
                 // redirection) would abort here, holding a live replay ring,
                 // the first time a display change reached this line. The CLI's
                 // wording is unchanged.
-                if options.print_clips {
+                if print {
                     println!(
                         "capture session lost (display change / device reset?) — \
                          rebuilding, replay ring restarts empty"
@@ -852,7 +896,8 @@ fn run_driven_inner(
             Err(e) => {
                 failures += 1;
                 tracing::warn!("rebuild attempt failed: {e:#}");
-                if failures >= 30 {
+                interrupted(blocked::problem(&e));
+                if failures >= MAX_FAILURES {
                     return Err(e.context("capture could not be rebuilt after repeated attempts"));
                 }
             }
@@ -862,7 +907,7 @@ fn run_driven_inner(
         // (their reply channels close, which `EngineHandle::clip` reports as
         // "capture is rebuilding"). A `Stop` still has to be honoured — the
         // caller that sent it is blocked waiting for this thread to end.
-        let wait_until = Instant::now() + Duration::from_secs(2);
+        let wait_until = Instant::now() + settle;
         while Instant::now() < wait_until {
             if control::shutdown_requested() {
                 return Ok(());
@@ -872,7 +917,7 @@ fn run_driven_inner(
                     return Ok(());
                 }
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(settle.min(Duration::from_millis(100)));
         }
     }
 }
@@ -953,6 +998,7 @@ fn run_session(
     ready: &mut Option<Sender<Result<EngineStatus>>>,
     run_started: Instant,
     auto_clip_fired: &mut bool,
+    failures: u32,
 ) -> Result<SessionEnd> {
     // Exactly one message goes out on the ready channel, from exactly these
     // two places: the setup error below, or the success just after it. Every
@@ -990,9 +1036,11 @@ fn run_session(
             frames: 0,
             dropped: 0,
             paced: 0,
+            interruption: None,
         }));
     }
 
+    let live_since = Instant::now();
     let mut session_died = false;
     // Set on a mid-loop failure that must still reach the caller. It cannot
     // propagate with `?` from inside the loop: that would jump straight out
@@ -1065,6 +1113,9 @@ fn run_session(
                         status.frames = session.frames;
                         status.dropped = session.frames_dropped;
                         status.paced = session.frames_paced;
+                        if settled(failures, live_since.elapsed()) {
+                            status.interruption = None;
+                        }
                     }
                 }
                 if let Some(secs) = options.auto_clip_secs
@@ -1105,16 +1156,105 @@ fn run_session(
         }
     }
     if session_died {
-        if let Err(e) = capture.wait() {
+        let error = capture.wait().err();
+        if let Some(e) = &error {
             tracing::warn!("capture session failed: {e:#}");
         }
-    } else if let Err(e) = capture.stop() {
+        return Ok(SessionEnd::Died(error));
+    }
+    if let Err(e) = capture.stop() {
         tracing::warn!("failed to stop capture: {e:#}");
     }
-    if let Some(e) = pending_error {
-        return Err(e);
+    match pending_error {
+        Some(e) => Err(e),
+        None => Ok(SessionEnd::Shutdown),
     }
-    Ok(if session_died { SessionEnd::Died } else { SessionEnd::Shutdown })
+}
+
+#[cfg(test)]
+mod rebuild_tests {
+    use super::*;
+    use crate::{blocked::Blocked, engine::Interruption};
+
+    const QUICK: Duration = Duration::from_millis(1);
+
+    fn recording() -> Mutex<EngineStatus> {
+        Mutex::new(EngineStatus { ring_seconds_used: 12.0, ..EngineStatus::default() })
+    }
+
+    fn interruption(status: &Mutex<EngineStatus>) -> Option<Interruption> {
+        status.lock().unwrap().interruption.clone()
+    }
+
+    /// A monitor that is pulled out and stays out: reported from the moment the
+    /// session died, with the reason that turned out to be the real one, until
+    /// the loop gives up.
+    #[test]
+    fn a_lost_screen_is_reported_from_its_first_moment_with_its_newest_reason() {
+        let (_tx, commands) = channel();
+        let status = recording();
+        let mut tries = 0;
+        let mut first = None;
+        let result = rebuild_loop(&commands, &status, QUICK, false, |_| {
+            tries += 1;
+            match tries {
+                1 => Ok(SessionEnd::Died(None)),
+                2 => {
+                    first = interruption(&status);
+                    Err(anyhow!("the device was removed"))
+                }
+                _ => Err(Blocked::Monitor { index: 1, detail: "unplugged".into() }.into()),
+            }
+        });
+
+        let error = format!("{:#}", result.expect_err("a screen that stays away ends the loop"));
+        assert!(error.contains("monitor 1 not available"), "{error}");
+        assert_eq!(tries, MAX_FAILURES, "the same patience as before");
+
+        let first = first.expect("reported as soon as the session died");
+        assert_eq!(first.problem.reason, Reason::Capture);
+        let last = interruption(&status).expect("still reported at the end");
+        assert_eq!(last.since, first.since, "one gap, not thirty");
+        assert_eq!(last.problem.reason, Reason::Monitor, "the newest reason is the useful one");
+        assert_eq!(status.lock().unwrap().ring_seconds_used, 0.0, "the replay went with it");
+    }
+
+    #[test]
+    fn a_recording_that_never_worked_is_not_rebuilt() {
+        let (_tx, commands) = channel();
+        let status = recording();
+        let mut tries = 0;
+        let result = rebuild_loop(&commands, &status, QUICK, false, |_| {
+            tries += 1;
+            Err(anyhow!("no encoder"))
+        });
+        assert_eq!(result.unwrap_err().to_string(), "no encoder", "in its own words");
+        assert_eq!(tries, 1);
+        assert!(interruption(&status).is_none(), "nothing was running, so nothing was lost");
+    }
+
+    /// The caller of `stop` is blocked until this loop ends.
+    #[test]
+    fn stop_is_heard_while_waiting_for_the_display() {
+        let (tx, commands) = channel();
+        tx.send(EngineCommand::Stop).unwrap();
+        let mut tries = 0;
+        let result = rebuild_loop(&commands, &recording(), Duration::from_secs(600), false, |_| {
+            tries += 1;
+            Ok(SessionEnd::Died(None))
+        });
+        assert!(result.is_ok());
+        assert_eq!(tries, 1, "it must not have waited for another session");
+    }
+
+    #[test]
+    fn a_session_that_keeps_dying_does_not_count_as_recording() {
+        let just_started = Duration::from_millis(250);
+        assert!(settled(0, just_started), "a changed resolution is over when frames flow again");
+        assert!(settled(2, just_started));
+        assert!(!settled(3, just_started), "three in a row are a fault, not a hiccup");
+        assert!(settled(3, PROVEN), "until one of them lasts");
+    }
 }
 
 #[cfg(test)]

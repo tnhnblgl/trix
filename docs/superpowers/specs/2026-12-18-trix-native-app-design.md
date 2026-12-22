@@ -1,0 +1,329 @@
+# Trix 2.0: one native app — design
+
+**Status: approved by the user, 2026-12-18.** Not committed. Each step in §12 gets its own implementation plan.
+
+Mockups (private canvas): https://claude.ai/artifact/XSv5S25YW4qPGKhVHQTrjS — boards `Main`, `ClipPage` and `Settings` are direction A, "Studio", which the user chose. `Telemetry` and `System` were not chosen.
+
+## 1. Goal
+
+Replace the Tauri + Svelte + WebView2 window with a native one drawn by gpui, in the Studio design, and turn Trix's three programs into one `Trix.exe`. Keep the motto: "for people whose PC cannot spare the frames".
+
+Why: the user finds today's UI amateurish and wants maximum performance. Measured on this machine, library screen, 202 clips (Phase 0 spike, 2026-12-15..17; cycles = million CPU cycles per second):
+
+| | Today (Tauri) | gpui spike |
+|---|---|---|
+| Memory | 372–388 MB | 68 MB |
+| Processes | 7 | 1 |
+| Time to content | 0.5–0.8 s | 0.23–0.28 s |
+| Idle, window visible | 7.7 | 2.0–2.3 |
+| Idle, minimised | 4.9 | 1.8–2.5 |
+
+## 2. Decisions
+
+**The user's decisions** (2026-12-17 and 18):
+
+1. The new UI ships only when it does everything the old one does. One switch, in **2.0**; then the Tauri UI is deleted. **Nothing ships before 2.0**: no 1.x release in between, not even for the recorder fix in §4 or the new toolchain.
+2. The RAM estimate under the replay-buffer setting ships in 2.0. The filmstrip in the trim bar waits until after 2.0.
+3. **One build workspace on Rust 1.100.1** for everything, chosen over a separate workspace for the UI.
+4. Trix is **ready as soon as it opens**. The buffer seconds and fill bar leave the UI.
+5. Trix becomes **one app**.
+6. Two more features ship in 2.0, each with its own spec, built after this one: per-game settings (§14) and upload services (§15). 2.0 is released when all three are done.
+7. Discord is the first upload service.
+8. Asked for on 2026-12-18, to come with 2.0: a **new logo**, a **new clip sound**, and a **tray icon that means something** instead of the circle. For the clip sound the user hears several alternatives and picks one. The tray icon has to work at 16 px, on a light taskbar too (today's white one nearly disappears there), and still tell recording, not recording and "something is wrong" apart (§4).
+
+**My calls, stated to the user without objection:**
+
+- No sort menu in 2.0 (the mockup shows one; today's UI has none). The library stays newest first.
+- The latest clip, shown large at the top, is not repeated in the grid below.
+- Clip actions move from under the video into the right-hand details panel.
+- Shots are grouped by day like clips, without the large top area (no mockup was drawn for Shots).
+- UI language stays English, theme stays dark only.
+
+**Confirmed by the user, 2026-12-18.** These came out of reading today's code while finishing the spec:
+
+- The recorder notices when capture has died, says so, and keeps trying until it works (§4).
+- When recording stops or cannot start while no window is open, a Windows notification says so (§4).
+- Settings that need a new recording session apply by themselves a second after the last change. The "Re-arm now" notice goes away (§4).
+- "Stats interval" leaves the Settings screen (§6). Only the buffer meter used it, and the meter is gone.
+- On the clip page the delete question appears in the details panel, because nothing can be drawn over the video (§7).
+- In fullscreen the controls hide after two seconds (§7). Today they always stay.
+
+## 3. Programs and roles
+
+One file, `Trix.exe`, two roles in separate processes:
+
+- **Window role** (default): the gpui window. Exits when its window closes, so its memory is fully returned. Task Manager shows two "Trix" entries while the window is open; the user was told.
+- **Recorder role** (`Trix.exe --background`): today's daemon — capture, replay ring, hotkeys, tray icon, control pipe, Discord presence. Stays in the tray after the window closes. Started by the window role when no recorder is running, and by "Start with Windows".
+
+Rules:
+
+- A window crash must not lose the buffer. That is why the roles are separate processes.
+- The window talks to the recorder only over the pipe with `trix-proto`, exactly like any third-party client. `scripts/ui-isolation.ps1` keeps enforcing it (§5).
+- One window: starting Trix again focuses the open window. One recorder per user, guaranteed as today by the pipe's first-instance flag.
+- If the recorder crashes, the window starts it again by itself. If it crashes again soon after, the window shows the "recorder stopped" screen with the reason and a Start button.
+- If a recorder from another folder or another version owns the pipe, the window asks it to `shutdown` and starts its own.
+- Tray menu: Open Trix, Pause/Resume, Open clips folder, Change clips folder…, Quit. Quit ends the recorder and closes the window: the recorder sends a `quitting` event first, and the window closes on it. A pipe that breaks without that event is a crash.
+- `trix-cli` (`trix.exe` today: probe, record, replay) leaves the download and stays in the repo as a developer tool. Its place in bug reports is taken by **Settings → Trix → "Copy diagnostic info"**: version, Windows build, monitors, encoders, settings and current state, gathered over the pipe with existing commands — without folder paths, user name or webhook addresses.
+- The window sets an explicit AppUserModelID, so taskbar pins stay with `Trix.exe`.
+- The version resource of `Trix.exe` carries `FileDescription` "Trix". Windows puts that name above every notification of the tray icon, and the file name when it is missing: seen in step 1 as "trix-daemon.exe".
+- If linking gpui grows the recorder role past its memory limit (§10), delay-load the DLLs that only the window needs.
+
+## 4. Ready on open
+
+Starting Trix starts recording. There is no Arm button; the title-bar pill replaces it. Because nobody presses a button and watches the result any more, the recorder itself must always know, and say, whether it is really recording.
+
+**States**, held by the recorder so they are right with the window closed:
+
+| State | Meaning | Pill |
+|---|---|---|
+| `idle` | Started with Windows with `auto_arm` off; nobody has asked for recording yet | never seen: the window arms when it opens |
+| `ready` | Recording into the buffer | **Ready**, cyan `#0AE7FB` |
+| `paused` | The user paused, with the pill, the tray or a client's `disarm` | **Paused**, grey |
+| `not_recording` | It should be recording and is not | **Not recording**, orange `#FF8A3D`, with the reason and a fix button |
+
+Cyan keeps its meaning: Trix is recording. Clicking the pill toggles Ready and Paused. The tray icon and its tooltip show the same state. While the window has no connection to the recorder, the pill shows Not recording.
+
+**Rules:**
+
+- Opening the window arms the recorder when it is `idle` and leaves `paused` alone. A pause lasts until the user resumes or the recorder starts anew; closing and reopening the window does not resume it.
+- When capture is lost, the engine's own quick retries (every two seconds) stay. After five seconds without a live session the state becomes `not_recording`. Shorter gaps, such as a game changing the resolution, do not show.
+- When the engine gives up, or cannot start at all, the recorder starts it again after 10 seconds, doubling to at most 60, until it works or the user pauses. It does not retry `encoder` when no recording has worked since Trix started, because waiting does not add hardware. If recording did work before, it does retry: a graphics driver update takes the encoder away for a moment.
+- In `not_recording`, the fix button and every accepted settings change make the recorder try again at once.
+- When recording stops or cannot start while no window is open, the tray icon shows one Windows notification with the reason; clicking it opens Trix. One per loss, not per retry.
+
+**Why the recorder had to change.** In 1.6.1 the engine retries 30 times in a row after losing the display (at least a minute), then its thread ends. Nothing in `trix-daemon` noticed: `status` and the tray icon kept saying armed, and the clip hotkey failed with "engine thread is gone". Reproduced with a test and fixed in step 1: the engine reports whether a session is live (`engine.rs`, `replay.rs`), and the daemon publishes the loss and repairs it (`recorder.rs`, `watch.rs`).
+
+**Reasons and fix buttons:**
+
+| `reason` | Example | Button |
+|---|---|---|
+| `clip_dir` | The clips folder is missing or read-only | Choose folder |
+| `monitor` | The chosen monitor is not connected | Choose monitor |
+| `encoder` | No hardware encoder on this graphics card | Copy diagnostic info |
+| `busy` | Another recording (`trix replay`) holds the recorder | Try again |
+| `capture` | Anything else | Try again |
+
+**Protocol additions.** Adding keys is safe for existing clients; renaming or dropping them is not.
+
+- `status` gains `state` and `problem` (`{reason, message}` or null). `armed` keeps its meaning and becomes false when capture is lost.
+- New event `state_changed` with the same two fields, sent on every change. `armed` and `disarmed` are still sent for older clients.
+- New event `quitting`, sent before the recorder exits on request.
+
+**Settings that need a new session** (`config.set` returns them in `requires_rearm`): one second after the last change the window sends `disarm` and `arm`, if the state is `ready`, and shows "Applied. Recording restarted, so the last seconds were cleared."
+
+**First run and Windows start:**
+
+- First run: the wizard (monitor, hotkey with live test, clips folder) stays. The recorder stays `idle` until the wizard finishes, then becomes ready.
+- "Start with Windows" stays off by default. Switching it on in 2.0 also switches on `auto_arm`, shown directly under it as "Be ready right after Windows starts". Users coming from 1.x keep their values.
+- UI wording is Ready/Paused; the protocol keeps `arm`/`disarm`. Reword the help texts that say "armed" (`capture_method`, `screenshot_hotkey`, `mic_device`, `auto_arm`).
+
+## 5. Code structure
+
+Single Cargo workspace on Rust 1.100.1, pinned with a root `rust-toolchain.toml`, also used by CI. Today CI takes whatever stable Rust GitHub's image has; the shipped recorder of 2026-11-14 was built with 1.99.1.
+
+- `trix-proto` — additive changes only (§4).
+- `trix-core`, `trix-daemon` — the recorder. `trix-daemon/src/main.rs` (319 lines: logging, Ctrl+C, shutdown watcher, auto-arm, start order) moves into the library as `run()`. Today's `trix-daemon.exe` and the recorder role both call it.
+- **`trix-client` (new library)** — today's `trix-ui` Rust half without Tauri: `pipe.rs`, `pipe_reader.rs`, `daemon.rs` (supervisor), `update/`. Tauri shows up only in `daemon.rs` (1 place) and `update/mod.rs` (7). The old UI uses this crate until 2.0, so both UIs behave the same.
+- **`trix-window` (new library)** — the window. Depends on `trix-client` and `trix-proto`, never on `trix-core` or `trix-daemon`; `scripts/ui-isolation.ps1` checks this crate as well as `trix-ui`.
+  - `model`: state and rules in plain Rust, no gpui. Ported from `web/src/lib/*.ts` and `state.svelte.ts` (932 lines) with their tests: trim range and snapping, grid navigation, settings fields and validation, hotkeys, volume, audio input, capabilities, clips, shots, day grouping (new), RAM estimate (new), size and time text, and which key does what on which screen.
+  - `views`: gpui screens and controls. Own small set of controls (button, icon button, toggle, stepper, select, slider, menu, dialog, keycap input, text field). No `gpui-component`. The text field starts from gpui 0.3's `examples/input.rs` (IME, selection, clipboard).
+  - `video`: Media Foundation playback (§7).
+- **`trix-app` (new program, `Trix.exe`)** — thin: chooses the role, answers `--version` and `restart-ui`, migrates from 1.x (§9). The only crate that links both halves.
+- gpui 0.3 from crates.io, with `[patch.crates-io] gpui_platform_windows` in the root `Cargo.toml` pointing at our patched copy (moved from `spike/native-ui/patches/`). Our changes were merged upstream on 2026-12-18 (zed-industries/gpui#757, `b2d67705`); crates.io was still at 0.3.0 that day. Step 3 starts by looking for a newer gpui release and, if it contains them, uses that instead of the copy. If there is none, the copy first gets the two fixes a gpui maintainer added while merging: a frame request that arrives while the app is busy asks for another frame instead of being lost (in `gpui` itself, which we do not patch yet), and a failed `RedrawWindow` keeps its request (`registry.rs`). Keep its LICENSE-APACHE and mark changed files (Apache-2.0 §4).
+- Update `THIRD-PARTY-NOTICES.txt` for gpui's dependencies.
+
+The window's own memory is one file, `%APPDATA%\trix\window.toml`, holding the player's volume. Today that number lives in WebView2's storage, so after the update the volume starts at 100 % once. Window size and position are not remembered, as today.
+
+Known facts: the recorder crates compile clean on 1.100.1 (checked 2026-12-18 with a separate target directory); clippy adds 8 style hints (`chunks_exact_to_as_chunks`). `trix-ui` uses `windows` 0.62; the lock file also holds 0.61.
+
+## 6. Screens
+
+Colours from the boards: background `#0D0E11`, surface `#14161A`, raised `#1B1E24` (hover `#232730`), selected segment `#2B303A`, text `#F2F4F7`, dim `#A0A7B4`, faint `#8A93A3`, accent `#3D8BFF` (hover `#5C9DFF`, text on it `#06122B`), live `#0AE7FB` (text `#9FF6FF`), not recording `#FF8A3D` (text `#FFB585`; new, distinct from favourite), favourite `#F5C451`, danger text `#FF7B7B` on a `rgba(255,107,107,.35)` border, hairlines white 6%, control borders white 9%. Fonts: Segoe UI Variable (Windows 11) falling back to Segoe UI (Windows 10). Radii: large areas 14, cards and controls 10, pills full. Icons: Lucide, embedded.
+
+**Title bar** (48 px): logo, tabs Clips / Shots / Settings (the left rail goes away), status pill on the right, window buttons 46 px wide. Windows 11 snap layouts work on the maximise button (gpui maps it to `HTMAXBUTTON`); today's title bar does not support them. Window size stays 1180×760, minimum 880×560.
+
+**Clips**
+- Latest clip, large: label "Latest clip · 2 min ago", title, "0:15 · 1920×1200 · 60 fps · 18.4 MB", encoder line, buttons Play, Trim, Show in folder, ⋯.
+- Day-grouped grid below: Today, Yesterday, then dates; each with clip count and total size. Cards: thumbnail with duration badge, favourite star, title, time and size; hover shows play and ⋯.
+- Everything today's grid does stays: Select mode with bulk delete, Favourites filter, right-click menu, ⋯ menu (Favourite, Rename, Delete), in-place rename, confirm before delete, Enter opens, Space plays a muted looping preview in the card.
+- Empty state names the user's real hotkey.
+
+**Clip page**
+- Top row: back to Clips, "4 / 12" counter, previous, next.
+- Left: video; below it play/pause, the trim timeline (keyframe ticks, dimmed outside the range, range with two handles, playhead), time, volume, fullscreen; below that "In · Out · selected" and **Export trimmed**.
+- Right panel (300 px): date, title, Length / Video / Size / Encoder / Audio, then Favourite, Rename, Show in folder, and Delete at the bottom.
+
+**Shots**: day-grouped grid like Clips, no large area; opening one shows the viewer with copy, show in folder and delete, as today.
+
+**Settings**: section list on the left (Capture, Audio, Quality, Clips, Trix, Updates; Games joins with §14), a card with "Trix 2.0.0 · Up to date · Check now" under it. On the right, panels of rows: name and help text left, control right. Every field of today's `settings.ts` stays, except "Stats interval":
+- Capture: monitor, frame rate, replay buffer (+ RAM estimate), GPU priority, capture method.
+- Audio: PC sound, microphone, input device with live level.
+- Quality: target bitrate (tiers and custom), peak bitrate, rate control.
+- Clips: folder, library limit.
+- Trix: clip hotkey with live test, screenshot hotkey, hotkey detection, screenshot sound, clip sound, sound file with test, start with Windows, be ready right after Windows starts, Discord presence, copy diagnostic info.
+- Updates: check for updates.
+
+`stats_seconds` stays in `config.toml` and the protocol for other clients; Trix's own window no longer subscribes to statistics at all.
+
+RAM estimate, from the settings alone: about `replay_seconds × bitrate_kbps / 8` KB, at most the same with the peak bitrate (peak 0 = 1.5× target; CBR has no higher peak). 15 s at 8,000 kbps → "≈ 15 MB of RAM · at most 22.5 MB".
+
+**Others**: first-run wizard, "recorder stopped" screen, update banner and toasts keep today's behaviour in the Studio look.
+
+## 7. Video
+
+Media Foundation's Media Engine plays the MP4, decoded by the graphics card, into a child window placed over the video area in device pixels (spike: `spike/native-ui/gpui-library/src/bin/clip.rs`). One player at a time, released when the clip page closes.
+
+**Same as today:** a clip starts playing with sound when it opens and stops at its end; clicking the video plays and pauses; the volume level is remembered across starts, mute is not; stepping to another clip keeps the volume and fullscreen; a clip whose library entry has no duration plays and seeks but cannot be trimmed; an In point after the Out point is named and blocks the export instead of being corrected.
+
+The video window lets the mouse through (`WM_NCHITTEST` answers `HTTRANSPARENT`), so clicks and movement reach the page as usual and keyboard focus never leaves it. If gpui does not receive them that way, the video window forwards its mouse messages to the page itself.
+
+**Nothing can be drawn over the video.** Today the volume popup opens upwards over the picture and the delete dialog sits on top of it. Therefore:
+- The video area has square corners.
+- The volume slider opens below the speaker button, horizontally. In fullscreen it is always visible in the bar.
+- Tooltips on this page open away from the video. Toasts are no wider than the details panel and appear over its lower end.
+- Deleting asks in the details panel, where the Delete button was: "Delete this clip?" with Cancel and Delete. It behaves like the dialog elsewhere: Esc cancels and no shortcut acts while it asks. In fullscreen, Trix leaves fullscreen first, as today.
+
+**Fullscreen:** the video with the controls bar at the bottom edge. After two seconds without mouse movement or a key, bar and pointer hide; either brings them back. The picture must not jump: the video window gives up its bottom strip and crops the source to match (`IMFMediaEngineEx::UpdateVideoStream`). Try this first when building the page; if it does not work cleanly, the bar stays visible as today. Esc leaves fullscreen; a second Esc goes back to Clips.
+
+**Space preview in the grid:** the same player, muted and looping, over the card. The card first scrolls fully into view. The preview stops on scroll, on a selection change, when a menu, dialog or toast would cover it, and when leaving the screen.
+
+**Minimised:** playback pauses, and continues when the window comes back if it was playing.
+
+**A file that cannot be played** shows its thumbnail, the reason and Show in folder.
+
+## 8. Keyboard and accessibility
+
+The contract in `2026-08-24-trix-ui-overhaul-design.md` §9 still holds, but shortcuts were added after it was written. This is the full list, read from the code on 2026-12-18. All of it must work identically.
+
+| Where | Keys |
+|---|---|
+| Clips | Arrows move one card or row, clamped; with Shift they extend the selection. Enter opens. Space previews; in Select mode it ticks the card, with Shift a range. Ctrl+A selects all. Delete asks. Esc stops the preview and clears the selection. Click selects, double-click opens. |
+| Clip page | Space plays and pauses. Left/Right step clips. Up/Down change the volume. `i`/`o` set In/Out from the playhead. Ctrl+E exports. Delete asks. Esc goes back. The wheel over the speaker changes the volume. |
+| Trim handles | In: Left/Right by one keyframe. Out: 0.1 s, with Shift 1 s. Home/End go to the ends. |
+| Playhead | Left/Right 5 s, with Shift 1 s. Home/End go to the ends. |
+| Shots | Arrows, Enter opens the viewer, Delete asks. In the viewer Left/Right step and Esc closes. |
+| Rename | Enter saves, Esc cancels; no other shortcut fires. |
+| Dialogs | Esc closes, Tab stays inside; nothing behind them reacts. |
+| Menus, selects | Up/Down, Enter or Space, Esc, Tab closes. Selects also Home/End. |
+| Sliders, steppers | Sliders: arrows, Page Up/Down for ten steps, Home/End. Steppers: Up/Down, Home/End, Enter commits. |
+| Settings | The hotkey field swallows the keys it captures. Tab reaches every control in visual order. |
+
+Rules:
+- **Ctrl+E must not fire when Alt is down.** Windows reports AltGr as Ctrl+Alt, and on the Turkish Q layout AltGr types characters.
+- A focused control owns the keys it uses (a button Space and Enter, a slider its arrows); the page gets the rest.
+- New: arrows move across day groups. Moving down into a shorter row lands on its last card.
+
+Accessibility:
+- Every control has a role and a label for screen readers (gpui 0.3 provides them through AccessKit, and its Windows backend includes the adapter). Cards read title, length and date; the pill reads its state.
+- The focus ring shows for keyboard focus only, as today.
+- When Windows' animation setting is off, transitions are skipped, as today.
+
+## 9. Updating from 1.x
+
+Facts from the 1.x updater's code, which runs on users' PCs and cannot be changed:
+- It reads GitHub `releases/latest` of `tnhnblgl/trix` and offers an update only if the release has both `trix-v{version}-win-x64.zip` and `SHA256SUMS.txt`. Otherwise it says nothing.
+- It finds the zip and its line in `SHA256SUMS.txt` by exact name, so a second zip and a second line do no harm. It refuses downloads over 64 MiB.
+- The zip must contain `trix.exe`, `trix-daemon.exe` and `trix-ui.exe`; a missing one is refused.
+- The unpacked `trix.exe --version` must print exactly `trix {version}`.
+- It refuses while recording ("Stop recording before updating Trix.").
+- It renames the three programs to `.old`, moves the new ones in, starts `trix-daemon.exe` if the recorder was running, then runs `trix.exe restart-ui --wait-pid {pid}` and exits.
+
+So every 2.x release has two zips:
+1. For new downloads and for 2.x's own updater: `Trix-{version}-Windows.zip` with `Trix.exe` and `README.txt` only.
+2. The bridge zip, named and shaped exactly like 1.6's: `trix.exe` is the new app; `trix-daemon.exe` and `trix-ui.exe` are copies of it, about 16 MB in all (estimate). Copies rather than small helper programs, so that there is one file for Defender to know. The release notes say this zip is for automatic updates. Someone who downloads it by hand still gets a working Trix.
+
+The bridge zip ships with every 2.x release; without it, 1.x users who update later are never told. CI builds both zips.
+
+`Trix.exe` behaviour by file name and arguments:
+- as `trix-daemon.exe`: start `Trix.exe --background` beside it and exit;
+- as `trix-ui.exe`: start `Trix.exe` beside it and exit;
+- `--version`: print `trix {version}` to stdout, also when run hidden with a piped output (it is a windowed program);
+- `restart-ui --wait-pid N`: wait for N to exit (bounded wait, as today), migrate, then open the window.
+
+**Migration, on first start, in this order:**
+1. If "Start with Windows" points at `trix-daemon.exe` in this folder, point it at `Trix.exe --background`.
+2. Ask a running 1.x recorder to shut down and start our own (§3).
+3. If `trix-ui.exe` in this folder is older than 2.0, replace it with a copy of `Trix.exe`. This covers people who unzip 2.0 over their old folder by hand. It stays, so old shortcuts and taskbar pins still open Trix.
+4. Delete `trix-daemon.exe`, the `.old` files and the staging folder.
+5. Delete the old window's browser data, `%LOCALAPPDATA%\dev.trix.desktop\EBWebView` (99 MB on this machine), and its parent folder if it is then empty.
+
+A step that fails is logged and tried again on the next start; it never stops Trix from opening. Clips, sidecars and `config.toml` stay where they are.
+
+2.x's own updater swaps one file and stops recording itself for a few seconds after the user presses Update, then Trix is ready again. Asking the user to stop recording first would block every update now that Trix is always ready.
+
+**Release gate:** rehearse the whole 1.6.1 → 2.0 update with the 1.6.1 update code, changed only to point at a temporary GitHub repository the user creates. Also rehearse an older 1.x version, a failed and rolled-back update, and unzipping by hand over an old folder.
+
+## 10. Performance limits
+
+Measured on this machine with a release build and the spike's scripts (`spike/native-ui/scripts/`, mainly `measure-ui.ps1`; move them to `scripts/` with the app). Start each fresh exe once before timing it: Windows scans new programs for about a second. Missing a limit blocks the release.
+
+| | Limit | Today |
+|---|---|---|
+| Window idle, visible | ≤ 3 M cycles/s | 7.7 |
+| Window minimised | ≤ 3 M cycles/s | 4.9 |
+| Window memory, 200 clips | ≤ 100 MB | 372–388 MB |
+| Start to content, warm | ≤ 0.5 s | 0.5–0.8 s |
+| Playing a clip | ≤ 350 M cycles/s | not measured (spike 320–336, Edge 350–480) |
+| Recorder memory, window closed | ≤ today + 2 MB | 89 MB on NVIDIA, 175 MB on Intel |
+| Dropped capture frames, window open | no more than today | 0 of 3,478 on NVIDIA, 0 of 3,128 on Intel |
+
+The last two rows come from `scripts/recorder-cost.ps1` (1.6.1, 60 s per phase, 1920x1200 at 60 fps). Compare only runs on the same graphics card: most of that memory belongs to the graphics driver.
+
+While minimised the window draws nothing and asks for nothing; the microphone level is read only while Settings → Audio is visible. Idle frames depend on our gpui patch (§5).
+
+## 11. Testing
+
+- **Rules:** every TypeScript test of the ported rules becomes a Rust test in `trix-window::model` (268 cases, 2,929 lines today, less the few that test web-only code), plus tests for day grouping, the RAM estimate, the states in §4 and the key table in §8.
+- **Recorder:** tests for the states, the retry, the lost engine and the new events, next to the existing ones in `trix-daemon`.
+- **Client:** today's 85 Rust tests of the pipe, supervisor and updater move with the code.
+- **Migration:** each step of §9 tested against a temporary folder; the real update rehearsed (§9).
+- **Screens:** real data on this machine at 100 %, 125 % and 150 % scaling, compared with the boards, then a hand test by the user from a short list written with each step.
+- **Recorder after the toolchain move:** real clips (step 1 below).
+
+## 12. Build order
+
+Each step ends with something the user can try, and waits for their go-ahead.
+
+1. **Toolchain and recorder.** Rust 1.100.1 pinned for the repo and CI. Re-verify the recorder with real clips: replay, clip, screenshot, PC sound, microphone, Intel and NVIDIA, Windows Graphics Capture and Desktop Duplication. Fix the unnoticed dead engine (§4). Measure today's recorder for §10.
+2. **Shared client.** `trix-client` out of `trix-ui`; the old UI runs on it unchanged.
+3. **The empty app.** `Trix.exe` with both roles, title bar, states and pill, recorder supervision, tray menu. Usable beside the old UI. New logo and new tray icon (§2): drafts first, the user chooses.
+4. **Clips.** Latest clip, grid by day, menus, Select mode, rename, preview.
+5. **Clip page.** Player, trimming, export, fullscreen. The uncertain parts first, because §7 has a fallback for each: mouse through the video window, and the cropped strip in fullscreen.
+6. **The rest.** Settings, Shots, first run, recorder-stopped screen, update banner, toasts. New clip sound (§2): several alternatives to listen to, the user chooses.
+7. **Switching over.** Migration, 2.x updater, both zips in CI, rehearsal from 1.6.1.
+8. **Proof.** Limits in §10, the key table in §8, and a side-by-side parity check of every screen.
+
+Then per-game settings and uploads, each with its own spec. The Tauri UI, its Node build and `trix-ui` are deleted in the 2.0 release commit. All of this is built on its own branch; `master` stays at 1.6.1 until 2.0 is released, so an urgent fix for today's users would still be possible.
+
+## 13. Release checklist
+
+- Submit every release's `Trix.exe` to Microsoft for false-positive review (the user does this; a Microsoft account is needed). Reason: on 2026-11-18 Defender quarantined `trix-ui.exe` on the user's machine as `Trojan:Win32/Bearfoos.A!ml`, and Trix is unsigned (SignPath declined). With one exe, a quarantine removes the whole app.
+- Decide about code signing before 2.0. Not part of this design; it is the user's decision and may cost money.
+- README: no more "run `trix-ui.exe`", new size (estimate 12 MB for the single exe; today the three programs are 8.7 MB), new measurements.
+- Both zips, `SHA256SUMS.txt` covering both, version info and icon in the exe.
+- The new logo everywhere the old one is: exe icon, title bar, README, and the Discord application that the profile card takes its picture from (the user uploads it there).
+
+## 14. Later: per-game settings — outline approved, own spec
+
+- Settings → Games. Add a game from the running programs or by choosing its file. Match by exe name; keep a display name and icon.
+- Per game, each "Default" or a value: replay seconds, quality (bitrate, peak, rate control), frame rate, microphone level, PC sound level, capture method. The RAM estimate shows there too.
+- The profile applies when the game first comes to the front and lasts while the game runs; switching to the desktop and back changes nothing. If two games with profiles run, the one in front wins.
+- Frame rate, quality, seconds and capture method need a new capture session, which clears the buffer. So after the game closes, wait for the buffer length before returning to the defaults: the last moment stays clippable. Levels change live (a change to or from 0 needs a new session).
+- The pill shows the game: "Ready · Valorant". New clips get the game's name as title; `ClipMeta` gains an optional `game` field.
+- Detection only looks at the program name of the front window (a `SetWinEventHook` foreground event, no polling). No reading of game memory, nothing loaded into the game: safe with anti-cheat.
+- "Game sound" means today's PC sound (the whole PC). Recording only the game's own sound is a separate, bigger feature, out of scope.
+
+## 15. Later: upload services — outline approved, own spec
+
+- Nothing uploads by itself; only the Share button on a clip uploads.
+- Each service is a small module (name, size limit, sign-in, send, delete), so more can be added.
+- **First: Discord webhook.** The user creates a webhook in a server where they may manage webhooks and pastes its address into Trix. The clip is posted to that channel under the webhook's name and plays there. No direct messages. Trix can delete a post it sent: `DELETE /webhooks/{id}/{token}/messages/{message_id}`.
+- Limit 20 MiB per file by default, more with server boosts ([Discord docs](https://docs.discord.com/developers/reference)). A default 15-second clip is about 20 MB, so right at the limit; when a clip does not fit, say so and offer trimming. Automatic shrinking can come later.
+- Treat the webhook address like a password: never in diagnostic info, hidden in the UI after saving.
+- Next candidates: YouTube (uploads from unaudited API projects are locked to private; apply for Google's audit early), OneDrive (the user's own account, resumable uploads).
+- Rejected: Streamable (API is read-only), Catbox (its FAQ lists Turkey as blocked and charges $5 to remove an anonymous file), anonymous file hosts in general (an unsigned exe contacting them may alarm Defender).
+- Open for its spec: whether an upload keeps going when the window closes, and uploading while a game runs.
+
+## 16. Not in 2.0
+
+Filmstrip in the trim bar, a sort menu, a light theme, other UI languages, recording only the game's sound, remembering window size and position, upload services beyond Discord.

@@ -21,6 +21,7 @@ use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use trix_core::config::Config;
 use trix_core::control;
 use trix_daemon::stats::{STATS_POLL, spawn_stats_thread};
+use trix_daemon::watch::{WATCH_POLL, spawn_watch_thread};
 use trix_daemon::{pipe, presence, state::Daemon, window};
 
 /// Mirrors `trix-cli`'s `tracing_subscriber` setup (`crates/trix-cli/src/main.rs`):
@@ -42,7 +43,7 @@ fn init_tracing() {
 
 /// How long shutdown waits for `disarm` before exiting anyway.
 ///
-/// A budget rather than an unbounded wait, because `disarm` takes the `armed`
+/// A budget rather than an unbounded wait, because `disarm` takes the `recorder`
 /// lock and that lock is held across `EngineHandle::spawn` (an untimed
 /// readiness handshake) and `EngineHandle::clip` (a channel wait that survives
 /// display rebuilds). If either wedges, an unbounded `disarm` here would make
@@ -209,12 +210,9 @@ fn attach_parent_console() {
 /// the app connects immediately and watches the arm land through `armed`,
 /// exactly as if a person had clicked it.
 ///
-/// A failure is logged and nothing more. The reasons this fails are the
-/// ordinary ones — no hardware encoder on the capture adapter, or a
-/// `trix replay` already holding the single-instance slot — and none of them
-/// is a reason for the daemon to refuse to serve. The tray icon and `status`
-/// both go on reporting idle, which is the truth, and the rail's arm control
-/// still works.
+/// A failure is only logged here. It is no reason for the daemon to refuse to
+/// serve, and `Daemon::arm` has already seen to the rest: `status` and the tray
+/// say what is wrong, and the watch thread tries again.
 fn spawn_auto_arm(daemon: Arc<Daemon>) -> anyhow::Result<()> {
     if !daemon.auto_arm() {
         return Ok(());
@@ -310,6 +308,9 @@ fn main() -> anyhow::Result<()> {
             window::handle_action(&worker_daemon, action);
         }
     })?;
+
+    // After the window, so that a loss has a tray icon to show itself on.
+    spawn_watch_thread(&daemon, WATCH_POLL)?;
 
     spawn_auto_arm(Arc::clone(&daemon))?;
 
