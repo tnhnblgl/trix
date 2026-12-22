@@ -10,7 +10,7 @@
 //! multi-second mux and `Daemon::arm` for a multi-second capture startup; a
 //! window that stops pumping stops redrawing the tray, stops answering
 //! `WM_ENDSESSION`, and gets marked "not responding" by the OS. Every action
-//! is therefore a message on a channel that the worker thread drains.
+//! is therefore a message to one of the threads behind [`Actions`].
 //!
 //! The one exception is `Clients::broadcast`, which `wnd_proc`'s `WM_HOTKEY`
 //! arm calls directly. That is not the same invariant as calling into
@@ -19,8 +19,10 @@
 //! stuck disk the way `Daemon::clip`/`arm` can — it is a mailbox drop, not a
 //! multi-second operation with a lock held across it.
 
+use std::os::windows::io::AsRawHandle as _;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
-use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result};
@@ -28,7 +30,7 @@ use serde_json::{Map, Value};
 use trix_core::config::HotkeyMode;
 use trix_core::control::Hotkey;
 use trix_proto::{Event, RecorderState, StateReport};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
 use windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK;
@@ -42,6 +44,7 @@ use windows::core::HSTRING;
 
 use crate::clients::Clients;
 use crate::hook;
+use crate::speed;
 use crate::state::Daemon;
 use crate::tray::{self, Tray};
 
@@ -122,8 +125,8 @@ fn decode_hotkey_state(raw: u8) -> Option<bool> {
     }
 }
 
-/// What the pump thread asks the worker to do. Deliberately tiny: anything
-/// that can block belongs on the worker side of this channel.
+/// What the pump thread asks for. Deliberately tiny: anything that can block
+/// belongs on the other side of [`Actions`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// The clip hotkey was pressed (`WM_HOTKEY`). The tray menu has no "save
@@ -149,8 +152,8 @@ pub enum Action {
     /// handler moves the dialog onto a thread of its own.
     ChangeClipsFolder,
     /// The settings page asked for the "choose a clip sound" dialog. Handled
-    /// on a thread of its own rather than on the worker, so the clip hotkey
-    /// keeps working while the dialog is open.
+    /// on a thread of its own rather than on the worker, so the icon still opens
+    /// Trix while the dialog is open.
     PickClipSound,
     Quit,
     /// The pump finished a rebind. Carries the outcome so the settings page
@@ -163,6 +166,13 @@ pub enum Action {
         spec: String,
         registered: bool,
     },
+}
+
+impl Action {
+    /// The recorder is busy for seconds while it starts, stops or saves.
+    fn needs_the_recorder(&self) -> bool {
+        matches!(self, Self::Clip | Self::Screenshot | Self::Arm | Self::Disarm)
+    }
 }
 
 /// Which combination a registration or a rebind refers to.
@@ -209,20 +219,59 @@ impl HotkeyKind {
 /// stale clicks after a slow operation finally returns.
 pub const ACTION_QUEUE_DEPTH: usize = 4;
 
-/// Hands an action to the worker without ever blocking the pump thread.
-/// Returns false if the action was dropped — a full queue or a dead worker.
-pub(crate) fn offer(tx: &SyncSender<Action>, action: Action) -> bool {
-    match tx.try_send(action) {
-        Ok(()) => true,
-        Err(TrySendError::Full(dropped)) => {
-            tracing::warn!(?dropped, "action queue full; dropping (an operation is still running)");
-            false
-        }
-        Err(TrySendError::Disconnected(dropped)) => {
-            tracing::debug!(?dropped, "worker is gone; dropping");
-            false
+/// The way from the pump to the two threads that do what it asks for.
+///
+/// One of them has everything the recorder is busy with for seconds. If the rest
+/// had to stand in line behind that, a click on the icon would open Trix only
+/// once the clip is saved, and with a recorder that hangs even Quit would do
+/// nothing.
+pub struct Actions {
+    recorder: SyncSender<Action>,
+    rest: SyncSender<Action>,
+}
+
+impl Actions {
+    /// Starts the threads. `handle` runs on them, so it may block.
+    pub fn start(handle: impl Fn(Action) + Clone + Send + 'static) -> std::io::Result<Self> {
+        let worker = |name: &str| -> std::io::Result<SyncSender<Action>> {
+            let (tx, rx) = sync_channel(ACTION_QUEUE_DEPTH);
+            let handle = handle.clone();
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || rx.into_iter().for_each(handle))?;
+            Ok(tx)
+        };
+        Ok(Self { recorder: worker("trix-tray-recorder")?, rest: worker("trix-tray-worker")? })
+    }
+
+    /// Hands an action on without ever blocking the pump thread. Returns false
+    /// if it was dropped: a full queue or a dead worker.
+    fn offer(&self, action: Action) -> bool {
+        let worker = if action.needs_the_recorder() { &self.recorder } else { &self.rest };
+        match worker.try_send(action) {
+            Ok(()) => true,
+            Err(TrySendError::Full(dropped)) => {
+                tracing::warn!(
+                    ?dropped,
+                    "action queue full; dropping (an operation is still running)"
+                );
+                false
+            }
+            Err(TrySendError::Disconnected(dropped)) => {
+                tracing::debug!(?dropped, "worker is gone; dropping");
+                false
+            }
         }
     }
+}
+
+/// Asks for `action` from the pump thread.
+fn ask(action: Action) {
+    ACTIONS.with(|actions| {
+        if let Some(actions) = actions.borrow().as_ref() {
+            actions.offer(action);
+        }
+    });
 }
 
 /// Posted to the window to ask its pump to exit.
@@ -372,8 +421,7 @@ impl Drop for WindowHandle {
 }
 
 thread_local! {
-    static ACTIONS: std::cell::RefCell<Option<SyncSender<Action>>> =
-        const { std::cell::RefCell::new(None) };
+    static ACTIONS: std::cell::RefCell<Option<Actions>> = const { std::cell::RefCell::new(None) };
     /// Lives here rather than in `main` because a tray icon belongs to the
     /// thread that owns its window: `Shell_NotifyIconW` posts callbacks to
     /// that thread, and `Tray`'s `Drop` must run there too.
@@ -633,16 +681,9 @@ fn fire_hotkey(kind: HotkeyKind) {
         // worse than it not passing at all.
         HotkeyKind::Screenshot => {}
     }
-    ACTIONS.with(|a| {
-        if let Some(tx) = a.borrow().as_ref() {
-            offer(
-                tx,
-                match kind {
-                    HotkeyKind::Clip => Action::Clip,
-                    HotkeyKind::Screenshot => Action::Screenshot,
-                },
-            );
-        }
+    ask(match kind {
+        HotkeyKind::Clip => Action::Clip,
+        HotkeyKind::Screenshot => Action::Screenshot,
     });
 }
 
@@ -702,11 +743,7 @@ unsafe extern "system" fn wnd_proc(
                 // registration makes, so a rebind and a fresh start cannot
                 // disagree about which mechanism a mode means.
                 let registered = bind_hotkey(hwnd, kind, &spec);
-                ACTIONS.with(|a| {
-                    if let Some(tx) = a.borrow().as_ref() {
-                        offer(tx, Action::HotkeyRebound { kind, spec, registered });
-                    }
-                });
+                ask(Action::HotkeyRebound { kind, spec, registered });
             }
             LRESULT(0)
         }
@@ -714,22 +751,14 @@ unsafe extern "system" fn wnd_proc(
             // Forwarding only, exactly like the sound arm below: the dialog
             // must not run on the pump, or the tray icon stops answering for
             // as long as the user browses.
-            ACTIONS.with(|a| {
-                if let Some(tx) = a.borrow().as_ref() {
-                    offer(tx, Action::ChangeClipsFolder);
-                }
-            });
+            ask(Action::ChangeClipsFolder);
             LRESULT(0)
         }
         WM_TRIX_PICK_SOUND => {
             // The pump only forwards. Running a modal dialog here would stop
             // the tray icon answering for as long as the user browses, which
             // is the failure `folder.rs` documents at length.
-            ACTIONS.with(|a| {
-                if let Some(tx) = a.borrow().as_ref() {
-                    offer(tx, Action::PickClipSound);
-                }
-            });
+            ask(Action::PickClipSound);
             LRESULT(0)
         }
         tray::WM_TRIX_TRAY => {
@@ -761,11 +790,7 @@ unsafe extern "system" fn wnd_proc(
                 _ => None,
             };
             if let Some(action) = action {
-                ACTIONS.with(|a| {
-                    if let Some(tx) = a.borrow().as_ref() {
-                        offer(tx, action);
-                    }
-                });
+                ask(action);
             }
             LRESULT(0)
         }
@@ -809,7 +834,7 @@ unsafe extern "system" fn wnd_proc(
 /// from the pump, rather than only from `handle_action` on the worker thread —
 /// see [`fire_hotkey`] for why the difference matters.
 pub fn spawn(
-    actions: SyncSender<Action>,
+    actions: Actions,
     hotkey_spec: &str,
     shot_hotkey_spec: &str,
     hotkey_mode: HotkeyMode,
@@ -948,7 +973,7 @@ unsafe fn create_window() -> Result<HWND> {
     Ok(hwnd)
 }
 
-/// Runs one action. Called on the worker thread, where blocking is fine.
+/// Runs one action. Called on the threads behind [`Actions`], where blocking is fine.
 pub fn handle_action(daemon: &Arc<Daemon>, action: Action) {
     match action {
         Action::Clip => {
@@ -1024,8 +1049,7 @@ pub fn handle_action(daemon: &Arc<Daemon>, action: Action) {
                 }),
             ));
         }
-        // Both take seconds, which is why they only ever run on the worker
-        // thread, and `Daemon` publishes the result of either.
+        // Both take seconds, and `Daemon` publishes the result of either.
         Action::Arm => {
             if let Err(e) = daemon.arm_from_tray() {
                 tracing::warn!(error = %format!("{e:#}"), "the tray could not start recording");
@@ -1056,7 +1080,7 @@ fn open_clips_folder(daemon: &Arc<Daemon>) {
     // `explorer.exe` returns a non-zero exit code even on success, so its
     // status is deliberately ignored rather than logged as a failure the user
     // would see in the log for no reason.
-    let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+    let _ = Command::new("explorer.exe").arg(&dir).spawn();
     tracing::debug!(dir = %dir.display(), "opened the clips folder");
 }
 
@@ -1073,29 +1097,32 @@ fn open_app(daemon: &Arc<Daemon>) {
         open_clips_folder(daemon);
         return;
     };
-    match std::process::Command::new(window).spawn() {
-        // Windows lets only the program that was just clicked put a window in
-        // front. That is this one, so it hands the right over. A refusal costs
-        // nothing but a window that opens behind another.
-        Ok(child) => unsafe {
-            let _ = AllowSetForegroundWindow(child.id());
-        },
-        Err(error) => {
-            tracing::warn!(path = %window.display(), %error, "could not start the Trix app");
-            open_clips_folder(daemon);
-        }
+    if let Err(error) = start_window(&mut Command::new(window)) {
+        tracing::warn!(path = %window.display(), %error, "could not start the Trix app");
+        open_clips_folder(daemon);
     }
+}
+
+fn start_window(program: &mut Command) -> std::io::Result<Child> {
+    let child = program.spawn()?;
+    // Windows lets only the program that was just clicked put a window in
+    // front. That is this one, so it hands the right over. A refusal costs
+    // nothing but a window that opens behind another.
+    unsafe {
+        let _ = AllowSetForegroundWindow(child.id());
+    }
+    // It would run as slowly as this one otherwise, until its window is there.
+    speed::full(HANDLE(child.as_raw_handle()));
+    Ok(child)
 }
 
 /// "Change clips folder…", end to end — the tray menu's item and the settings
 /// page's `folder.pick`, which are the same dialog and the same handler.
 ///
 /// **On a detached thread, like [`choose_clip_sound`] below.** The worker
-/// thread also handles [`Action::Clip`], so a modal dialog held open on it
-/// means the clip hotkey does nothing until the user finishes browsing. That
-/// was survivable while this lived only in a tray menu; it is not once the
-/// settings page has a button for it, and the fix was always the sound
-/// dialog's.
+/// thread also handles [`Action::OpenApp`] and [`Action::Quit`], so with a modal
+/// dialog held open on it the tray icon would do nothing until the user
+/// finishes browsing.
 ///
 /// The guard makes a second click while a dialog is open a no-op rather than a
 /// second dialog — and there are now two places to click.
@@ -1183,11 +1210,7 @@ Clips are still being saved to:
 
 /// Runs the sound dialog and applies the result.
 ///
-/// **On a detached thread, unlike `change_clips_folder`.** The worker thread
-/// also handles `Action::Clip`, so a modal dialog held open on it means the
-/// clip hotkey does nothing until the user finishes browsing. The folder picker
-/// has always had that flaw; there is no reason to copy it. `Arc<Daemon>` is
-/// already in hand here, so the thread costs nothing but a clone.
+/// On a detached thread, for the reason given at [`change_clips_folder`].
 ///
 /// The guard makes a second click while a dialog is open a no-op rather than a
 /// second dialog.
@@ -1244,9 +1267,16 @@ fn choose_clip_sound(daemon: &Arc<Daemon>) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc::sync_channel;
+    use std::os::windows::process::CommandExt as _;
+    use std::process::Stdio;
+    use std::time::Duration;
 
     use super::*;
+
+    /// Without threads: whatever is asked for comes out at the end of `tx`.
+    fn all_to(tx: SyncSender<Action>) -> Actions {
+        Actions { recorder: tx.clone(), rest: tx }
+    }
 
     /// The item must say what it is about to do. Nothing else tells a user
     /// whether the click starts a recording or ends one.
@@ -1270,13 +1300,14 @@ mod tests {
     #[test]
     fn a_full_action_queue_drops_instead_of_blocking() {
         let (tx, rx) = sync_channel::<Action>(ACTION_QUEUE_DEPTH);
+        let actions = all_to(tx);
         for _ in 0..ACTION_QUEUE_DEPTH {
-            assert!(offer(&tx, Action::Clip), "queue must accept up to its depth");
+            assert!(actions.offer(Action::Clip), "queue must accept up to its depth");
         }
         // The queue is full and nothing is draining it. This must return
         // immediately rather than parking the caller.
         let started = std::time::Instant::now();
-        assert!(!offer(&tx, Action::Clip), "an overfull queue must report the drop");
+        assert!(!actions.offer(Action::Clip), "an overfull queue must report the drop");
         assert!(
             started.elapsed() < std::time::Duration::from_millis(50),
             "offer blocked for {:?} — the pump thread would have hung",
@@ -1291,7 +1322,89 @@ mod tests {
     fn offering_to_a_dead_worker_is_a_drop_not_a_panic() {
         let (tx, rx) = sync_channel::<Action>(ACTION_QUEUE_DEPTH);
         drop(rx);
-        assert!(!offer(&tx, Action::Quit));
+        assert!(!all_to(tx).offer(Action::Quit));
+    }
+
+    /// Somebody saves clips and clicks the icon while that is still going on.
+    /// The window has nothing to do with the clips and must not wait for them.
+    #[test]
+    fn a_click_on_the_icon_does_not_wait_for_a_clip() {
+        let saving = Arc::new(Mutex::new(()));
+        let (done, was_done) = std::sync::mpsc::channel();
+        let actions = Actions::start({
+            let saving = Arc::clone(&saving);
+            move |action| {
+                if action.needs_the_recorder() {
+                    drop(saving.lock());
+                }
+                let _ = done.send(action);
+            }
+        })
+        .expect("the threads start");
+        let mut window = spawn(
+            actions,
+            "not+a+hotkey",
+            "not+a+hotkey",
+            HotkeyMode::Standard,
+            Arc::new(Clients::default()),
+        )
+        .expect("an unusable hotkey must not fail the daemon");
+        let post = |message, wparam, lparam| unsafe {
+            PostMessageW(Some(window.hwnd()), message, WPARAM(wparam), LPARAM(lparam))
+                .expect("the window is there");
+        };
+
+        let still_saving = saving.lock().expect("nobody has it");
+        // More often than the queue is deep: a clip key that was hammered.
+        for _ in 0..ACTION_QUEUE_DEPTH + 2 {
+            post(WM_HOTKEY, HOTKEY_ID as usize, 0);
+        }
+        post(tray::WM_TRIX_TRAY, 0, WM_LBUTTONUP as isize);
+        let first = was_done.recv_timeout(Duration::from_secs(3));
+        drop(still_saving);
+        assert_eq!(first, Ok(Action::OpenApp));
+        window.shutdown();
+    }
+
+    /// A recorder can hang in a driver. Quit is what somebody tries then.
+    #[test]
+    fn what_does_not_need_the_recorder_gets_past_one_that_hangs() {
+        let hanging = Arc::new(Mutex::new(()));
+        let (done, was_done) = std::sync::mpsc::channel();
+        let actions = Actions::start({
+            let hanging = Arc::clone(&hanging);
+            move |action| {
+                if action == Action::Arm {
+                    drop(hanging.lock());
+                }
+                let _ = done.send(action);
+            }
+        })
+        .expect("the threads start");
+
+        let still_hanging = hanging.lock().expect("nobody has it");
+        assert!(actions.offer(Action::Arm));
+        for action in [Action::OpenClipsFolder, Action::ChangeClipsFolder, Action::Quit] {
+            assert!(actions.offer(action.clone()));
+            assert_eq!(was_done.recv_timeout(Duration::from_secs(3)), Ok(action));
+        }
+        drop(still_hanging);
+    }
+
+    /// Nobody can see the recorder, so Windows lets it run slowly. The window
+    /// is started by it, but somebody is waiting for that.
+    #[test]
+    fn the_window_starts_at_full_speed() {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // It waits for a line that never comes.
+        let mut program = Command::new("findstr.exe");
+        program.arg("nothing").stdin(Stdio::piped()).stdout(Stdio::null());
+        let mut child =
+            start_window(program.creation_flags(CREATE_NO_WINDOW)).expect("part of Windows");
+        let full = speed::is_full(HANDLE(child.as_raw_handle()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(full);
     }
 
     /// A hotkey the user changes in settings has to work now, not after a
@@ -1341,17 +1454,23 @@ mod tests {
         // Filled before the window exists, so the `offer` inside `wnd_proc`'s
         // `WM_HOTKEY` arm below is guaranteed to find the queue full and drop
         // what it sends -- the exact condition this test is about.
+        let actions = all_to(tx);
         for _ in 0..ACTION_QUEUE_DEPTH {
-            tx.try_send(Action::Clip).expect("queue accepts up to its depth");
+            assert!(actions.offer(Action::Clip), "queue accepts up to its depth");
         }
 
         let clients = Arc::new(Clients::default());
         let (out_tx, out_rx) = sync_channel(crate::clients::OUTBOUND_QUEUE_DEPTH);
         clients.register(out_tx);
 
-        let mut window =
-            spawn(tx, "not+a+hotkey", "not+a+hotkey", HotkeyMode::Standard, Arc::clone(&clients))
-                .expect("an unusable hotkey must not fail the daemon");
+        let mut window = spawn(
+            actions,
+            "not+a+hotkey",
+            "not+a+hotkey",
+            HotkeyMode::Standard,
+            Arc::clone(&clients),
+        )
+        .expect("an unusable hotkey must not fail the daemon");
 
         unsafe {
             let _ =
@@ -1390,9 +1509,14 @@ mod tests {
         let (out_tx, out_rx) = sync_channel(crate::clients::OUTBOUND_QUEUE_DEPTH);
         clients.register(out_tx);
 
-        let mut window =
-            spawn(tx, "not+a+hotkey", "not+a+hotkey", HotkeyMode::Standard, Arc::clone(&clients))
-                .expect("an unusable hotkey must not fail the daemon");
+        let mut window = spawn(
+            all_to(tx),
+            "not+a+hotkey",
+            "not+a+hotkey",
+            HotkeyMode::Standard,
+            Arc::clone(&clients),
+        )
+        .expect("an unusable hotkey must not fail the daemon");
 
         unsafe {
             let _ = PostMessageW(
@@ -1431,7 +1555,7 @@ mod tests {
     fn a_hotkey_that_cannot_be_registered_still_leaves_a_live_window() {
         let (tx, _rx) = sync_channel::<Action>(ACTION_QUEUE_DEPTH);
         let mut window = spawn(
-            tx,
+            all_to(tx),
             "not+a+hotkey",
             "not+a+hotkey",
             HotkeyMode::Standard,

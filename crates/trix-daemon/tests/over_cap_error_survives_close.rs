@@ -35,6 +35,10 @@ impl ClientHandler for StubHandler {
     fn eviction_flag(&self, _client: u64) -> Option<Arc<AtomicBool>> {
         None
     }
+
+    fn takes_long(&self, _request: &Request) -> bool {
+        false
+    }
 }
 
 /// Connects a client to the daemon's control pipe, retrying briefly. The

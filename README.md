@@ -9,7 +9,7 @@
 [![Version](https://img.shields.io/badge/version-1.6.1-2b7fff)](https://github.com/tnhnblgl/trix/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)](#requirements)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-CE422B)](https://www.rust-lang.org/)
-[![Tests](https://img.shields.io/badge/tests-975%20passing-3fb950)](#verification)
+[![Tests](https://img.shields.io/badge/tests-983%20passing-3fb950)](#verification)
 [![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
 
 </div>
@@ -241,7 +241,7 @@ Roughly 63,000 lines of Rust, tests included, against 256 crates from crates.io 
 
 ## Verification
 
-**975 tests pass, none fail.**
+**983 tests pass, none fail.**
 
 ```bash
 cargo test --workspace

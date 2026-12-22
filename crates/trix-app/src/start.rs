@@ -4,14 +4,21 @@
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use trix_client::daemon::RecorderProgram;
 use trix_daemon::programs::{Programs, RECORDER_ARG};
 use trix_daemon::run;
+use trix_daemon::speed::FullSpeed;
 
 use crate::role::{self, Role};
 use crate::{leftovers, trouble};
+
+/// How long after it has opened. By then the window has shown what there is to show, a
+/// recorder of 1.x has made room for ours, and the browser the old window was made of has
+/// closed as well.
+const SETTLED: Duration = Duration::from_secs(5);
 
 /// `window` opens it and returns once it is closed. It is given the recorder to start,
 /// and what there is to do as soon as somebody can see it.
@@ -39,6 +46,9 @@ pub fn trix(
             }
         }
         Role::Window { after } => {
+            // The recorder sees to that when it starts this. But so do others: the window
+            // before this one, after an update.
+            let speed = FullSpeed::begin();
             // Only for the asking. A window that borrows the terminal it was started
             // from goes when that closes, and with Ctrl+C in it.
             if told("--verbose") || told("-v") {
@@ -51,7 +61,12 @@ pub fn trix(
             }
             let recorder =
                 RecorderProgram { program: exe.clone(), args: vec![RECORDER_ARG.to_string()] };
-            if let Err(why) = window(recorder, Box::new(move || leftovers::clear_away(&exe))) {
+            let opened = move || {
+                std::thread::sleep(SETTLED);
+                drop(speed);
+                leftovers::clear_away(&exe);
+            };
+            if let Err(why) = window(recorder, Box::new(opened)) {
                 trouble::window_did_not_open(&why, &folder);
             }
         }

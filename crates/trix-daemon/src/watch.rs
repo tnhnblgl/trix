@@ -38,6 +38,7 @@ pub fn spawn_watch_thread(daemon: &Arc<Daemon>, poll: Duration) -> Result<()> {
 /// slot there is.
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead as _, BufReader, Write as _};
     use std::path::PathBuf;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -47,11 +48,11 @@ mod tests {
     use anyhow::{anyhow, bail};
     use serde_json::{Map, Value, json};
     use trix_core::{blocked::Blocked, config::Config, engine::EngineCommand};
-    use trix_proto::{Event, Reason, RecorderState, Request};
+    use trix_proto::{Event, Reason, RecorderState, Request, Response};
 
     use super::*;
     use crate::games::fake::{Program, game};
-    use crate::pipe::ClientHandler as _;
+    use crate::pipe::{self, ClientHandler as _};
     use crate::recorder::{FIRST_RETRY, GRACE, SETTLE, Session, fake};
 
     const A_DAY: Duration = Duration::from_secs(24 * 3600);
@@ -187,6 +188,86 @@ mod tests {
 
     fn healthy() -> Result<Session> {
         Ok(fake::session(&fake::Status::default(), fake::healthy))
+    }
+
+    /// Starting and stopping take seconds. What a window asks for meanwhile, on
+    /// the one connection it has, must not wait for that: a window that has just
+    /// opened would stay empty for so long.
+    #[test]
+    fn a_window_can_ask_for_other_things_while_a_recording_starts_or_stops() {
+        const SOON: Duration = Duration::from_secs(2);
+        // The recorder stands still in the middle of it until it may go on.
+        let (arrived, busy) = sync_channel(8);
+        let (go_on, gate) = sync_channel::<()>(0);
+        let gate = Arc::new(Mutex::new(gate));
+        let stand_still = move || {
+            let _ = arrived.send(());
+            let _ = gate.lock().unwrap().recv();
+        };
+        let rig = Rig::new("window", move |_, _| {
+            stand_still();
+            let stand_still = stand_still.clone();
+            Ok(fake::session(&fake::Status::default(), move |commands| {
+                fake::healthy(commands)?;
+                stand_still();
+                Ok(())
+            }))
+        });
+
+        let name = format!(r"\\.\pipe\trix-watch-window-{}", std::process::id());
+        let (at, served) = (name.clone(), Arc::clone(&rig.daemon));
+        std::thread::spawn(move || pipe::serve_at(&at, served));
+        let started = Instant::now();
+        let (hears, mut asks) = loop {
+            match trix_pipe::open(&name) {
+                Ok(connected) => break connected,
+                Err(error) => assert!(started.elapsed() < SOON, "nobody listens: {error}"),
+            }
+        };
+        let (line, lines) = sync_channel(64);
+        std::thread::spawn(move || {
+            let heard = BufReader::new(hears).lines().map_while(Result::ok);
+            heard.for_each(|text| drop(line.send(text)));
+        });
+        let mut ask = |id: u64, cmd: &str| {
+            writeln!(asks, r#"{{"id":{id},"cmd":"{cmd}"}}"#).expect("still connected");
+        };
+        // The next answer and the state in it, if it has one. Events are skipped.
+        let answer = || loop {
+            let line = lines.recv_timeout(SOON).expect("an answer");
+            if let Ok(answer) = serde_json::from_str::<Response>(&line) {
+                let data = answer.data.unwrap_or_default();
+                break (answer.id, data["state"].as_str().map(str::to_string));
+            }
+        };
+        let said = |id: u64, state: &str| (id, Some(state.to_string()));
+
+        ask(1, "arm");
+        busy.recv_timeout(SOON).expect("it starts");
+        ask(2, "status");
+        ask(3, "library.list");
+        ask(4, "audio.input_level");
+        assert_eq!([answer(), answer(), answer()], [said(2, "idle"), (3, None), (4, None)]);
+        go_on.send(()).expect("it waits");
+        assert_eq!(answer(), said(1, "ready"));
+
+        ask(5, "disarm");
+        busy.recv_timeout(SOON).expect("it stops");
+        ask(6, "status");
+        assert_eq!(answer(), said(6, "ready"), "what everybody has been told so far");
+        go_on.send(()).expect("it waits");
+        assert_eq!(answer(), (5, None));
+        ask(7, "status");
+        assert_eq!(answer(), said(7, "paused"));
+
+        // Two that take long are done in the order they were asked for.
+        ask(8, "arm");
+        ask(9, "disarm");
+        for _ in 0..2 {
+            busy.recv_timeout(SOON).expect("it starts, then it stops");
+            go_on.send(()).expect("it waits");
+        }
+        assert_eq!([answer(), answer()], [said(8, "ready"), (9, None)]);
     }
 
     /// The bug this module exists for: the engine was dead, and everything went

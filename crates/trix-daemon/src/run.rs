@@ -130,29 +130,23 @@ pub fn run(programs: Programs) -> anyhow::Result<()> {
 
     // The window is the daemon's only message pump: it owns the clip hotkey and
     // the tray icon. It is deliberately kept off `Daemon` — the pump must never
-    // block, and every `Daemon` call can — so the two talk over this bounded
-    // channel with a worker thread in between. Bound to `ACTION_QUEUE_DEPTH` so
-    // a user mashing the hotkey during a mux drops requests instead of stalling
-    // the pump; the drop is logged.
+    // block, and every `Daemon` call can — so `Actions` puts threads and bounded
+    // queues in between. A user mashing the hotkey during a mux drops requests
+    // instead of stalling the pump; the drop is logged.
     //
     // The pump also owns the tray icon, so the handle goes into the slot the
     // shutdown watcher reads: `process::exit` runs no destructors, and the
     // icon has to be removed deliberately.
-    let (actions_tx, actions_rx) = std::sync::mpsc::sync_channel(window::ACTION_QUEUE_DEPTH);
+    let worker_daemon = Arc::clone(&daemon);
+    let actions =
+        window::Actions::start(move |action| window::handle_action(&worker_daemon, action))?;
     let _ = window_slot.set(window::spawn(
-        actions_tx,
+        actions,
         &daemon.clip_hotkey(),
         &daemon.screenshot_hotkey(),
         daemon.hotkey_mode(),
         Arc::clone(&daemon.clients),
     )?);
-
-    let worker_daemon = Arc::clone(&daemon);
-    std::thread::Builder::new().name("trix-tray-worker".into()).spawn(move || {
-        for action in actions_rx {
-            window::handle_action(&worker_daemon, action);
-        }
-    })?;
 
     // After the window, so that a loss has a tray icon to show itself on.
     spawn_watch_thread(&daemon, WATCH_POLL)?;

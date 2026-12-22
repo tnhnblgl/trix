@@ -39,6 +39,12 @@ impl ClientHandler for Daemon {
         self.clients.eviction_flag(client)
     }
 
+    /// Whatever keeps the recorder busy, and what writes a new clip from an old
+    /// one.
+    fn takes_long(&self, request: &Request) -> bool {
+        ["arm", "disarm", "clip", "screenshot", "library.export"].contains(&&*request.cmd)
+    }
+
     /// `client` identifies the connection that sent this request. Only
     /// `stats.subscribe` cares — it is a per-connection flag, not daemon state,
     /// because two UIs must be able to disagree about whether they want a

@@ -7,7 +7,6 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use trix_client::update::{self, OLD_SUFFIX};
 use trix_daemon::autostart;
@@ -21,13 +20,8 @@ const PROGRAM: &str = "Trix.exe";
 const OLD_RECORDER: &str = "trix-daemon.exe";
 const OLD_WINDOW: &str = "trix-ui.exe";
 
-/// By then the window has shown what there is to show, a recorder of 1.x has made room
-/// for ours, and the browser the old window was made of has closed as well.
-const SETTLED: Duration = Duration::from_secs(5);
-
-/// Waits a little and clears up beside `exe`. Not for the thread that draws.
+/// Clears up beside `exe`. Not for the thread that draws.
 pub fn clear_away(exe: &Path) {
-    std::thread::sleep(SETTLED);
     let Some(folder) = exe.parent() else { return };
     if is_passing(folder, &std::env::temp_dir()) {
         return;

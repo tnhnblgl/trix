@@ -11,6 +11,7 @@ use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{Scope, ScopedJoinHandle};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -344,6 +345,10 @@ pub trait ClientHandler {
     fn client_disconnected(&self, client: u64);
     fn dispatch(&self, client: u64, request: &trix_proto::Request) -> trix_proto::Response;
 
+    /// Whether `dispatch` may need seconds for this request, or minutes. Other
+    /// requests of the same client are then answered beside it.
+    fn takes_long(&self, request: &trix_proto::Request) -> bool;
+
     /// This client's eviction flag, if the handler keeps one. Set by the
     /// registry when a broadcast overflows the client's queue and its entry is
     /// dropped (`clients::Clients::send_to`), and looked at by [`serve_one`] so
@@ -375,15 +380,18 @@ pub trait ClientHandler {
 ///
 /// While a request is being worked on, nothing else is written. An event that
 /// the request causes therefore comes after the answer, which is the order
-/// clients are used to from the single thread that did both until 2.0. The other
-/// side of it is the same as then, too: a client that waits for a slow answer
-/// hears of nothing else until it has it.
+/// clients are used to from the single thread that did both until 2.0.
+///
+/// Except for what [takes long](ClientHandler::takes_long). That gets a thread
+/// for as long as it takes, and what is asked or happens meanwhile is not held
+/// up, the events that it causes itself included. A window has it start the
+/// recording as soon as it opens, and would otherwise be empty until that runs.
 ///
 /// A client that sends half a line and then nothing is waited for without end.
 /// [`MAX_LINE_BYTES`] bounds the memory that can cost, nothing bounds the time.
 /// The failure is self-inflicted, it costs two sleeping threads, and nobody but
 /// that client notices.
-fn serve_one<H: ClientHandler>(pipe: OwnedHandle, handler: &H) -> Result<()> {
+fn serve_one<H: ClientHandler + Sync>(pipe: OwnedHandle, handler: &H) -> Result<()> {
     // Before `client_connected`: if this fails, nothing would ever call
     // `client_disconnected`, and the registry would keep an entry for a
     // connection that never started.
@@ -404,7 +412,7 @@ fn serve_one<H: ClientHandler>(pipe: OwnedHandle, handler: &H) -> Result<()> {
             .name("trix-client-events".into())
             .spawn_scoped(scope, move || session.tell(events));
         if telling.is_ok() {
-            session.answer(read, handler);
+            session.answer(read, handler, scope);
         }
         session.over.store(true, Ordering::Release);
         // The end of the queue is the end of the other thread.
@@ -428,10 +436,17 @@ struct Session {
 
 impl Session {
     /// Reads requests and answers them, one after the other, until the client
-    /// leaves or is given up on.
-    fn answer(&self, read: ReadHalf, handler: &impl ClientHandler) {
+    /// leaves or is given up on. What takes long is answered on threads in
+    /// `scope`, also one after the other.
+    fn answer<'scope, H: ClientHandler + Sync>(
+        &'scope self,
+        read: ReadHalf,
+        handler: &'scope H,
+        scope: &'scope Scope<'scope, '_>,
+    ) {
         let mut reader = BufReader::new(read);
         let mut line = String::new();
+        let mut last_long: Option<ScopedJoinHandle<'scope, ()>> = None;
         while !self.is_evicted() {
             match read_line_capped(&mut reader, &mut line) {
                 Ok(false) => break, // clean EOF
@@ -440,11 +455,8 @@ impl Session {
                     // The one case where a bad line does close the connection:
                     // past the cap the remaining bytes cannot be resynchronized
                     // to a frame boundary, so there is nothing to recover to.
-                    let response =
-                        Response::err(RESERVED_ID, format!("line exceeded {MAX_LINE_BYTES} bytes"));
-                    if let Ok(text) = encode_line(&response) {
-                        let _ = self.writer().write_all(text.as_bytes());
-                    }
+                    let problem = format!("line exceeded {MAX_LINE_BYTES} bytes");
+                    let _ = say(&mut self.writer(), &Response::err(RESERVED_ID, problem));
                     break;
                 }
                 Err(LineError::Io(e)) => {
@@ -457,20 +469,35 @@ impl Session {
                 continue; // a blank keepalive line is not a request
             }
 
+            let request = decode_request(&line);
+            if let Ok(request) = &request
+                && handler.takes_long(request)
+            {
+                let (request, before) = (request.clone(), last_long.take());
+                let work = move || {
+                    if let Some(before) = before {
+                        let _ = before.join();
+                    }
+                    let response = handler.dispatch(self.client, &request);
+                    // If the client is gone, the thread that reads notices.
+                    let _ = say(&mut self.writer(), &response);
+                };
+                let thread = std::thread::Builder::new().name("trix-client-long".into());
+                if let Ok(started) = thread.spawn_scoped(scope, work) {
+                    last_long = Some(started);
+                    continue;
+                }
+            }
+
             // From here until the answer is out, events wait.
             let mut writer = self.writer();
-            let response = match decode_request(&line) {
+            let response = match request {
                 Ok(request) => handler.dispatch(self.client, &request),
                 // No id could be recovered, so the reply carries the reserved one.
                 Err(e) => Response::err(RESERVED_ID, e),
             };
-            match encode_line(&response) {
-                Ok(text) => {
-                    if writer.write_all(text.as_bytes()).is_err() {
-                        break;
-                    }
-                }
-                Err(e) => tracing::error!(error = %e, "could not serialize a response"),
+            if say(&mut writer, &response).is_err() {
+                break;
             }
         }
     }
@@ -506,6 +533,16 @@ impl Session {
 
     fn writer(&self) -> MutexGuard<'_, WriteHalf> {
         self.writer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn say(writer: &mut WriteHalf, response: &Response) -> std::io::Result<()> {
+    match encode_line(response) {
+        Ok(text) => writer.write_all(text.as_bytes()),
+        Err(e) => {
+            tracing::error!(error = %e, "could not serialize a response");
+            Ok(())
+        }
     }
 }
 

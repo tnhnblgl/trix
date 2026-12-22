@@ -146,6 +146,9 @@ public static extern bool UnregisterHotKey(IntPtr hwnd, int id);
 public struct RECT { public int Left, Top, Right, Bottom; }
 public struct POINT { public int X, Y; }
 public struct CURSORINFO { public int Size; public int Flags; public IntPtr Cursor; public POINT At; }
+[DllImport("kernel32.dll")]
+public static extern bool GetProcessInformation(IntPtr process, int what, ref THROTTLING info, int size);
+public struct THROTTLING { public uint Version, Control, State; }
 '@
 $WM_KEYDOWN = 0x0100; $WM_KEYUP = 0x0101; $WM_LBUTTONUP = 0x0202
 $WM_NCHITTEST = 0x0084; $WM_SETTEXT = 0x000C; $BM_CLICK = 0x00F5; $WM_CHAR = 0x0102
@@ -172,6 +175,14 @@ function Wait-For {
         if ($clock.Elapsed.TotalSeconds -ge $Seconds) { return $null }
         Start-Sleep -Milliseconds 50
     }
+}
+
+# Whether Windows has been told not to slow it down.
+function Test-FullSpeed {
+    param($Process)
+    $info = New-Object TrixGate.Window+THROTTLING
+    $info.Version = 1
+    [TrixGate.Window]::GetProcessInformation($Process.Handle, 4, [ref]$info, 12) -and $info.Control -eq 1 -and $info.State -eq 0
 }
 
 function Find-Window {
@@ -678,7 +689,12 @@ try {
         $null = $process.Handle
         $handle = Find-Window $process
         $app = [PSCustomObject]@{ Process = $process; Handle = $handle; Root = $Uia::FromHandle($handle) }
-        Check 'a click on the tray icon opens it, and the pause has lasted' (Wait-ForPill $app 'Paused') (Get-PillName $app)
+        # What takes a second otherwise, for a recorder that nobody can see (`speed.rs`).
+        # One that a script has started does not show it, so there is no use in timing it.
+        Check 'a click on the tray icon opens it at full speed' (Test-FullSpeed $process)
+        Check 'and the pause has lasted' (Wait-ForPill $app 'Paused') (Get-PillName $app)
+        Check 'full speed ends once it is open' ([bool](Wait-For { -not (Test-FullSpeed $process) } 8))
+        Check 'and is not for the recorder' (-not (Test-FullSpeed $recorder))
         Check 'with the same recorder' ((Get-Recorder $app).Id -eq $recorder.Id)
         Press $app '^Paused$'
         $null = Wait-ForPill $app 'Ready' 10

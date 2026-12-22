@@ -19,7 +19,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
@@ -503,6 +503,9 @@ pub struct Daemon {
     pub clients: Arc<Clients>,
     recorder: Mutex<Recorder>,
     published: Mutex<Published>,
+    /// The report in `published` once more, for [`Self::status`]: whoever holds
+    /// that one may be waiting for the recorder.
+    told: Mutex<StateReport>,
     /// Set by every accepted `config.set` and taken by [`Self::watch`]: the
     /// change may be what gets a stuck recording going again.
     settings_changed: AtomicBool,
@@ -635,6 +638,7 @@ impl Daemon {
                 report: StateReport::of(RecorderState::Idle),
                 announced: false,
             }),
+            told: Mutex::new(StateReport::of(RecorderState::Idle)),
             settings_changed: AtomicBool::new(false),
             restart_asked: AtomicBool::new(false),
             open: Box::new(Session::open),
@@ -800,7 +804,7 @@ impl Daemon {
             let mut recorder = self.lock_recorder();
             recorder.reap(Instant::now());
             if !wanted(&recorder) {
-                return Ok(self.status_of(&recorder, Instant::now()));
+                return Ok(self.status_of(Some(&recorder), Instant::now()));
             }
         }
 
@@ -815,7 +819,7 @@ impl Daemon {
 
         let mut recorder = self.lock_recorder();
         if !wanted(&recorder) {
-            return Ok(self.status_of(&recorder, Instant::now()));
+            return Ok(self.status_of(Some(&recorder), Instant::now()));
         }
         // An engine that is still rebuilding, or that records with outdated
         // settings, holds the slot and the encoder.
@@ -839,7 +843,7 @@ impl Daemon {
                 return Err(error);
             }
         }
-        Ok(self.status_of(&recorder, Instant::now()))
+        Ok(self.status_of(Some(&recorder), Instant::now()))
     }
 
     /// Tells clients and the tray what has changed since they were last told.
@@ -854,8 +858,9 @@ impl Daemon {
     /// by then.
     fn publish_state(&self, now: Instant) {
         let mut published = self.lock_published();
-        let status = self.status_of(&self.lock_recorder(), now);
+        let status = self.status_of(Some(&self.lock_recorder()), now);
         let report = &status.report;
+        *self.lock_told() = report.clone();
         let changed = *report != published.report;
         let was_armed = published.report.state == RecorderState::Ready;
         let notify = published.update(report, self.clients.any());
@@ -1151,13 +1156,20 @@ impl Daemon {
         }
     }
 
+    /// How things stand.
+    ///
+    /// Never waits for the recorder, which is busy for seconds while it starts,
+    /// stops or saves a clip: this is what a window asks before it shows
+    /// anything. The answer then is what everyone was told last, and what comes
+    /// of it is told as an event.
     pub fn status(&self) -> DaemonStatus {
-        self.status_of(&self.lock_recorder(), Instant::now())
+        self.status_of(self.recorder_unless_busy().as_deref(), Instant::now())
     }
 
     pub(crate) fn input_level(&self) -> Value {
-        let recorder = self.lock_recorder();
-        let session = recorder.session();
+        let recorder = self.recorder_unless_busy();
+        let session = recorder.as_deref().and_then(Recorder::session);
+        let recording = recorder.is_none() || session.is_some();
         // Only what concerns the microphone: this is the answer to "why does
         // the meter not move", not to "is the recording up to date".
         let mut pending =
@@ -1165,7 +1177,7 @@ impl Daemon {
         pending.retain(|key| ["mic_device", "mic_volume"].contains(key));
         let level = self.gains.input_level();
         let mut fields = Map::new();
-        fields.insert("active".into(), Value::Bool(session.is_some() && level.active));
+        fields.insert("active".into(), Value::Bool(recording && level.active));
         fields.insert("peak".into(), Value::from(level.peak));
         fields.insert(
             "requires_rearm".into(),
@@ -1177,14 +1189,18 @@ impl Daemon {
     /// Takes the recorder as an argument rather than locking it, so `arm` can
     /// build the outcome's status without dropping and retaking the lock —
     /// which would leave a window where the answer describes a different state
-    /// than the one just entered.
-    fn status_of(&self, recorder: &Recorder, now: Instant) -> DaemonStatus {
+    /// than the one just entered. `None` is one that is busy.
+    fn status_of(&self, recorder: Option<&Recorder>, now: Instant) -> DaemonStatus {
         let (config, game) = {
             let config = self.lock_config();
             let games = self.lock_games();
             (games.in_force(&config), games.playing().map(|game| game.name.clone()))
         };
-        let report = StateReport { game, ..recorder.report(now) };
+        let report = match recorder {
+            Some(recorder) => recorder.report(now),
+            None => self.lock_told().clone(),
+        };
+        let report = StateReport { game, ..report };
         let clip_dir = config.clip_dir_path().to_string_lossy().into_owned();
         // Read from the pump rather than carried on `Daemon`: the pump is what
         // binds them and the only thing that knows the outcome, and it is
@@ -1195,7 +1211,7 @@ impl Daemon {
         let screenshot_hotkey_bound =
             crate::window::hotkey_bound(crate::window::HotkeyKind::Screenshot);
         let config_file_exists = self.config_file_exists();
-        match recorder.session() {
+        match recorder.and_then(Recorder::session) {
             // Armed: every field comes from the engine, so a `monitor_index`
             // changed in config since arming still reports what is *actually*
             // being captured.
@@ -1216,7 +1232,7 @@ impl Daemon {
                     config_file_exists,
                 }
             }
-            // Idle: the settings are the only truth there is.
+            // Idle or busy: the settings are the only truth there is.
             //
             // Except the hotkeys, which are bound whether or not anything is
             // armed — clipping is what arming is *for*, so a dead hotkey is
@@ -2235,6 +2251,25 @@ impl Daemon {
     // `clients.rs`.
     fn lock_recorder(&self) -> MutexGuard<'_, Recorder> {
         self.recorder.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// `None` if the recorder is busy with something that takes longer than a
+    /// moment. Everyone who only looks at it is done with it in no time.
+    fn recorder_unless_busy(&self) -> Option<MutexGuard<'_, Recorder>> {
+        const MOMENT: Duration = Duration::from_millis(30);
+        let asked = Instant::now();
+        loop {
+            match self.recorder.try_lock() {
+                Ok(recorder) => return Some(recorder),
+                Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) if asked.elapsed() >= MOMENT => return None,
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+
+    fn lock_told(&self) -> MutexGuard<'_, StateReport> {
+        self.told.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn lock_published(&self) -> MutexGuard<'_, Published> {

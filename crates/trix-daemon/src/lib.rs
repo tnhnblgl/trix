@@ -22,6 +22,7 @@ pub(crate) mod recorder;
 pub mod reveal;
 pub mod run;
 pub mod sound;
+pub mod speed;
 pub mod state;
 pub mod stats;
 pub mod tray;

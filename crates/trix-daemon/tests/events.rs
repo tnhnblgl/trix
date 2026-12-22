@@ -32,11 +32,15 @@ impl ClientHandler for EventHandler {
         self.clients.unregister(client);
     }
 
-    /// Every request changes something that all clients are told about, as `arm`
-    /// does.
+    /// Every request changes something that all clients are told about, as
+    /// `config.set` does.
     fn dispatch(&self, _client: u64, request: &Request) -> Response {
-        self.clients.broadcast(&Event::new("armed", Value::Null));
+        self.clients.broadcast(&Event::new("config_changed", Value::Null));
         Response::ok(request.id, Value::Null)
+    }
+
+    fn takes_long(&self, _request: &Request) -> bool {
+        false
     }
 
     /// Forwarded to the registry, exactly as the production handler
@@ -157,7 +161,8 @@ fn an_event_that_a_request_causes_comes_after_the_answer() {
 
     // Often, because the wrong order would not show up every time.
     for id in 1..=200u64 {
-        asks.write_all(format!("{{\"id\":{id},\"cmd\":\"arm\"}}\n").as_bytes()).expect("ask");
+        asks.write_all(format!("{{\"id\":{id},\"cmd\":\"config.set\"}}\n").as_bytes())
+            .expect("ask");
         let mut read = || {
             let mut line = String::new();
             hears.read_line(&mut line).expect("the recorder is still there");
@@ -165,7 +170,8 @@ fn an_event_that_a_request_causes_comes_after_the_answer() {
         };
         let (first, second) = (read(), read());
         assert_eq!(first["id"], json!(id), "the answer comes first: {first} {second}");
-        assert_eq!(second["event"], json!("armed"), "then what it caused: {first} {second}");
+        let caused = &second["event"];
+        assert_eq!(caused, &json!("config_changed"), "then what it caused: {first} {second}");
     }
 }
 
