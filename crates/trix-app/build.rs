@@ -6,11 +6,35 @@
 //!
 //! There is no manifest in here, because gpui brings one: per-monitor DPI, the
 //! newer common controls and the segment heap, for both roles.
+//!
+//! And it says which libraries can wait until they are called.
 
 use std::path::Path;
 
+/// What of Windows only the window uses. The recorder is the same program, and would
+/// have all of them in its memory for nothing: two megabytes, while a game runs.
+const FOR_THE_WINDOW: [&str; 12] = [
+    "comctl32",
+    "crypt32",
+    "dcomp",
+    "dwmapi",
+    "dwrite",
+    "icuuc",
+    "imm32",
+    "secur32",
+    "uiautomationcore",
+    "userenv",
+    "version",
+    "ws2_32",
+];
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    for library in FOR_THE_WINDOW {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{library}.dll");
+    }
+    // What loads them.
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
     let icon = Path::new(env!("CARGO_MANIFEST_DIR")).join("icon.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
 

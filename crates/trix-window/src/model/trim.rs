@@ -43,6 +43,10 @@ impl Trim {
 
     /// The In point may have been set before they were known. Then it goes where
     /// the cut will be.
+    pub fn knows_keyframes(&self) -> bool {
+        !self.keyframes.is_empty()
+    }
+
     pub fn set_keyframes(&mut self, mut keyframes: Vec<u64>) {
         keyframes.retain(|at| *at <= self.length);
         keyframes.sort_unstable();

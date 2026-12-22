@@ -105,6 +105,13 @@ impl Clips {
         (!self.library.is_empty()).then_some(&self.gallery.focus)
     }
 
+    /// Something else comes in its place.
+    pub fn left(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_preview(cx);
+        self.close_page(window, cx);
+        self.gallery.rest(window);
+    }
+
     // What the recorder says.
 
     pub fn connected(&mut self, status: &Value, window: &mut Window, cx: &mut Context<Self>) {

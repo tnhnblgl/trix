@@ -60,6 +60,10 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $AppPath) { $AppPath = Join-Path $RepoRoot 'target\app\Trix.exe' }
 if (-not (Test-Path -LiteralPath $AppPath)) { throw "not built: $AppPath`nRun: powershell -File scripts\build-app.ps1" }
 $AppPath = (Resolve-Path -LiteralPath $AppPath).ProviderPath
+# Its window would clear away what the 1.x that is installed here has in %LOCALAPPDATA%.
+if (-not (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $AppPath) '.cargo-lock'))) {
+    throw "$AppPath does not know that it is only being tried out.`nRun: powershell -File scripts\build-app.ps1"
+}
 
 # --- Borrowed -----------------------------------------------------------------
 # From the other gates by AST, so that they all mean the same by "fresh", and
@@ -109,6 +113,8 @@ public static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cl
 public static extern bool IsWindowVisible(IntPtr hwnd);
 [DllImport("user32.dll")]
 public static extern bool IsIconic(IntPtr hwnd);
+[DllImport("user32.dll")]
+public static extern bool ShowWindow(IntPtr hwnd, int command);
 [DllImport("user32.dll")]
 public static extern bool IsZoomed(IntPtr hwnd);
 [DllImport("user32.dll")]
@@ -218,6 +224,12 @@ function Get-Names {
     }
 }
 function Get-Clips { param($App) Get-Names $App ([System.Windows.Automation.ControlType]::ListItem) }
+# How much text is there to be read, and says nothing to a screen reader.
+function Get-Silent { param($App) @(Get-Names $App ([System.Windows.Automation.ControlType]::Text) | Where-Object { -not $_ }).Count }
+# What the recorder has written down about a clip, and how many of its files are left.
+# Both look into the $clips and $ids of the scenario that asks.
+function Get-Saved { param([string]$Title) Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $clips "$($ids[$Title]).json") | ConvertFrom-Json }
+function Get-Left { param([string]$Title) @(Get-ChildItem -LiteralPath $clips -Filter "$($ids[$Title]).*").Count }
 # Something can be typed only once its field has been drawn.
 function Wait-ForField {
     param($App, [string]$Name)
@@ -244,6 +256,13 @@ function Send-Key {
 function Send-Text {
     param($App, [string]$Text)
     foreach ($letter in $Text.ToCharArray()) { $null = [TrixGate.Window]::PostMessageW($App.Handle, $WM_CHAR, [IntPtr][int]$letter, [IntPtr]1) }
+}
+# It is scrolled into sight before it is clicked, and hears keys only after that.
+function Set-ClipHotkey {
+    param($App, [int]$Key)
+    Press $App '^Clip hotkey$'
+    $null = Test-There $App '^Esc leaves it as it is'
+    Send-Key $App $Key
 }
 function Get-Focused {
     param($App)
@@ -552,13 +571,11 @@ try {
         $null = Test-There $app '^Press your clip hotkey$'
         # A hotkey that belongs to another program, which is this one.
         $isOurs = [TrixGate.Window]::RegisterHotKey([IntPtr]::Zero, 1, 0, $VK_F23)
-        Press $app '^Clip hotkey$'
-        Send-Key $app $VK_F23
+        Set-ClipHotkey $app $VK_F23
         $isTaken = Test-There $app '^F23 is already taken by another program'
         Save-Picture $app 'first-run-taken'
         $null = [TrixGate.Window]::UnregisterHotKey([IntPtr]::Zero, 1)
-        Press $app '^Clip hotkey$'
-        Send-Key $app $VK_F24
+        Set-ClipHotkey $app $VK_F24
         Check 'it says that a hotkey is taken, and another one is not' ($isOurs -and $isTaken -and (Test-There $app '^Waiting for a press'))
         $null = [TrixGate.Window]::PostMessageW([TrixGate.Window]::FindWindowW('TrixDaemonWindow', 'Trix'), $WM_HOTKEY, [IntPtr]$CLIP_HOTKEY, [IntPtr]::Zero)
         Check 'and that it was heard' (Test-There $app '^Trix received it\.$')
@@ -696,9 +713,6 @@ try {
         foreach ($file in Get-ChildItem -LiteralPath $clips -Filter '*.json') {
             $ids[(Get-Content -Raw -LiteralPath $file.FullName | ConvertFrom-Json).title] = $file.BaseName
         }
-        # What the recorder has written down about a clip, and what is left of it.
-        function Get-Saved { param([string]$Title) Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $clips "$($ids[$Title]).json") | ConvertFrom-Json }
-        function Get-Left { param([string]$Title) @(Get-ChildItem -LiteralPath $clips -Filter "$($ids[$Title]).*").Count }
 
         $app = Start-App
         Check 'all clips are there' (Wait-ForClips $app 12 10) "$(@(Get-Clips $app).Count)"
@@ -827,6 +841,9 @@ try {
         Send-Key $app $VK_O
         Check 'I and O set both ends, the first one where the recorder can cut' ($from -and (Wait-ForValue $app 'Trim end' 3)) `
             "$(Get-Value $app 'Trim start') to $(Get-Value $app 'Trim end')"
+        Check 'a screen reader hears which clip it is, and what is selected' `
+            ((Test-There $app '^Clip 2 of 12$') -and (Test-There $app '^In 0:01\.0 . Out 0:03\.0 . 0:02\.0 selected$') -and (Get-Silent $app) -eq 0) `
+            "$(@(Get-Names $app ([System.Windows.Automation.ControlType]::Text)) -join ' | ')"
         Save-Picture $app 'page'
         Press $app '^Export trimmed$'
         $there = Test-There $app '^Clip 3 of 13$' 5
@@ -846,6 +863,12 @@ try {
         $kept = Wait-For { $file = Join-Path $env:APPDATA 'trix\window.json'; (Test-Path -LiteralPath $file) -and (Get-Content -Raw -LiteralPath $file | ConvertFrom-Json).volume -eq 95 } 3
         Check 'Down makes it quieter, and that is remembered' ($quieter -and [bool]$kept)
         Save-Picture $app 'page-volume'
+        $at = Get-Value $app 'Playhead'
+        Press $app '^Minimize$'
+        $gone = [bool](Wait-For { @(Get-Videos $app).Count -eq 0 } 3)
+        $null = [TrixGate.Window]::ShowWindow($app.Handle, 9)
+        Check 'minimised it gives up the video, and then goes on where it was' `
+            ($gone -and (Wait-ForVideo $app) -and (Get-Value $app 'Playhead') -ge $at) "gone: $gone, $at, then $(Get-Value $app 'Playhead')"
 
         $null = [TrixGate.Window]::SetThreadDpiAwarenessContext([IntPtr](-4))
         function Get-Size {
@@ -994,9 +1017,16 @@ try {
         Press $app '^Settings$'
         $shown = [bool](Wait-For { (Get-Value $app 'Replay buffer') -eq 5 } 3)
         Check 'they show what is set' ($shown -and (Get-Value $app 'PC sound') -eq 100)
+        $silent = Get-Silent $app
+        Check 'a screen reader hears all of it' ($silent -eq 0) "$silent texts say nothing"
         Save-Picture $app 'settings'
+        Set-Value $app 'Replay buffer' 6
+        Check 'and can set a number' (Wait-ForSetting $conn 'replay_seconds' 6) "$((Get-Settings $conn).replay_seconds)"
         $script:Events.Clear()
-        Press $app '^Replay buffer$'
+        # Enter does what a click does.
+        (Find-Control $app '^Replay buffer$').SetFocus()
+        $null = Wait-ForFocus $app '^Replay buffer$'
+        Send-Key $app $VK_RETURN
         $null = Wait-ForField $app 'Replay buffer'
         Send-Text $app '7'
         Send-Key $app $VK_RETURN
@@ -1008,10 +1038,11 @@ try {
         Check 'also by just beginning to' (Wait-ForSetting $conn 'replay_seconds' 8) "$((Get-Settings $conn).replay_seconds)"
         Send-Key $app $VK_UP
         Check 'and an arrow makes it more' (Wait-ForSetting $conn 'replay_seconds' 9) "$((Get-Settings $conn).replay_seconds)"
-        # What the recording itself says, and not the settings.
-        $taken = [bool](Wait-For { (Send-Command $conn 'status').data.ring_seconds_total -eq 9 } 5)
+        # What the recording itself says, and not the settings. It says so in the same
+        # moment as it tells everybody, and either can arrive first.
+        $taken = [bool](Wait-For { (Send-Command $conn 'status').data.ring_seconds_total -eq 9 -and $script:Events -contains 'restarted' } 5)
         Check 'the recording begins anew with it, and nobody is alarmed' `
-            ($taken -and $script:Events -contains 'restarted' -and -not ($script:Events -match '->') -and (Get-PillName $app) -eq 'Ready') `
+            ($taken -and -not ($script:Events -match '->') -and (Get-PillName $app) -eq 'Ready') `
             "$($script:Events -join ', '); $(Get-PillName $app)"
         Set-Value $app 'PC sound' 80
         Check 'a slider can be set' (Wait-ForSetting $conn 'system_volume' 80)
@@ -1031,15 +1062,14 @@ try {
         Check 'a list changes how the screen is recorded' ($set -and $anew -and (Wait-ForPill $app 'Ready' 5)) "$($script:Events -join ', '); $(Get-PillName $app)"
 
         $isOurs = [TrixGate.Window]::RegisterHotKey([IntPtr]::Zero, 1, 0, $VK_F23)
-        Press $app '^Clip hotkey$'
-        Send-Key $app $VK_F23
+        Set-ClipHotkey $app $VK_F23
         $isTaken = (Wait-ForSetting $conn 'clip_hotkey' 'f23') -and (Test-There $app '^F23 is already taken')
         Save-Picture $app 'settings-hotkey'
         $null = [TrixGate.Window]::UnregisterHotKey([IntPtr]::Zero, 1)
-        Press $app '^Clip hotkey$'
-        Send-Key $app $VK_F24
+        Set-ClipHotkey $app $VK_F24
         $isFree = (Wait-ForSetting $conn 'clip_hotkey' 'f24') -and (Test-NotThere $app '^F2\d is already taken')
-        Check 'a hotkey is set by pressing it, and one that is taken is told' ($isOurs -and $isTaken -and $isFree)
+        Check 'a hotkey is set by pressing it, and one that is taken is told' ($isOurs -and $isTaken -and $isFree) `
+            "ours: $isOurs, taken: $isTaken, free: $isFree, $((Get-Settings $conn).clip_hotkey)"
         $device = Find-Control $app '^Input device$'
         $device.GetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern).ScrollIntoView()
         $says = Wait-For { $it = Find-Control $app '^(Input detected|No signal|Too loud|Microphone unavailable)'; if ($it) { $it.Current.Name } } 5

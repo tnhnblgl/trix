@@ -66,7 +66,7 @@ Rules:
 - `trix-cli` (`trix.exe` today: probe, record, replay) leaves the download and stays in the repo as a developer tool. Its place in bug reports is taken by **Settings → Trix → "Copy diagnostic info"**: version, Windows build, monitors, encoders, settings and current state, gathered over the pipe with existing commands — without folder paths, user name or webhook addresses.
 - The window sets an explicit AppUserModelID, so taskbar pins stay with `Trix.exe`.
 - The version resource of `Trix.exe` carries `FileDescription` "Trix". Windows puts that name above every notification of the tray icon, and the file name when it is missing: seen in step 1 as "trix-daemon.exe".
-- If linking gpui grows the recorder role past its memory limit (§10), delay-load the DLLs that only the window needs.
+- The libraries of Windows that only the window needs are loaded when it first calls them (`trix-app/build.rs`). The recorder is the same program and would hold them all in memory for nothing: 2 MB.
 
 ## 4. Ready on open
 
@@ -196,7 +196,7 @@ The video window lets the mouse through (`WM_NCHITTEST` answers `HTTRANSPARENT`)
 
 **Space preview in the grid:** the same player, muted and looping, over the card. The card first scrolls fully into view, and shows no buttons while it plays. The preview stops on scroll, on a selection change, when a menu, a dialog or a toast opens, when leaving the screen, and when another window becomes the active one: a video that loops behind a game costs it frames.
 
-**Minimised:** playback pauses, and continues when the window comes back if it was playing.
+**Minimised:** the video is taken off, not only paused: a paused one keeps a second Direct3D device, and with it a thread of the graphics driver, busy behind a game. When the window comes back it begins where it was, and plays if it was playing.
 
 **A file that cannot be played** shows its thumbnail, the reason and Show in folder.
 
@@ -227,6 +227,8 @@ Rules:
 Accessibility:
 - Every control has a role and a label for screen readers (gpui 0.3 provides them through AccessKit, and its Windows backend includes the adapter). Cards read title, length and date; the pill reads its state. No two controls of a screen have the same name: it is "Frame rate: increase" and "More actions for Sunset 1", and not "More" on every card.
 - A screen reader reads the whole page, also what has been scrolled away, and can press it. gpui clicks the middle of a control wherever that lies, which may be under the title bar and on another button. So a control that cannot be seen is scrolled into sight first and clicked there (`in_sight.rs`).
+- Words that are no control ("Clip 2 of 21", what is selected, the clips folder) are given as a value (`read_out` in `controls.rs`). Windows takes the name of plain text from there, and a label on it is never heard.
+- A number can be set by a screen reader too, not only raised and lowered.
 - The focus ring shows for keyboard focus only, as today.
 - When Windows' animation setting is off, transitions are skipped, as today.
 
@@ -265,7 +267,7 @@ All of this happens five seconds after the window came up, and not before (step 
 
 A step that fails is logged and tried again on the next start; it never stops Trix from opening. Nothing is cleared away while an update is being installed: both use the same folder. Clips, sidecars and `config.toml` stay where they are.
 
-2.x's own updater swaps one file and stops recording itself for a few seconds after the user presses Update, then Trix is ready again. Asking the user to stop recording first would block every update now that Trix is always ready.
+2.x's own updater swaps one file and stops recording itself for a few seconds after the user presses Update, then Trix is ready again. If somebody is reading the program at that moment, a virus scanner above all, it waits for up to two seconds. Asking the user to stop recording first would block every update now that Trix is always ready.
 
 **Rehearsal:** `scripts/update-rehearsal.ps1` runs the updater of 1.6.1 and of 1.3.0, taken out of git with nothing changed but the address, against a server on the same computer that answers like GitHub. All of it passed on 2026-12-22, a failed update and unzipping by hand included.
 
@@ -290,6 +292,23 @@ The window's rows come from `scripts/measure-window.ps1`, the last two from `scr
 **After step 3** (empty window, NVIDIA): content after 0.2 s, 57 MB; visible 2.8–3.4 M and minimised 2.0–3.3 M cycles/s, which sometimes was just over the first limit of 3 M. 1.8–2.5 M of that is a thread of NVIDIA's driver that runs in every program with a Direct3D device; Trix itself needs about 0.5 M, and nothing Trix can ask Direct3D for removes the rest. So the user raised both idle limits to 4 M.
 
 **After step 4** (200 clips, NVIDIA): clips and pictures after 0.24 s; 67 MB just opened, 73 MB after scrolling through all of them, 90 MB after a preview; visible 1.7 M, minimised 1.6 M cycles/s; a clip playing in the list 238 M. Memory means the working set, here and in the table. While a clip plays it is 135 MB, and the graphics driver gives that back only some seconds after its end.
+
+**After step 8** (200 clips and 60 screenshots, `scripts/window-gates.ps1` on 2026-12-22): every limit is kept.
+
+| | 2.0 | 1.6.1 |
+|---|---|---|
+| Window idle, visible | 2.3 M cycles/s | 7.7 |
+| Window minimised | 2.4 M cycles/s, with a clip open 1.9 | 4.9 |
+| Window memory | 68 MB just opened, 75 MB after scrolling through all clips, 90–98 MB after videos, all screenshots and the settings | 372–388 MB |
+| Start to content, warm | 0.26 s | 0.5–0.8 s |
+| Playing a clip | 231 M cycles/s in the list, 326 M on its page | not measured |
+| Recorder memory, recording | 88.2 MB on NVIDIA, 176.8–177.6 MB on Intel | 88.8 MB, 174.7–177.3 MB |
+| Dropped capture frames, window open | 0 of 1,682 on NVIDIA, 0 of 1,662 on Intel | 0 |
+
+- While something large is shown, memory is above that: 142 MB with a clip playing, 106 MB with a screenshot open. The graphics driver gives it back within about 15 s of its end.
+- **A clip that is paused on its page has a limit of its own, 6.5 M cycles/s.** It costs 4.1–4.9 M: an open video is a second Direct3D device, and NVIDIA's driver runs a thread for each. Measured thread by thread, 3.6 of 4.1 M are those two, and 0.5 M is Trix.
+- The level of the microphone costs 49 M cycles/s, only while it can be seen.
+- What the recorder needs on Intel differs by up to 3 MB from one run to the next, with 1.6.1 as well. So `window-gates.ps1` measures 1.6.1 right after a run that is over the limit, and compares with that.
 
 While minimised the window draws nothing and asks for nothing; the microphone level is read only while Settings → Audio is visible. Idle frames depend on our gpui patch (§5).
 
@@ -324,9 +343,9 @@ Then per-game settings and uploads, each with its own spec. The Tauri UI, its No
 - The version: `2.0.0-dev` becomes `2.0.0` in `Cargo.toml`. Delete `trix-ui` in the same commit (§12), and the `daemon-smoke`, `protocol-smoke` and `arm-cycle-leak` gates get `Trix.exe --background` instead of `trix-daemon.exe`.
 - `scripts/window-gates.ps1`: everything that needs the screen. Then once more the update from 1.6.1, by hand and through GitHub, from a temporary repository (§9).
 - A trial of the workflow on the branch before that: with `-dev` in the version it does everything but draft the release.
-- `docs/ship/README.txt` is written for 2.0 (2026-12-22). Check its "about a quarter of the memory" against the last measurement, and add per-game settings and uploads.
+- `docs/ship/README.txt` is written for 2.0 (2026-12-22). Its "about a quarter of the memory" holds: 68–98 MB against 372–388 MB (§10). Add per-game settings and uploads.
 - Decide about code signing before 2.0. Not part of this design; it is the user's decision and may cost money.
-- README: no more "run `trix-ui.exe`", new size (estimate 12 MB for the single exe; today the three programs are 8.7 MB), new measurements.
+- README: no more "run `trix-ui.exe`", new size (13.5 MB for the one program, 6.1 MB as a zip; the three of 1.6.1 are 8.7 MB), new measurements (§10), and the numbers of lines and crates once `trix-ui` is gone.
 - Both zips, `SHA256SUMS.txt` covering both, version info and icon in the exe.
 - The new logo everywhere the old one is: exe icon, title bar, README, and the Discord application that the profile card takes its picture from (the user uploads it there).
 

@@ -11,7 +11,7 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 
-use super::controls::{control, key_of, reachable, resting, tip};
+use super::controls::{control, key_of, reachable, read_out, resting, tip};
 use super::icons::{self, icon};
 use super::in_sight::pressable;
 use super::menu::{Menu, under_button};
@@ -162,11 +162,8 @@ pub fn list_button(
 /// Where something is. The whole of it is in the tooltip.
 pub fn path_box(id: &'static str, shown: String, whole: String, rests: bool) -> Stateful<Div> {
     let shown = SharedString::from(shown);
-    div()
-        .id(id)
+    read_out(id, shown.clone())
         .debug_selector(|| id.to_string())
-        .role(Role::Label)
-        .aria_label(shown.clone())
         .w_full()
         .h(px(HEIGHT))
         .px(px(S3))

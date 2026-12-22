@@ -248,6 +248,19 @@ impl Gallery {
         }
     }
 
+    /// The screen is left: see [`Thumbs::rest`].
+    pub fn rest(&mut self, window: &mut Window) {
+        self.thumbs.rest();
+        self.drop_old(window);
+    }
+
+    /// The graphics card has a copy of every picture, and forgets it here.
+    pub fn drop_old(&mut self, window: &mut Window) {
+        for picture in self.thumbs.take_old() {
+            let _ = window.drop_image(picture);
+        }
+    }
+
     /// The rows to draw, and whether each can be seen or only soon will be. Their
     /// pictures have to be asked for after this, and before
     /// [`Gallery::read_pictures`].

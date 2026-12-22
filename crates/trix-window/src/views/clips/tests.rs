@@ -12,7 +12,7 @@ use gpui::{
 use serde_json::json;
 
 use super::super::stage::Stage;
-use super::super::tests::{Opened, open};
+use super::super::tests::{Opened, open, what_is_told};
 use super::Clips;
 use crate::model::text::sample;
 use crate::stand_in::{FOLDER, Film, sample_library};
@@ -275,6 +275,11 @@ fn the_menu_listens_to_keys(cx: &mut TestAppContext) {
     assert!(!window.has_menu());
     assert!(window.list_has_the_keyboard());
     assert_eq!(window.told(), []);
+
+    // Up from the last one, and Space chooses as Enter does.
+    window.keys("menu end up space");
+    let shown = ("library.reveal".to_string(), json!({ "clip_id": window.id(1) }));
+    assert_eq!((window.has_menu(), window.told()), (false, vec![shown]));
 }
 
 #[gpui::test]
@@ -356,6 +361,13 @@ fn the_keys_of_select_mode(cx: &mut TestAppContext) {
     window.keys("escape");
     assert!(!window.is_selecting());
     assert!(window.ticked().is_empty());
+
+    // The arrows only go. With Shift, Space ticks all on the way from the last one.
+    window.click("select");
+    window.keys("home right space right right right");
+    assert_eq!((window.ticked(), window.marked()), (vec![1], Some(4)));
+    window.keys("shift-space");
+    assert_eq!(window.ticked(), [1, 2, 3, 4]);
 }
 
 #[gpui::test]
@@ -491,6 +503,11 @@ fn deleting_asks_first(cx: &mut TestAppContext) {
     let other = window.on(4);
     window.click_at(other, Modifiers::none());
     assert_eq!((window.is_asking(), window.marked()), (false, Some(2)));
+    // Tab goes round between the two answers, in both directions.
+    window.keys("delete tab tab enter");
+    assert!(!window.is_asking());
+    window.keys("delete shift-tab shift-tab enter");
+    assert!(!window.is_asking());
     assert_eq!(window.told(), []);
 
     window.keys("delete tab enter");
@@ -535,6 +552,22 @@ fn the_filter_shows_favourites_only(cx: &mut TestAppContext) {
     assert!(!window.is_there("play-latest"));
     window.click("favourites");
     assert!(window.is_there("play-latest"));
+}
+
+#[gpui::test]
+fn all_that_can_be_selected_is_what_the_filter_shows(cx: &mut TestAppContext) {
+    let mut window = open(cx, sample_library());
+    window.cx.simulate_accessibility_activation();
+    let is_offered = |window: &mut Opened<'_>, what: &str| {
+        what_is_told(window).iter().any(|node| node["label"] == what)
+    };
+    window.click("select");
+    assert!(is_offered(&mut window, "Select all"));
+    window.click("favourites");
+    window.click("select");
+    assert!(is_offered(&mut window, "Select all favourites"));
+    window.click("tick-all");
+    assert_eq!(window.clips(|clips| clips.library.ticked().0), 4);
 }
 
 #[gpui::test]

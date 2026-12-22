@@ -158,6 +158,10 @@ fn a_list_offers_what_there_is(cx: &mut TestAppContext) {
     assert_eq!(window.saved(), [json!({ "monitor_index": 0 })]);
     window.keys("enter escape");
     assert!(window.settings(|page| page.list.is_none()) && window.saved().is_empty());
+    window.keys("enter end space");
+    assert_eq!(window.saved(), [json!({ "monitor_index": 1 })]);
+    window.keys("enter home tab");
+    assert!(window.settings(|page| page.list.is_none()) && window.saved().is_empty());
 
     window.click("capture_method");
     window.click("Desktop Duplication");
@@ -217,6 +221,32 @@ fn the_recorder_hears_where_a_slider_was_let_go(cx: &mut TestAppContext) {
     window.let_go(slider.origin);
     assert_eq!(window.saved(), [json!({ "system_volume": 0 })]);
     assert_eq!(window.settings(|page| page.sliding), None);
+}
+
+#[gpui::test]
+fn the_keys_move_a_slider(cx: &mut TestAppContext) {
+    let mut window = open_settings(cx);
+    window.bring("system_volume");
+    window.click("system_volume");
+    assert_eq!(window.shows("system_volume"), json!(100));
+    let page = window.settings(Settings::scrolled);
+    window.saved();
+    for (keys, value) in [
+        ("right up", 102),
+        ("left down down", 99),
+        ("pageup", 109),
+        ("pagedown pagedown", 89),
+        ("home", 0),
+        ("left pagedown", 0),
+        ("end", 200),
+        ("right pageup", 200),
+    ] {
+        window.keys(keys);
+        assert_eq!(window.shows("system_volume"), json!(value), "{keys}");
+    }
+    assert_eq!(window.saved().last(), Some(&json!({ "system_volume": 200 })));
+    // None of them moved the page.
+    assert_eq!(window.settings(Settings::scrolled), page);
 }
 
 /// Whoever goes away while the button is down has let go as well.
@@ -438,7 +468,16 @@ fn tab_brings_every_control_into_sight(cx: &mut TestAppContext) {
         if let Some(key) = here
             && seen.last() != Some(&key)
         {
-            assert!(window.is_in_sight(&format!("row {key}")), "{key}");
+            if seen.first() == Some(&key) {
+                break;
+            }
+            let row = format!("row {key}");
+            assert!(window.is_in_sight(&row), "{key}");
+            // From the top of the page to its end.
+            if let Some(before) = seen.last() {
+                let before = window.place(&format!("row {before}"));
+                assert!(before.bottom() <= window.place(&row).top(), "{key}");
+            }
             seen.push(key);
         }
     }

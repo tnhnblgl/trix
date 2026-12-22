@@ -242,10 +242,7 @@ impl Shell {
             return;
         }
         match before {
-            Screen::Tab(Tab::Clips) => self.clips.update(cx, |clips, cx| {
-                clips.stop_preview(cx);
-                clips.close_page(window, cx);
-            }),
+            Screen::Tab(Tab::Clips) => self.clips.update(cx, |clips, cx| clips.left(window, cx)),
             Screen::Tab(Tab::Shots) => self.shots.update(cx, |shots, cx| shots.left(window, cx)),
             Screen::Tab(Tab::Settings) => self.settings.update(cx, |page, cx| page.left(cx)),
             Screen::Stopped | Screen::FirstRun => {}

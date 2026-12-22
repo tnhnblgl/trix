@@ -76,6 +76,8 @@ struct Showing {
     film: Option<Film>,
     /// Waits for the keys to rest.
     opening: Option<Task<()>>,
+    /// It has no film because nobody can see the window.
+    away: bool,
     trouble: Option<Trouble>,
 }
 
@@ -108,12 +110,8 @@ impl Stage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Nobody sees a minimised window, and the game behind it needs the graphics card.
-        cx.observe_window_visibility(window, |stage, visibility, _, _| {
-            if let Some(showing) = &mut stage.showing {
-                showing.playback.hide(!visibility.is_visible());
-                stage.follow();
-            }
+        cx.observe_window_visibility(window, |stage, visibility, window, cx| {
+            if visibility.is_visible() { stage.come_back(window, cx) } else { stage.go_away() }
         })
         .detach();
         let speaker = Speaker::new(world.memory.volume(), cx);
@@ -167,6 +165,7 @@ impl Stage {
             trim: Trim::new(clip.duration_ms),
             film: None,
             opening: None,
+            away: false,
             trouble: None,
         });
         self.read_picture(picture, window, cx);

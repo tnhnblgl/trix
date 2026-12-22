@@ -101,12 +101,12 @@ Step 3 of `docs/superpowers/specs/2026-12-18-trix-native-app-design.md` §12. Ex
 ## Task 8 — logo and tray icon (after the user's choice)
 
 - [x] Exe icon, title bar, README picture, `assets/`. The Discord picture is uploaded by the user on the day 2.0 ships.
-- [ ] Tray drawings as shapes drawn at the real icon size, for light and dark taskbars, changing when the theme changes.
+- [x] Tray drawings as shapes drawn at the real icon size, for light and dark taskbars, changing when the theme changes.
 
 ## Task 9 — papers
 
 - [x] README crate table, spec (decisions 1–6 where they differ), this plan's results, memory.
-- [ ] Report to the user in Turkish, with a short hand test.
+- [x] Report to the user in Turkish, with a short hand test.
 
 ## Results (2026-12-19)
 

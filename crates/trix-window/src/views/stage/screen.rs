@@ -10,10 +10,9 @@ use gpui::{
 
 use super::fullscreen::BAR;
 use super::{Showing, Stage, StageEvent, Trouble};
-use crate::model::text;
 use crate::model::trim::{Trim, clock};
 use crate::video::Spot;
-use crate::views::controls::{Button, leave_keyboard, silent_button};
+use crate::views::controls::{Button, leave_keyboard, read_out, silent_button};
 use crate::views::fitted::{self, fitted};
 use crate::views::icons::{self, icon};
 use crate::views::in_sight::pressable;
@@ -189,11 +188,11 @@ impl Stage {
             .hover(|style| style.bg(WASH_HOVER))
     }
 
-    /// "0:05.7 / 0:12"
+    /// "0:05.7 / 0:12.4"
     fn clock(&self) -> Option<impl IntoElement + use<>> {
         let playback = &self.showing.as_ref()?.playback;
         let at = clock(playback.at());
-        let all = format!("{at} / {}", text::duration(playback.length()));
+        let all = format!("{at} / {}", clock(playback.length()));
         let bright = HighlightStyle { color: Some(TEXT.into()), ..Default::default() };
         let text = StyledText::new(all).with_highlights([(0..at.len(), bright)]);
         Some(div().whitespace_nowrap().text_color(DIM).child(text))
@@ -220,14 +219,12 @@ impl Stage {
         } else {
             button.on_click(cx.listener(|stage, _, _, cx| stage.export(cx)))
         };
-        let words = div()
-            .id("selected")
-            .role(if problem.is_some() { Role::Status } else { Role::Label })
-            .aria_label(words)
-            .flex_1()
-            .min_w_0()
-            .text_color(DIM)
-            .child(text);
+        let words = if problem.is_some() {
+            div().id("selected").role(Role::Status).aria_label(words)
+        } else {
+            read_out("selected", words)
+        };
+        let words = words.flex_1().min_w_0().text_color(DIM).child(text);
         Some(
             div()
                 .flex_none()

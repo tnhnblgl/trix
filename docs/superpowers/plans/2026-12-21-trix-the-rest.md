@@ -108,5 +108,5 @@ Each file with the ported tests of its TypeScript origin.
 - [x] The window on the real recorder, without a screen or a recording (`views/with_recorder.rs`): clips, page, export, screenshots, settings, hotkey, first run.
 - [x] README test count, specs, this plan's results, memory.
 - [x] Clip sound: six alternatives, each with a sound for screenshots, on a private page. The user chose "İki nota" on 2026-12-21, for both. `trix-core/examples/make-sounds.rs` writes exactly the files they heard; it replaces `make-chime.rs` and `make-shot-sound.rs`. The tests of `trix-daemon` no longer play anything.
-- [ ] The real window, steps 5 and 6 together: `app-smoke.ps1 -Mouse` with Settings, Shots and first run, `measure-window.ps1`. Spec §10. Asked on 2026-12-21: not now, so it waits for the very end. Until then nobody has measured what the new screens cost.
+- [x] The real window, steps 5 and 6 together: `app-smoke.ps1 -Mouse` with Settings, Shots and first run, `measure-window.ps1`. Spec §10. Put off on 2026-12-21, done in step 8 on 2026-12-22.
 - [x] Report to the user in Turkish, with a short hand test.

@@ -111,6 +111,13 @@ impl Thumbs {
         }
     }
 
+    /// The screen is left. Only what was on it is kept, for whoever comes back.
+    pub fn rest(&mut self) {
+        let now = self.frame;
+        let away = self.pictures.extract_if(|_, picture| picture.drawn < now);
+        self.old.extend(away.filter_map(|(_, picture)| picture.image));
+    }
+
     /// A picture that was missing may be there by now.
     pub fn try_again(&mut self) {
         self.pictures.retain(|_, picture| picture.image.is_some());
@@ -239,6 +246,17 @@ mod tests {
         assert_eq!(thumbs.take_old().len(), 1);
         let mut there = |number| thumbs.get(path(number), Extent::new(CARD, 1.0), true).is_some();
         assert!(there(0) && !there(1) && there(2));
+    }
+
+    #[test]
+    fn of_a_screen_that_is_left_only_what_was_on_it_is_kept() {
+        let mut thumbs = Thumbs::default();
+        draw(&mut thumbs, 0..3);
+        draw(&mut thumbs, 3..5);
+        thumbs.rest();
+        assert_eq!(thumbs.take_old().len(), 3);
+        let mut there = |number| thumbs.get(path(number), Extent::new(CARD, 1.0), true).is_some();
+        assert!(there(3) && there(4) && !there(0));
     }
 
     /// A large screen shows many more clips than are kept otherwise. If one of them

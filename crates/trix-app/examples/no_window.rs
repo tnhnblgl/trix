@@ -5,7 +5,8 @@
 //! for the old window, the recorder, and what it clears away.
 //!
 //! `%TRIX_NO_WINDOW%` names a file. Whatever happens in place of a window is written there,
-//! line by line. With `--update` somebody presses Update as soon as it is open.
+//! line by line. With `--update` somebody presses Update as soon as it is open. With
+//! `--broken` it ends the way gpui does on a computer that cannot draw it.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -34,12 +35,19 @@ const OPEN: Duration = Duration::from_secs(8);
 
 fn main() -> anyhow::Result<()> {
     start::trix(|recorder, opened| {
+        if told("--broken") {
+            panic!("no Direct3D device");
+        }
         // What goes wrong is written down as well. Trix would show a message box.
         if let Err(why) = no_window(recorder, opened) {
             note(&format!("failed: {why}"));
         }
         Ok(())
     })
+}
+
+fn told(wanted: &str) -> bool {
+    std::env::args_os().any(|arg| arg == wanted)
 }
 
 fn no_window(recorder: RecorderProgram, opened: Box<dyn FnOnce() + Send>) -> Result<(), String> {
@@ -66,7 +74,7 @@ fn no_window(recorder: RecorderProgram, opened: Box<dyn FnOnce() + Send>) -> Res
         supervisor.ensure()?;
     }
 
-    if std::env::args_os().any(|arg| arg == "--update") {
+    if told("--update") {
         match update::check_for_update(&|_| ())? {
             None => note("up to date"),
             Some(release) => {

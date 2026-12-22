@@ -8,6 +8,7 @@
 //! two renames there is no `Trix.exe`.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// All there is of Trix.
 pub const PROGRAM: &str = "Trix.exe";
@@ -23,6 +24,10 @@ pub const STAGING: &str = ".trix-update";
 
 /// What the program before this one is called, until this one has been seen to work.
 pub const OLD_SUFFIX: &str = ".old";
+
+/// A file that is in use is waited for: so many tries, with this in between.
+const TRIES: u32 = 10;
+const PAUSE: Duration = Duration::from_millis(200);
 
 /// The folder Trix is installed in — where this executable lives.
 pub fn install_dir() -> Result<PathBuf, String> {
@@ -88,7 +93,24 @@ type Rename = dyn Fn(&Path, &Path) -> std::io::Result<()>;
 /// It is moved and not copied, so after a failure the payload may be gone. Whoever tries
 /// again has to unpack again.
 pub fn swap_in(install: &Path, payload: &Path) -> Result<(), String> {
-    swap_with(install, payload, &|from, to| std::fs::rename(from, to))
+    swap_with(install, payload, &rename)
+}
+
+/// Renames a program, with some patience: a virus scanner reads every new one, and Windows
+/// lets nobody rename a file that is being read. That is over after a moment.
+pub fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    for _ in 1..TRIES {
+        match std::fs::rename(from, to) {
+            Err(error) if is_in_use(&error) => std::thread::sleep(PAUSE),
+            done => return done,
+        }
+    }
+    std::fs::rename(from, to)
+}
+
+/// Access denied, not shared, or locked: Windows says any of these.
+fn is_in_use(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 
 fn swap_with(install: &Path, payload: &Path, rename: &Rename) -> Result<(), String> {
@@ -139,7 +161,7 @@ pub fn cleanup(install: &Path) {
     if live.is_file() {
         let _ = std::fs::remove_file(&old);
     } else if old.is_file() {
-        let _ = std::fs::rename(&old, &live);
+        let _ = rename(&old, &live);
     }
     let _ = std::fs::remove_dir_all(install.join(STAGING));
 }
@@ -237,6 +259,29 @@ mod tests {
         assert_eq!(contents(&install, "Trix.exe.old"), "old Trix.exe", "until it was seen to work");
         // Users unzip Trix into folders that hold their own things.
         assert_eq!(contents(&install, "my-notes.txt"), "mine");
+    }
+
+    #[test]
+    fn a_program_that_is_being_read_is_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let (install, payload) = install_and_payload("read");
+        // The way most programs read a file: others may read it too, and nothing more.
+        let mut reading = std::fs::OpenOptions::new();
+        let reading = reading.read(true).share_mode(1);
+        let held = [install.join(PROGRAM), payload.join(PROGRAM)]
+            .map(|program| reading.open(program).expect("open"));
+        std::fs::rename(install.join(PROGRAM), old_program(&install)).expect_err("it is held");
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(PAUSE + PAUSE / 2);
+            drop(held);
+        });
+        swap_in(&install, &payload).expect("swap");
+        reader.join().expect("the reader");
+        assert_eq!(contents(&install, PROGRAM), "new Trix.exe");
+        // What is not there does not come by waiting.
+        let started = std::time::Instant::now();
+        rename(&install.join("nothing"), &install.join("something")).expect_err("not there");
+        assert!(started.elapsed() < PAUSE);
     }
 
     #[test]

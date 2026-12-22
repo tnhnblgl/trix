@@ -39,6 +39,9 @@ try {
     }
     $file = Get-Item -LiteralPath $target
     $file.LastWriteTime = Get-Date
+    # Trix clears away what 1.x has left on a computer, but not if it stands where cargo
+    # builds, which it knows by this file. The Trix that is used here may still be a 1.x.
+    $null = New-Item -ItemType File -Force (Join-Path (Split-Path -Parent $target) '.cargo-lock')
     Write-Host ("{0}  {1:N1} MB" -f $file.FullName, ($file.Length / 1MB))
 }
 finally {

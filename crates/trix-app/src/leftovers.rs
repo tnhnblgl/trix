@@ -32,7 +32,8 @@ pub fn clear_away(exe: &Path) {
     if is_passing(folder, &std::env::temp_dir()) {
         return;
     }
-    // Cargo puts its programs side by side, and those of 1.x are among them.
+    // Cargo puts its programs side by side, and those of 1.x are among them. Beside a Trix
+    // that is only being tried out, `build-app.ps1` puts the same file.
     if folder.join(".cargo-lock").exists() {
         return;
     }
@@ -107,9 +108,9 @@ fn stand_in_for(exe: &Path, old: &Path) -> io::Result<bool> {
     // as well. Half a program under the name a shortcut points to would open nothing.
     fs::copy(exe, &new)?;
     // The old one may be open. Then it cannot be deleted or written over, but renamed.
-    let moved = fs::rename(old, &aside).and_then(|()| {
-        fs::rename(&new, old).inspect_err(|_| {
-            let _ = fs::rename(&aside, old);
+    let moved = update::rename(old, &aside).and_then(|()| {
+        update::rename(&new, old).inspect_err(|_| {
+            let _ = update::rename(&aside, old);
         })
     });
     if moved.is_err() {

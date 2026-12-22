@@ -157,6 +157,7 @@ impl Screenshots {
         self.shots.close();
         self.shots.keep();
         self.after(Vec::new(), window, cx);
+        self.gallery.rest(window);
     }
 
     // What the user does.

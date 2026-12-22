@@ -32,6 +32,8 @@
 .PARAMETER Window
     Opens the real window at the end of every update. Build it first:
     powershell -File scripts\build-app.ps1
+    It also goes through what somebody sees whose computer cannot draw that window: a
+    message box, which this closes again.
 
 .PARAMETER Only
     Runs only the scenarios whose name fits.
@@ -214,8 +216,9 @@ function Invoke-Cargo {
 $oldWindows = @(Write-Sources)
 Invoke-Cargo $sources 'build', '--release', '--offline', '--quiet'
 $built = Join-Path $sources 'target\release'
-if (-not $Window) { Invoke-Cargo $RepoRoot 'build', '--release', '--locked', '--quiet', '-p', 'trix-app', '--example', 'no_window' }
-$new = Join-Path $RepoRoot $(if ($Window) { 'target\app\Trix.exe' } else { 'target\release\examples\no_window.exe' })
+Invoke-Cargo $RepoRoot 'build', '--release', '--locked', '--quiet', '-p', 'trix-app', '--example', 'no_window'
+$noWindow = Join-Path $RepoRoot 'target\release\examples\no_window.exe'
+$new = if ($Window) { Join-Path $RepoRoot 'target\app\Trix.exe' } else { $noWindow }
 if (-not (Test-Path -LiteralPath $new)) { throw "not built: $new" }
 
 # --- Helpers --------------------------------------------------------------------
@@ -339,7 +342,10 @@ function Test-Updated {
     param($Trix, [string[]]$Programs)
     $names = Join-Names ($Programs + 'my notes.txt', 'README.txt')
     Check 'the new recorder runs' (Wait-ForRecorder $version) "$(Get-RecorderVersion)"
-    Check "only what is needed is left  [$names]" ([bool](Wait-For { (Get-Names $Trix) -eq $names } 20)) (Get-Names $Trix)
+    # That goes last. Nothing is looked at before: a program that is being read cannot be
+    # replaced, and Trix would have to wait for this.
+    Check 'the browser data of the old window is gone' ([bool](Wait-For { -not (Test-Path -LiteralPath $Trix.Browser) } 20))
+    Check "only what is needed is left  [$names]" ([bool](Wait-For { (Get-Names $Trix) -eq $names } 5)) (Get-Names $Trix)
     $is = foreach ($program in 'Trix.exe', 'trix-ui.exe') { $hash = Get-Hash (Join-Path $Trix.Folder $program); -not $hash -or $hash -eq $newHash }
     Check 'every program is the new one' ($is -notcontains $false) "$($is -join ', ')"
     $readme = Get-Content -Raw -LiteralPath (Join-Path $Trix.Folder 'README.txt')
@@ -347,7 +353,6 @@ function Test-Updated {
     $settings = Get-Content -Raw -LiteralPath "$($Trix.Home)\roaming\trix\config.toml"
     Check 'the settings and the clips are as they were' `
         ($settings -eq $Trix.Settings -and (Get-Content -Raw -LiteralPath "$($Trix.Home)\clips\20261201_120000.mp4") -eq 'a clip') $settings
-    Check 'the browser data of the old window is gone' ([bool](Wait-For { -not (Test-Path -LiteralPath $Trix.Browser) } 5))
 }
 
 function Test-Untouched {
@@ -474,7 +479,9 @@ try {
         $unzipped = Join-Path $trix.Home 'unzipped'
         Expand-Archive -LiteralPath "$both\Trix-$version-Windows.zip" -DestinationPath $unzipped
         Copy-Item -Path "$unzipped\Trix\*" -Destination $trix.Folder -Force
-        $null = Start-Hidden $trix 'Trix.exe'
+        # Started hidden, a program hides its first window as well.
+        if ($Window) { $null = Start-Process -FilePath "$($trix.Folder)\Trix.exe" -PassThru }
+        else { $null = Start-Hidden $trix 'Trix.exe' }
         Check 'the new window opens' (Wait-ForWindow $trix) (Get-Story $trix)
         if (-not $Window) {
             $saw = Wait-For { Get-Log $trix "^recorder $([regex]::Escape($oldVersion))$" } 10
@@ -504,6 +511,36 @@ try {
         Check 'the old window leaves' ($process.WaitForExit(60000) -and $process.ExitCode -eq 0) (Get-Story $trix)
         Check 'the new window opens' (Wait-ForWindow $trix) (Get-Story $trix)
         Test-Updated $trix 'Trix.exe'
+    }
+
+    if ($Window) {
+        Add-Type -Namespace TrixGate -Name Box -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+public static extern IntPtr FindWindowW(string className, string title);
+[DllImport("user32.dll")]
+public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint process);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+public static extern uint GetDlgItemTextW(IntPtr dialog, int id, System.Text.StringBuilder text, int size);
+[DllImport("user32.dll")]
+public static extern bool PostMessageW(IntPtr hwnd, uint message, IntPtr wparam, IntPtr lparam);
+'@
+        Invoke-Scenario 'A window that cannot open' {
+            $trix = New-Trix 'broken' @{ 'Trix.exe' = $noWindow; 'trix-ui.exe.old' = "$OldTrix\trix-ui.exe" }
+            $process = Start-Process -FilePath "$($trix.Folder)\Trix.exe" -ArgumentList '--broken' -PassThru
+            $null = $process.Handle
+            $box = Wait-For {
+                $found = [TrixGate.Box]::FindWindowW('#32770', 'Trix'); $owner = [uint32]0
+                $null = [TrixGate.Box]::GetWindowThreadProcessId($found, [ref]$owner)
+                if ($owner -eq $process.Id) { $found }
+            } 10
+            $text = New-Object System.Text.StringBuilder 2000
+            # Windows' own number for the text of a message box.
+            if ($box) { $null = [TrixGate.Box]::GetDlgItemTextW($box, 0xFFFF, $text, $text.Capacity) }
+            Check 'Trix says why, and where the version before is' ("$text" -match 'no Direct3D device' -and "$text".Contains($trix.Folder)) "$text"
+            if ($box) { $null = [TrixGate.Box]::PostMessageW($box, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
+            Check 'and ends once that is read' ($process.WaitForExit(20000))
+            Check 'nothing of the version before has been cleared away' (Test-Path -LiteralPath "$($trix.Folder)\trix-ui.exe.old")
+        }
     }
 
     Invoke-Scenario 'An update from 2.x that fails' {

@@ -237,9 +237,8 @@ impl<'a> Together<'a> {
     fn names(&mut self) -> Vec<String> {
         let nodes = what_is_told(&mut self.window);
         let names = nodes.iter().map(|node| {
-            let [role, name, value] =
-                ["role", "label", "value"].map(|part| node[part].as_str().unwrap_or_default());
-            format!("{role} {name} {value}").trim_end().to_string()
+            let parts = ["role", "label", "value"].map(|part| node[part].as_str().unwrap_or(""));
+            parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
         });
         names.collect()
     }

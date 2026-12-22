@@ -444,6 +444,13 @@ fn a_video_can_begin_anywhere_and_stand_still() {
     let at = showing.at(9);
     assert!((2500..2700).contains(&at), "{at}");
     showing.ends();
+
+    // One that was at its end when the window was minimised is to be seen there again.
+    let mut showing = parent.play(&parent.film(false), How::Page { volume: 0 });
+    showing.player.seek(4000, 1);
+    showing.player.pause();
+    showing.opens();
+    showing.ends();
 }
 
 #[test]

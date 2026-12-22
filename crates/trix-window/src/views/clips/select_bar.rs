@@ -25,7 +25,12 @@ impl Clips {
         let sum = format!("{count} selected · {}", text::size(bytes));
         let more = self.library.can_tick() && count < self.library.len();
 
-        let all = Button::new("tick-all", "Select all").quiet().small();
+        // The clips the filter hides are not meant, and the next button deletes.
+        let which = match self.library.only_favourites() {
+            true => "Select all favourites",
+            false => "Select all",
+        };
+        let all = Button::new("tick-all", which).quiet().small();
         let all = all.when(more, |button| {
             button.on_click(cx.listener(|clips, _, window, cx| {
                 clips.library.tick_all();

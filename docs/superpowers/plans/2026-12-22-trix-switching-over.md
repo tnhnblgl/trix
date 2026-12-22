@@ -99,4 +99,5 @@ Results on 2026-12-22: 63 checks, all passed, in a minute and a half. The update
 - [x] All tests, clippy, fmt, `ui-isolation.ps1`, release build, `with_recorder`.
 - [x] README, spec §9, memory, this plan's results.
 - [x] Report to the user in Turkish, with a short hand test.
-- [ ] After asking, at the very end: the rehearsal with the real window, and once through GitHub with a temporary repository (spec §9, release gate).
+- [x] The rehearsal with the real window: in step 8, 29 checks passed.
+- [ ] Before the release: once through GitHub, with a temporary repository (spec §9 and §13).

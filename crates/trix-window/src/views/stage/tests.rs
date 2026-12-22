@@ -190,22 +190,41 @@ fn the_playhead_goes_along(cx: &mut TestAppContext) {
     }
 }
 
+/// The game it made room for needs what a video takes, also one that is paused.
 #[gpui::test]
-fn a_minimised_window_pauses(cx: &mut TestAppContext) {
+fn a_minimised_window_has_no_video(cx: &mut TestAppContext) {
     let mut window = on_page(cx, 0);
     let show = |window: &mut Opened<'_>, visibility| {
         window.cx.simulate_visibility_change(visibility);
         window.cx.run_until_parked();
     };
+    let films = |window: &Opened<'_>| window.cinema.films().len();
+    window.says(Said::At { at: 5_700, seek: 0 });
     show(&mut window, WindowVisibility::Hidden);
-    assert!(!window.film().playing);
+    assert!(window.film().over);
+    assert_eq!((films(&window), window.playback().at()), (1, 5_700));
+    // It goes on where it was.
     show(&mut window, WindowVisibility::Visible);
-    assert!(window.film().playing);
+    let film = window.film();
+    assert_eq!((films(&window), film.playing, film.seeks), (2, true, vec![(5_700, 1)]));
+
     // What the user has paused stays like that.
     window.keys("space");
     show(&mut window, WindowVisibility::Hidden);
     show(&mut window, WindowVisibility::Visible);
-    assert!(!window.film().playing);
+    let film = window.film();
+    assert_eq!((films(&window), film.playing, film.seeks), (3, false, vec![(5_700, 2)]));
+
+    // One that is put on meanwhile waits as well.
+    show(&mut window, WindowVisibility::Hidden);
+    window.wait(Duration::from_secs(1));
+    window.keys("right");
+    window.wait(Duration::from_secs(1));
+    assert_eq!(films(&window), 3);
+    show(&mut window, WindowVisibility::Visible);
+    let film = window.film();
+    assert_eq!((films(&window), film.playing, film.over), (4, true, false));
+    assert!(film.file.to_string_lossy().contains(&window.id(1)), "{:?}", film.file);
 }
 
 #[gpui::test]

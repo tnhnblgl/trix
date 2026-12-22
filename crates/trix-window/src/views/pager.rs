@@ -3,7 +3,7 @@
 
 use gpui::{App, ClickEvent, Div, Role, Stateful, Window, div, prelude::*, px};
 
-use super::controls::{Button, resting, silent_button};
+use super::controls::{Button, read_out, resting, silent_button};
 use super::icons::{self, icon};
 use super::theme::*;
 
@@ -34,10 +34,7 @@ pub fn back(names: &Names, go: impl Fn(&ClickEvent, &mut Window, &mut App) + 'st
 /// "4 / 12". `place` counts from 0.
 pub fn position(names: &Names, place: usize, count: usize) -> Stateful<Div> {
     let place = place + 1;
-    div()
-        .id("position")
-        .role(Role::Label)
-        .aria_label(format!("{} {place} of {count}", names.one))
+    read_out("position", format!("{} {place} of {count}", names.one))
         .flex_none()
         .mr(px(S1))
         .text_size(px(12.5))

@@ -107,10 +107,10 @@ Spec §12 wants the uncertain parts first. A trial with the real Media Engine in
 - [x] Tests with `TestAppContext` for each line of Tasks 3–5 that a click or a key can reach.
 - [x] Pictures at 100, 125 and 150 %, at the smallest size, with the question, a wrong range, the slider, fullscreen, and a file that cannot be played.
 - [x] clippy, fmt, all tests, release build, `ui-isolation.ps1`.
-- [ ] The real window, after asking: `app-smoke.ps1` with a page section (playing, trim, export, delete through the real recorder), fullscreen with bar and pointer, wheel and click over the video; `measure-window.ps1` with the page.
+- [x] The real window (2026-12-22, step 8): `app-smoke.ps1` with a page section (playing, trim, export, delete through the real recorder), fullscreen with bar and pointer, wheel and click over the video; `measure-window.ps1` with the page.
 - [x] README test count, spec §7 and §8, this plan's results, memory.
-- [ ] Spec §10, "After step 5": what `measure-window.ps1` says.
-- [ ] Report to the user in Turkish, with a short hand test.
+- [x] What `measure-window.ps1` says: spec §10, "After step 8".
+- [x] Report to the user in Turkish, with a short hand test.
 
 ## Results (2026-12-20)
 

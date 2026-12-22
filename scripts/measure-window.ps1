@@ -14,7 +14,7 @@
     scripts\recorder-cost.ps1 measures that one.
 
     Everything runs in a scratch %APPDATA%. Do not use the computer while it
-    runs. Takes about three minutes.
+    runs. Takes about four minutes.
 
     Build first: powershell -File scripts\build-app.ps1
 
@@ -41,6 +41,11 @@ $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $AppPath) { $AppPath = Join-Path $RepoRoot 'target\app\Trix.exe' }
 if (-not (Test-Path -LiteralPath $AppPath)) { throw "not built: $AppPath`nRun: powershell -File scripts\build-app.ps1" }
+$AppPath = (Resolve-Path -LiteralPath $AppPath).ProviderPath
+# Its window would clear away what the 1.x that is installed here has in %LOCALAPPDATA%.
+if (-not (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $AppPath) '.cargo-lock'))) {
+    throw "$AppPath does not know that it is only being tried out.`nRun: powershell -File scripts\build-app.ps1"
+}
 if (Get-Process LogonUI -ErrorAction SilentlyContinue) { throw 'the screen is locked, so no window is drawn. Unlock it and run again.' }
 $running = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -in 'trix', 'trix-daemon', 'trix-ui' })
 if ($running.Count -gt 0) { throw "Trix is running (PID $($running.Id -join ', ')). Close it and run this again." }
@@ -209,6 +214,10 @@ function Start-Video {
     Start-Sleep -Seconds 2
 }
 
+# The graphics driver hands back what a video needed only after a while, and works for
+# it. What stays is known once it is done.
+function Wait-ForDriver { Start-Sleep -Seconds 15 }
+
 function Get-Middle { param([double[]]$Values) @($Values | Sort-Object)[[int][math]::Floor(($Values.Count - 1) / 2)] }
 
 $script:Rows = New-Object System.Collections.Generic.List[object]
@@ -284,11 +293,9 @@ try {
     if (-not [WindowCost]::HasVideo($window.Hwnd)) { throw 'the clip has stopped meanwhile' }
     $null = Show-Memory $window 'a clip plays'
     [WindowCost]::Press($window.Hwnd, 0x1B)
-    Start-Sleep -Seconds 5
-    # The graphics driver hands back what the clip needed only after a while.
-    $null = Show-Memory $window '5 s after playing'
-    Add-Row 'nobody touches it, after playing' (Measure-Work $window) 'M cycles/s' 4
+    Wait-ForDriver
     Add-Memory $window 'after playing'
+    Add-Row 'nobody touches it, after playing' (Measure-Work $window) 'M cycles/s' 4
 
     # There it plays once, so this has to be the newest one, which is long.
     [WindowCost]::Press($window.Hwnd, 0x24)
@@ -297,10 +304,21 @@ try {
     if (-not [WindowCost]::HasVideo($window.Hwnd)) { throw 'the page is gone' }
     $null = Show-Memory $window 'a clip plays on its page'
     [WindowCost]::Press($window.Hwnd, 0x20)
-    Start-Sleep -Seconds 3
-    Add-Row 'it is paused there' (Measure-Work $window) 'M cycles/s' 4
+    Wait-ForDriver
+    # An open video is a second Direct3D device, and NVIDIA's driver runs a thread for
+    # each, which needs 1.1 to 2.5 of these. Of Trix it is half of one.
+    Add-Row 'it is paused there' (Measure-Work $window) 'M cycles/s' 6.5
+    # How it is left behind a game more often than not.
+    $null = [WindowCost]::ShowWindow($window.Hwnd, 6)
+    Wait-ForDriver
+    Add-Memory $window 'minimised, with a clip open'
+    Add-Row 'minimised, with a clip open' (Measure-Work $window) 'M cycles/s' 4
+    $null = [WindowCost]::ShowWindow($window.Hwnd, 9)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (-not [WindowCost]::HasVideo($window.Hwnd)) { if ($clock.Elapsed.TotalSeconds -gt 5) { throw 'the clip is not back' } }
+    Write-Host ("  the clip is back {0} ms after the window" -f $clock.ElapsedMilliseconds)
     [WindowCost]::Press($window.Hwnd, 0x1B)
-    Start-Sleep -Seconds 5
+    Wait-ForDriver
     Add-Memory $window 'after the page'
 
     # The other screens, by where their tabs are at 100 %.
@@ -319,7 +337,7 @@ try {
     Open-Tab 168
     foreach ($page in 1..($Shots / 5)) { [WindowCost]::Press($window.Hwnd, 0x22); Start-Sleep -Milliseconds 100 }
     [WindowCost]::Press($window.Hwnd, 0x24)
-    Start-Sleep -Seconds 2
+    Wait-ForDriver
     Save-View 'shots'
     Add-Memory $window 'after all screenshots'
     [WindowCost]::Press($window.Hwnd, 0x0D)

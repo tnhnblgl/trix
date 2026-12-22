@@ -79,6 +79,12 @@ pub fn resting(
     rest.role(role).aria_label(label).opacity(0.5)
 }
 
+/// Words that only stand there. Windows reads those from their value: a label on them
+/// is never heard.
+pub fn read_out(id: impl Into<ElementId>, words: impl Into<SharedString>) -> Stateful<Div> {
+    div().id(id).role(Role::Label).aria_value(words)
+}
+
 /// For what is clicked again and again beside a video: the mouse does not take
 /// the keyboard to it, so the keys go on doing what they do on the page. `page`
 /// has the keyboard while nothing else does.

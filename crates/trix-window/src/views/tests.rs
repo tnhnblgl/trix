@@ -277,6 +277,30 @@ fn a_screen_reader_can_press_what_it_reads(cx: &mut TestAppContext) {
     assert!(can(list, "Expand") && can(list, "Collapse"), "{list}");
 }
 
+/// What is no control is read out all the same: see `read_out`.
+#[gpui::test]
+fn a_screen_reader_reads_the_words_between_the_controls(cx: &mut TestAppContext) {
+    let mut window = open_after(cx, sample_library(), Memory::default(), |recorder, _| {
+        recorder.recorder().shots = sample_shots();
+    });
+    window.cx.simulate_accessibility_activation();
+    let read = |window: &mut Opened<'_>| -> Vec<String> {
+        let nodes = what_is_told(window).into_iter().filter(|node| node["role"] == "Label");
+        let mut words: Vec<_> =
+            nodes.map(|node| node["value"].as_str().unwrap_or_default().to_string()).collect();
+        words.sort();
+        words
+    };
+    window.keys("right right enter");
+    let trim = "In 0:00.0 · Out 0:14.3 · 0:14.3 selected";
+    assert_eq!(read(&mut window), ["Clip 2 of 21", trim]);
+    window.click("Shots");
+    window.keys("right enter");
+    assert_eq!(read(&mut window), ["Screenshot 1 of 17"]);
+    window.click("Settings");
+    assert_eq!(read(&mut window), [FOLDER, "Trix's built-in sound"]);
+}
+
 #[gpui::test]
 fn it_can_go_through_the_first_run_as_well(cx: &mut TestAppContext) {
     let mut window = open_first(cx);

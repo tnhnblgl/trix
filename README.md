@@ -9,7 +9,7 @@
 [![Version](https://img.shields.io/badge/version-1.6.1-2b7fff)](https://github.com/tnhnblgl/trix/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)](#requirements)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-CE422B)](https://www.rust-lang.org/)
-[![Tests](https://img.shields.io/badge/tests-1%2C175%20passing-3fb950)](#verification)
+[![Tests](https://img.shields.io/badge/tests-1%2C180%20passing-3fb950)](#verification)
 [![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
 
 </div>
@@ -252,7 +252,7 @@ runtime npm dependency (`@tauri-apps/api`). The frontend bundle is 120 KB of JS 
 
 ## Verification
 
-**1,175 tests pass, none fail** — 907 across the Rust workspace, 268 in the frontend.
+**1,180 tests pass, none fail** — 912 across the Rust workspace, 268 in the frontend.
 
 ```bash
 cargo test --workspace
@@ -271,6 +271,7 @@ Beyond unit tests, `scripts/` holds the hardware-in-the-loop gates that unit tes
 | `recorder-cost.ps1` | What recording costs: memory, CPU, lost frames |
 | `ui-isolation.ps1` | No window has grown a dependency on the engine, and 2.0 has none on the old UI toolkit |
 | `update-rehearsal.ps1` | The updates, with the updater that is on users' computers: from 1.x to this build, from one 2.x to the next, and those that fail |
+| `window-gates.ps1` | The four above that open 2.0's window, one after the other, for a computer nobody uses meanwhile |
 | `daemon-smoke.ps1` | The daemon starts, arms, clips and shuts down cleanly |
 | `ship-zip.ps1` | A release zip is refusable — see below |
 

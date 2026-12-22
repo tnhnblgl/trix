@@ -25,7 +25,7 @@ use std::sync::{Mutex, PoisonError};
 
 use crate::daemon::{self, Supervisor};
 pub use check::{RELEASES_URL, Release};
-pub use swap::OLD_SUFFIX;
+pub use swap::{OLD_SUFFIX, rename};
 
 /// Keeps a console off the screen in a debug build, whose programs come with one.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;

@@ -22,7 +22,12 @@
     Asks Windows to run the recorder on the power-saving or the high-performance
     graphics card. That is a per-program setting in the registry, so the recorder
     is copied to target\recorder-cost first and the setting is made for that copy
-    and removed again afterwards.
+    and removed again afterwards. The window of Trix.exe is the same program, so it
+    runs on that card too.
+
+.PARAMETER Check
+    Holds it against the limits in section 10 of that spec, and fails above them.
+    They are for the computer Trix is made on: what 1.6.1 needed there.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\recorder-cost.ps1 `
@@ -35,6 +40,7 @@ param(
     [ValidateSet('default', 'power-saving', 'high-performance')][string]$Gpu = 'default',
     [int]$Seconds = 60,
     [string]$Label = '',
+    [switch]$Check,
     [string]$OutFile
 )
 Set-StrictMode -Version Latest
@@ -44,6 +50,7 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $DaemonPath) { $DaemonPath = Join-Path $RepoRoot 'target\release\trix-daemon.exe' }
 if (-not (Test-Path -LiteralPath $DaemonPath)) { throw "no recorder at $DaemonPath" }
 if ($UiPath -and -not (Test-Path -LiteralPath $UiPath)) { throw "no window program at $UiPath" }
+$isOneProgram = $UiPath -and (Resolve-Path -LiteralPath $UiPath).ProviderPath -eq (Resolve-Path -LiteralPath $DaemonPath).ProviderPath
 if (Get-Process LogonUI -ErrorAction SilentlyContinue) {
     throw 'the screen is locked: Windows delivers no frames to a locked session. Unlock it and run again.'
 }
@@ -125,6 +132,12 @@ if ($Gpu -ne 'default') {
     $copy = Join-Path $copyDir (Split-Path -Leaf $DaemonPath)
     Copy-Item -LiteralPath $DaemonPath -Destination $copy -Force
     $DaemonPath = $copy
+    if ($isOneProgram) {
+        # A window sends a recorder from another folder away.
+        $UiPath = $copy
+        # And this one is only being tried out: see build-app.ps1.
+        $null = New-Item -ItemType File -Force (Join-Path $copyDir '.cargo-lock')
+    }
     if (-not (Test-Path $prefKey)) { New-Item -Path $prefKey -Force | Out-Null }
     if ($null -ne (Get-ItemProperty -Path $prefKey -Name $copy -ErrorAction SilentlyContinue)) {
         throw "a graphics preference for $copy already exists; remove it first"
@@ -347,3 +360,25 @@ if ($OutFile) {
     $script:Results | ForEach-Object { $_ | ConvertTo-Json -Compress } | Out-File -FilePath $OutFile -Append -Encoding utf8
     Write-Host "written to $OutFile"
 }
+if (-not $Check) { exit 0 }
+
+# 1.6.1 on 2026-12-18, in megabytes. It lost no frame, but one in some thousands can
+# go to whatever else the computer is doing. On Intel it has needed up to 177.3 since,
+# so what is over the limit is no more than a reason to measure both again.
+$old = @{ NVIDIA = 88.8; Intel = 174.7 }
+$failed = 0
+foreach ($row in $script:Results | Where-Object { $_.encoder }) {
+    $maker = $old.Keys | Where-Object { $row.encoder -match $_ }
+    if (-not $maker) { throw "there is no limit for $($row.encoder)" }
+    $lines = @(, @("$($row.frames) frames, $($row.dropped) lost", ($row.dropped -le [math]::Ceiling($row.frames / 1000))))
+    if ($row.phase -match 'closed') {
+        $lines += , @("$($row.working_mb) MB, 1.6.1 needed $($old[$maker]) MB", ($row.working_mb -le $old[$maker] + 2))
+    }
+    foreach ($line in $lines) {
+        $text, $works = $line
+        if (-not $works) { $failed++ }
+        Write-Host "  [$(if ($works) { 'PASS' } else { 'FAIL' })] $maker, $($row.phase): $text" -ForegroundColor $(if ($works) { 'Green' } else { 'Red' })
+    }
+}
+if ($failed -gt 0) { Write-Host 'RECORDER COST: OVER THE LIMIT' -ForegroundColor Red; exit 1 }
+Write-Host 'RECORDER COST: WITHIN THE LIMITS' -ForegroundColor Green

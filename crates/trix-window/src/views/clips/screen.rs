@@ -15,9 +15,7 @@ use crate::model::text;
 
 impl Render for Clips {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        for picture in self.gallery.thumbs.take_old() {
-            let _ = window.drop_image(picture);
-        }
+        self.gallery.drop_old(window);
         let screen = div()
             .id("screen")
             .role(Role::TabPanel)

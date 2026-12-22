@@ -36,6 +36,10 @@ impl Stage {
     pub(super) fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(showing) = &mut self.showing else { return };
         showing.opening = None;
+        if showing.playback.is_hidden() {
+            showing.away = true;
+            return;
+        }
         let volume = self.speaker.volume.heard();
         let playing = (self.world.videos)(&showing.file, How::Page { volume }, window);
         let (video, mut said) = match playing {
@@ -55,7 +59,7 @@ impl Stage {
         let told = Told { runs: true, seeks: 0, volume };
         showing.film = Some(Film { number, video, told, listening, free });
         // Not sooner: whoever holds an arrow key down passes many clips.
-        if showing.trim.is_some() {
+        if showing.trim.as_ref().is_some_and(|trim| !trim.knows_keyframes()) {
             cx.emit(StageEvent::FindKeyframes);
         }
         self.follow();
@@ -116,11 +120,31 @@ impl Stage {
         cx.notify();
     }
 
+    /// Nobody sees a minimised window. Its video would go on using forty megabytes, a
+    /// thread or two and part of the graphics card, all of which the game needs that it
+    /// made room for. So it is not only paused.
+    pub(super) fn go_away(&mut self) {
+        let Some(showing) = &mut self.showing else { return };
+        showing.playback.hide(true);
+        let was_to_come = showing.opening.take().is_some();
+        showing.away |= showing.film.take().is_some() || was_to_come;
+    }
+
+    /// The window is back, and the video goes on where it was.
+    pub(super) fn come_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(showing) = &mut self.showing else { return };
+        showing.playback.hide(false);
+        if std::mem::take(&mut showing.away) {
+            self.take_up(window, cx);
+        }
+    }
+
     /// Stops the video, because its file is to be deleted. Windows would refuse to
     /// as long as somebody holds it, and that is over when this is.
     pub fn let_go(&mut self, cx: &mut Context<Self>) -> Task<()> {
         let Some(showing) = &mut self.showing else { return Task::ready(()) };
         showing.opening = None;
+        showing.away = false;
         let Some(Film { video, listening, free, .. }) = showing.film.take() else {
             return Task::ready(());
         };
@@ -133,7 +157,8 @@ impl Stage {
         })
     }
 
-    /// The clip has not been deleted after all. It goes on where it was.
+    /// It goes on where it was: the clip has not been deleted after all, or it can be
+    /// seen again.
     pub fn take_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(showing) = &mut self.showing else { return };
         if showing.film.is_none() && showing.opening.is_none() && showing.trouble.is_none() {

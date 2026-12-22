@@ -87,6 +87,10 @@ impl Playback {
         self.hidden = hidden;
     }
 
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
     // What the player says.
 
     /// The length of the file itself. What the library says goes first, because

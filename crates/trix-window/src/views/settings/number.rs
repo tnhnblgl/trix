@@ -1,7 +1,9 @@
 //! A number between two buttons. A click on it, or a digit, and it can be typed.
 
+use accesskit::ActionData;
 use gpui::{
-    Context, Div, FontWeight, KeyDownEvent, Role, SharedString, Window, div, prelude::*, px,
+    AccessibleAction, App, Context, Div, FontWeight, KeyDownEvent, Role, SharedString, Window, div,
+    prelude::*, px,
 };
 
 use super::super::choices::HEIGHT;
@@ -142,6 +144,17 @@ impl Settings {
         let listen = cx.listener(move |settings: &mut Self, event, window, cx| {
             settings.key_on_number(row, range, event, window, cx);
         });
+        // For a screen reader, which can set it without typing.
+        let settings = cx.weak_entity();
+        let set_to = move |to: Option<&ActionData>, _: &mut Window, cx: &mut App| {
+            let to = match to {
+                Some(ActionData::NumericValue(to)) => range.typed(&to.round().to_string()),
+                Some(ActionData::Value(to)) => range.typed(to),
+                _ => None,
+            };
+            let Some(to) = to else { return };
+            let _ = settings.update(cx, |settings, cx| settings.change(row, |_| to, cx));
+        };
         let middle = match typing {
             Some(typing) => {
                 let field = div()
@@ -164,6 +177,7 @@ impl Settings {
                         .track_focus(focus)
                         .cursor_text()
                         .on_key_down(listen)
+                        .on_a11y_action(AccessibleAction::SetValue, set_to)
                         .on_click(cx.listener(move |settings, _, window, cx| {
                             settings.start_typing(row, range, None, window, cx);
                         }))
