@@ -91,7 +91,7 @@ pub enum Command {
     },
     /// Puts an already-saved screenshot back on the clipboard.
     ///
-    /// The daemon's job rather than the app's: `trix-ui.exe` is not resident, so a
+    /// The daemon's job rather than the app's: the window is not resident, so a
     /// copy implemented in the app would be unavailable in exactly the situation
     /// the Screenshots tab is open to serve.
     ShotsCopy {

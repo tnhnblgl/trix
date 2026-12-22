@@ -47,9 +47,8 @@ pub const RELEASES_URL: &str = concat!("https://github.com/", repo!(), "/release
 ///
 /// [`super::install`] takes its [`Release`] from the window, so the struct it
 /// acts on is whatever the window handed over, not necessarily what
-/// [`newer_release`] built. In the Tauri window that is a command argument out
-/// of a webview, and without this, anything with webview execution could
-/// name a `zip_url` and a matching `sums_url` in its own GitHub releases: the
+/// [`newer_release`] built. Without this, whoever got hold of that struct could
+/// name a `zip_url` and a matching `sums_url` in their own GitHub releases: the
 /// host allowlist passes, `verify::check` passes because the checksums file is
 /// theirs too, and `verify_payload_version` then *runs* the `Trix.exe` inside.
 /// The trust anchor for this feature is this account's releases, and this is
@@ -120,13 +119,8 @@ fn is_newer(candidate: &str, current: &str) -> Result<bool, String> {
 }
 
 /// A release that is newer than what is running, and complete enough to install.
-///
-/// `Deserialize` as well as `Serialize`, because in the Tauri window this makes
-/// a whole round trip through the webview: `update_check` hands one out, the
-/// banner holds it while the user decides, and `update_install` takes the same
-/// object back as a command argument — which Tauri can only deliver by
-/// deserialising it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// The window keeps it while the user decides, and hands it back to install it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
     pub version: String,
     pub notes_url: String,
@@ -378,8 +372,7 @@ mod tests {
         assert!(newer_release(&full_release("nightly"), "0.4.0").is_err());
     }
 
-    /// A release carrying whatever pair of URLs a test wants to have installed,
-    /// which is exactly what a webview can do.
+    /// A release carrying whatever pair of URLs a test wants to have installed.
     fn release_with(zip_url: &str, sums_url: &str) -> Release {
         Release {
             version: "0.5.0".to_string(),

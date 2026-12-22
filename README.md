@@ -9,7 +9,7 @@
 [![Version](https://img.shields.io/badge/version-1.6.1-2b7fff)](https://github.com/tnhnblgl/trix/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)](#requirements)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-CE422B)](https://www.rust-lang.org/)
-[![Tests](https://img.shields.io/badge/tests-1%2C267%20passing-3fb950)](#verification)
+[![Tests](https://img.shields.io/badge/tests-984%20passing-3fb950)](#verification)
 [![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
 
 </div>
@@ -32,8 +32,8 @@ traffic for a 1080p60 BGRA stream — and wraps the whole thing in a desktop app
 frames the recorder just saved.
 
 On a low-end PC that is the difference between playable and not. Trix is the recorder for that
-machine: the pipeline never leaves the GPU, the app is a thin native shell over the OS webview,
-and the background recorder blocks in the kernel at 0% CPU until Windows hands it a frame.
+machine: the pipeline never leaves the GPU, the window is native code without a browser in it, and
+the background recorder blocks in the kernel at 0% CPU until Windows hands it a frame.
 
 ## Measured performance
 
@@ -176,7 +176,8 @@ invisible but a stalled capture thread back-pressures the compositor and stutter
 - **GPU priority** defaults to below-normal, so contention costs a capture frame, not your fps.
 - **Two ways to hear a hotkey** — the system hotkey table, or a low-level keyboard hook for the
   keys a game or an overlay takes first. Trix says which combinations actually bound.
-- **Tray daemon** with a Tauri desktop app over a documented control socket.
+- **One program**: `Trix.exe` is the window, and in the background the recorder with its tray
+  icon. The two talk over a documented control socket.
 - **Discord presence**, over Discord's local named pipe — no network, no clip data.
 - **In-app updates**, verified against a published `SHA256SUMS.txt`.
 
@@ -192,7 +193,7 @@ AMD RX 6650 XT and RX 550 under Windows 10 19045.
 ## Install
 
 Download the latest zip from [Releases](https://github.com/tnhnblgl/trix/releases), unzip it into
-one folder, and run `trix-ui.exe`. It starts the background recorder for you.
+one folder, and run `Trix.exe`. It starts the background recorder for you.
 
 Windows SmartScreen will warn you the first time, because these binaries are not code-signed:
 **More info → Run anyway**.
@@ -211,24 +212,17 @@ Windows SmartScreen will warn you the first time, because these binaries are not
 ## Build from source
 
 ```bash
-npm --prefix crates/trix-ui/web install
-npm --prefix crates/trix-ui/web run build
-cargo build --release --workspace
-cargo build --release -p trix-ui --features tauri/custom-protocol
+powershell -ExecutionPolicy Bypass -File scripts/build-app.ps1
+cargo build --release -p trix-cli
 ```
 
-> **The fourth line is not redundant.** Tauri decides dev-versus-production from a cargo *feature*,
-> not a build profile: `tauri`'s build script computes `dev = !custom_protocol`. Without
-> `--features tauri/custom-protocol`, a plain `--release` build still produces a **dev-mode**
-> binary that loads `devUrl` and shows `ERR_CONNECTION_REFUSED` with no Vite server running. The
-> `cargo tauri` CLI reaches the same feature by injecting a `[features]` block into
-> `crates/trix-ui/Cargo.toml`; passing it to cargo directly touches no file.
+The first line makes `target/app/Trix.exe`, which is all of Trix. The second makes
+`target/release/trix-cli.exe`, the command line, which is not part of a release. Both need
+[rustup](https://rustup.rs), which fetches the Rust version named in `rust-toolchain.toml`, and the
+C++ build tools of Visual Studio.
 
-The app of 2.0 is being built beside this one. `powershell -File scripts/build-app.ps1` makes
-`target/app/Trix.exe`.
-
-Release binaries land in `target/release/`. The release profile is hardened: `lto = "fat"`,
-`codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`.
+The release profile is hardened: `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`,
+`strip = "symbols"`.
 
 ## Repository layout
 
@@ -237,30 +231,27 @@ Release binaries land in `target/release/`. The release profile is hardened: `lt
 | [`trix-core`](crates/trix-core) | — | The engine: capture, encode, replay ring, mux. No CLI, no argument parsing. |
 | [`trix-proto`](crates/trix-proto) | — | Wire types only — `Request`/`Response`/`Event`, `ClipMeta`. serde only, no `windows-rs`, no `unsafe`. |
 | [`trix-pipe`](crates/trix-pipe) | — | The named pipe under the protocol, for both ends: waiting for one side never holds up the other, and costs nothing. |
-| [`trix-daemon`](crates/trix-daemon) | `trix-daemon.exe` | Control socket, arm/disarm/clip, clip library, config, hotkeys, tray. |
-| [`trix-client`](crates/trix-client) | — | Everything a window needs besides being one: finding, starting and talking to the daemon, and updating Trix. |
-| [`trix-ui`](crates/trix-ui) | `trix-ui.exe` | Tauri v2 + Svelte 5 desktop app, on top of `trix-client`. |
-| [`trix-window`](crates/trix-window) | — | The window of 2.0, drawn with [gpui](https://crates.io/crates/gpui). Replaces `trix-ui` once it can do everything that one can. |
-| [`trix-app`](crates/trix-app) | `Trix.exe` | 2.0 as one program: `trix-window`, and behind `--background` the recorder of `trix-daemon`. |
+| [`trix-daemon`](crates/trix-daemon) | `trix-daemon.exe` | The recorder: control socket, arm/disarm/clip, clip library, config, hotkeys, tray. A program of its own only for the gates below. |
+| [`trix-client`](crates/trix-client) | — | Everything a window needs besides being one: finding, starting and talking to the recorder, and updating Trix. |
+| [`trix-window`](crates/trix-window) | — | The window, drawn with [gpui](https://crates.io/crates/gpui), on top of `trix-client`. |
+| [`trix-app`](crates/trix-app) | `Trix.exe` | Both as one program: `trix-window`, and behind `--background` the recorder of `trix-daemon`. |
 | [`trix-cli`](crates/trix-cli) | `trix-cli.exe` | Command-line interface and the engine's verification harness. |
 
-`trix-ui`, `trix-window` and `trix-client` **deliberately do not depend on `trix-core`.** Every
-capability they have arrives over the control socket, which is the only thing that keeps that
-socket good enough for a third-party UI to use. `scripts/ui-isolation.ps1` enforces it. For the
+`trix-window` and `trix-client` **deliberately do not depend on `trix-core`.** Every capability
+they have arrives over the control socket, which is the only thing that keeps that socket good
+enough for a third-party UI to use. `scripts/ui-isolation.ps1` enforces it. For the
 same reason `trix-cli` depends on the engine *directly* rather than through the daemon — it is the
 ground-truth harness, and putting it behind the daemon would put the thing under test behind the
 thing under test.
 
-Roughly 25,600 lines of Rust and 7,400 of TypeScript/Svelte, against 307 crates and exactly one
-runtime npm dependency (`@tauri-apps/api`). The frontend bundle is 120 KB of JS and 23 KB of CSS.
+Roughly 64,000 lines of Rust, tests included, against 256 crates from crates.io in the program.
 
 ## Verification
 
-**1,267 tests pass, none fail** — 999 across the Rust workspace, 268 in the frontend.
+**984 tests pass, none fail.**
 
 ```bash
 cargo test --workspace
-npm --prefix crates/trix-ui/web test
 ```
 
 Beyond unit tests, `scripts/` holds the hardware-in-the-loop gates that unit tests cannot cover:
@@ -270,12 +261,12 @@ Beyond unit tests, `scripts/` holds the hardware-in-the-loop gates that unit tes
 | `arm-cycle-leak.ps1` | Repeated arm/disarm cycles do not leak memory or handles |
 | `protocol-smoke.ps1` | The control socket honours its documented contract |
 | `recorder-states-smoke.ps1` | The recorder says when it is not recording and why, and goes back to it by itself |
-| `app-smoke.ps1` | The 2.0 app with its real window: first run, pill, keyboard, second start, crashes, quitting, everything that can be done with clips, on the page of one and with screenshots, settings and how a recording takes them up, a game with settings of its own, another recorder in the way |
-| `measure-window.ps1` | What the 2.0 window costs while it is open, against the limits in its spec |
+| `app-smoke.ps1` | The app with its real window: first run, pill, keyboard, second start, crashes, quitting, everything that can be done with clips, on the page of one and with screenshots, settings and how a recording takes them up, a game with settings of its own, another recorder in the way |
+| `measure-window.ps1` | What the window costs while it is open, against the limits in its spec |
 | `recorder-cost.ps1` | What recording costs: memory, CPU, lost frames |
-| `ui-isolation.ps1` | No window has grown a dependency on the engine, and 2.0 has none on the old UI toolkit |
+| `ui-isolation.ps1` | The window has not grown a dependency on the engine or on the recorder |
 | `update-rehearsal.ps1` | The updates, with the updater that is on users' computers: from 1.x to this build, from one 2.x to the next, and those that fail |
-| `window-gates.ps1` | The four above that open 2.0's window, one after the other, for a computer nobody uses meanwhile |
+| `window-gates.ps1` | The four above that open the window, one after the other, for a computer nobody uses meanwhile |
 | `daemon-smoke.ps1` | The daemon starts, arms, clips and shuts down cleanly |
 | `ship-zip.ps1` | A release zip is refusable — see below |
 

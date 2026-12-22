@@ -93,10 +93,8 @@ pub fn install_in_progress() -> bool {
     INSTALLING.load(Ordering::SeqCst)
 }
 
-/// What a window shows about an update. Serialised for the Tauri one, whose
-/// frontend switches on `state`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(tag = "state", rename_all = "kebab-case")]
+/// What a window shows about an update.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateState {
     Checking,
     UpToDate,
@@ -169,13 +167,6 @@ pub fn clean_up_after(folder: &Path) {
     let _cleaning = CLEANING.lock().unwrap_or_else(PoisonError::into_inner);
     if !install_in_progress() {
         swap::cleanup(folder);
-    }
-}
-
-/// The same beside this program.
-pub fn clean_up_after_update() {
-    if let Ok(dir) = swap::install_dir() {
-        swap::cleanup(&dir);
     }
 }
 
@@ -413,8 +404,6 @@ fn verify_payload_version(payload: &Path, expected: &str) -> Result<(), String> 
 mod tests {
     use std::sync::MutexGuard;
 
-    use serde_json::Value;
-
     use super::*;
 
     /// [`INSTALLING`] is one flag for the whole process, and tests share a
@@ -473,68 +462,6 @@ mod tests {
     #[ignore = "opens a real browser window"]
     fn the_releases_page_really_opens_a_browser() {
         open_releases_page(RELEASES_URL).expect("Windows should open the releases page");
-    }
-
-    /// The Tauri window's frontend switches on `state`, so these strings are a
-    /// contract with the webview, not debug output. Renaming one silently stops
-    /// a banner rendering.
-    #[test]
-    fn every_state_serialises_under_the_name_the_frontend_matches() {
-        let cases = [
-            (UpdateState::Checking, "checking"),
-            (UpdateState::UpToDate, "up-to-date"),
-            (UpdateState::Available { release: a_release() }, "available"),
-            (UpdateState::Downloading { received: 1, total: 2 }, "downloading"),
-            (UpdateState::Verifying, "verifying"),
-            (UpdateState::Installing, "installing"),
-            (UpdateState::Restarting, "restarting"),
-            (UpdateState::Failed { message: "x".into() }, "failed"),
-        ];
-        for (state, name) in cases {
-            let json = serde_json::to_value(&state).expect("serialises");
-            assert_eq!(json.get("state").and_then(|v| v.as_str()), Some(name));
-        }
-    }
-
-    #[test]
-    fn downloading_carries_both_numbers_the_progress_bar_needs() {
-        let json = serde_json::to_value(UpdateState::Downloading { received: 40, total: 100 })
-            .expect("serialises");
-        assert_eq!(json.get("received").and_then(|v| v.as_u64()), Some(40));
-        assert_eq!(json.get("total").and_then(|v| v.as_u64()), Some(100));
-    }
-
-    /// `trix-ui` hands its frontend a `Release` and takes one straight back, so
-    /// the struct has to survive a round trip through JavaScript. Serialising it
-    /// is not enough on its own -- without the matching `Deserialize`, its
-    /// `update_install` command does not compile at all, and with only one side
-    /// of the pair kept in step a renamed field would land as an "invalid args"
-    /// string from Tauri rather than as anything the banner could explain.
-    #[test]
-    fn a_release_survives_the_round_trip_through_the_webview() {
-        let release = a_release();
-        let json = serde_json::to_string(&release).expect("serialises");
-        let back: Release = serde_json::from_str(&json).expect("deserialises");
-        assert_eq!(back, release, "what the webview hands back must be what it was given");
-
-        // Spelled out as literals rather than derived from the struct, which
-        // is the only way a test can notice a renamed field: a round trip
-        // through this crate's own `Serialize`/`Deserialize` agrees with
-        // itself whatever the names are, while the banner is written against
-        // these five strings and would quietly stop finding one.
-        let value: Value = serde_json::from_str(&json).expect("is JSON");
-        let mut keys: Vec<&str> = value
-            .as_object()
-            .expect("a Release is a JSON object")
-            .keys()
-            .map(String::as_str)
-            .collect();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            ["notes_url", "size", "sums_url", "version", "zip_url"],
-            "these are the field names the webview reads; renaming one is a frontend change too"
-        );
     }
 
     /// Two installs cannot run at once, and a finished one gives the flag back
@@ -657,11 +584,11 @@ mod tests {
         let refused = supervisor.launch().expect_err("not during an install");
         assert!(refused.contains("installing an update"), "{refused}");
 
-        // There is no trix-daemon.exe beside a test binary, so this fails too,
-        // but for a reason that has nothing to do with updates.
+        // This one has no program to start, so it fails too, but only once it
+        // tries: the update is no longer in the way.
         drop(installing);
-        let missing = supervisor.launch().expect_err("nothing to start here");
-        assert!(missing.contains("trix-daemon.exe is not beside the app"), "{missing}");
+        let failed = supervisor.launch().expect_err("nothing to start here");
+        assert!(failed.contains("could not start the Trix recorder"), "{failed}");
     }
 
     /// The updater of every 1.x says this. No program that is out there can learn

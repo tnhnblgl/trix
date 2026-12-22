@@ -1,8 +1,7 @@
-# Spec 3.2: no window may depend on trix-core, directly or transitively: neither
-# trix-ui, nor trix-window, which replaces it in 2.0, nor the trix-client under
-# both. trix-window may not depend on trix-daemon either. The two end up in one
-# program, so nothing but this keeps them apart. And what 2.0 is built on may not
-# depend on Tauri, or it would carry a second UI toolkit along.
+# Spec 3.2: the window may not depend on trix-core, directly or transitively:
+# neither trix-window nor the trix-client under it. trix-window may not depend on
+# trix-daemon either. The two end up in one program, so nothing but this keeps
+# them apart.
 #
 # This is the only automated thing standing between the published control
 # protocol and a first-party UI that quietly grows privileged access. Once the
@@ -17,12 +16,9 @@ $ErrorActionPreference = 'Stop'
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
     $rules = @(
-        @{ Crate = 'trix-ui'; Forbidden = 'trix-core' }
         @{ Crate = 'trix-client'; Forbidden = 'trix-core' }
-        @{ Crate = 'trix-client'; Forbidden = 'tauri' }
         @{ Crate = 'trix-window'; Forbidden = 'trix-core' }
         @{ Crate = 'trix-window'; Forbidden = 'trix-daemon' }
-        @{ Crate = 'trix-window'; Forbidden = 'tauri' }
     )
     $broken = $false
     foreach ($rule in $rules) {
@@ -39,7 +35,7 @@ try {
             exit 1
         }
 
-        # The whole package name, so that `tauri` is not found in `tauri-utils`.
+        # The whole package name, so that `trix-core` is not found in a longer one.
         $offenders = @($tree | Where-Object { $_ -match "^$([regex]::Escape($rule.Forbidden)) v" } | Select-Object -Unique)
         if ($offenders.Count -gt 0) {
             Write-Host "FAIL: $($rule.Crate) depends on $($rule.Forbidden) (spec 3.2)"

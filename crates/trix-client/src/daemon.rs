@@ -7,7 +7,7 @@
 //! "not running" with a button — and never a stack trace.
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Child;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -99,23 +99,6 @@ pub(crate) fn after_connection(delay: Duration, lasted: Duration) -> (Duration, 
     } else {
         (delay, next_retry(delay))
     }
-}
-
-/// Where `trix-daemon.exe` lives, given this executable's path.
-///
-/// Beside us, always: spec §8 ships all three binaries in one directory, and
-/// cargo puts them in one profile directory too, so the installed and the
-/// development layouts need the same single rule.
-pub(crate) fn daemon_path_beside(ui_exe: &Path) -> Option<PathBuf> {
-    // `Path::parent` returns `Some("")` for a single-component relative path
-    // like `trix-ui.exe`, not `None` — an empty parent is exactly the "no
-    // parent, no guess" case the bare-filename test below requires, so it is
-    // treated the same as no parent at all.
-    let parent = ui_exe.parent()?;
-    if parent.as_os_str().is_empty() {
-        return None;
-    }
-    Some(parent.join("trix-daemon.exe"))
 }
 
 /// Whether anything owns the control pipe, which is the same as whether a
@@ -225,19 +208,6 @@ pub struct RecorderProgram {
 }
 
 impl RecorderProgram {
-    /// `trix-daemon.exe` in the folder of the program this runs in, which is
-    /// where every 1.x has it.
-    fn beside_this_one() -> Result<Self, String> {
-        let exe =
-            std::env::current_exe().map_err(|e| format!("could not locate trix-ui.exe: {e}"))?;
-        let program =
-            daemon_path_beside(&exe).ok_or("could not work out where trix-daemon.exe is")?;
-        if !program.exists() {
-            return Err(format!("trix-daemon.exe is not beside the app at {}", program.display()));
-        }
-        Ok(Self { program, args: Vec::new() })
-    }
-
     fn start(&self) -> Result<Child, String> {
         // CREATE_NO_WINDOW: the recorder is a console-subsystem binary in a
         // debug build, so spawning it from a windowed app flashes a console on
@@ -303,47 +273,30 @@ pub enum Notice {
 /// Owns the current connection and the thread that keeps trying to make one.
 pub struct Supervisor {
     current: Mutex<Option<Arc<Connection>>>,
-    /// `None` is `trix-daemon.exe` beside this program, wherever that is at the
-    /// moment somebody asks for it.
-    recorder: Option<RecorderProgram>,
+    recorder: RecorderProgram,
     /// Cuts the wait between two attempts short.
     hurry: Sender<()>,
 }
 
 impl Supervisor {
     /// One that looks for nothing yet, and what makes it hurry once it does.
-    fn new(recorder: Option<RecorderProgram>) -> (Self, Receiver<()>) {
+    fn new(recorder: RecorderProgram) -> (Self, Receiver<()>) {
         let (hurry, hurried) = channel();
         (Self { current: Mutex::new(None), recorder, hurry }, hurried)
     }
 
     #[cfg(test)]
     pub(crate) fn unconnected() -> Self {
-        Self::new(None).0
+        Self::new(RecorderProgram { program: PathBuf::new(), args: Vec::new() }).0
     }
 
-    /// Starts looking for the recorder, and keeps looking for as long as the
-    /// process lives.
+    /// Starts looking for a recorder, and keeps looking for as long as the
+    /// process lives. `recorder` is what to start if there is none.
     ///
     /// `notify` is only ever called from one thread, so what it is told comes in
     /// order and never twice at the same time. The next notice waits until it
     /// returns.
-    pub fn start(notify: impl Fn(Notice) + Send + 'static) -> Arc<Self> {
-        Self::spawn(None, notify)
-    }
-
-    /// The same, for a window whose recorder is `recorder`.
-    pub fn start_with(
-        recorder: RecorderProgram,
-        notify: impl Fn(Notice) + Send + 'static,
-    ) -> Arc<Self> {
-        Self::spawn(Some(recorder), notify)
-    }
-
-    fn spawn(
-        recorder: Option<RecorderProgram>,
-        notify: impl Fn(Notice) + Send + 'static,
-    ) -> Arc<Self> {
+    pub fn start(recorder: RecorderProgram, notify: impl Fn(Notice) + Send + 'static) -> Arc<Self> {
         let (supervisor, hurried) = Self::new(recorder);
         let supervisor = Arc::new(supervisor);
         let worker = Arc::clone(&supervisor);
@@ -463,13 +416,13 @@ impl Supervisor {
     /// start: this process is about to exit.
     pub fn launch(&self) -> Result<(), String> {
         refuse_during_an_install()?;
-        self.recorder()?.start().map(drop)
+        self.recorder.start().map(drop)
     }
 
     /// Starts it although an update is being installed. For the updater alone, which
     /// has just put a new recorder in place, or the old one back.
     pub(crate) fn start_during_an_install(&self) -> Result<(), String> {
-        self.recorder()?.start().map(drop)
+        self.recorder.start().map(drop)
     }
 
     /// Makes sure that a recorder is running and can be talked to, and starts
@@ -479,14 +432,10 @@ impl Supervisor {
     pub fn ensure(&self) -> Result<(), String> {
         refuse_during_an_install()?;
         if wait_until_gone(NAME_LINGERS, START_POLL, &|| !pipe_exists()) {
-            until_it_answers(&mut self.recorder()?.start()?, START_WAIT, &pipe_exists)?;
+            until_it_answers(&mut self.recorder.start()?, START_WAIT, &pipe_exists)?;
         }
         let _ = self.hurry.send(());
         Ok(())
-    }
-
-    fn recorder(&self) -> Result<RecorderProgram, String> {
-        self.recorder.clone().map_or_else(RecorderProgram::beside_this_one, Ok)
     }
 
     /// Asks the daemon to exit and returns only once it actually has.
@@ -635,25 +584,6 @@ mod tests {
         session.say(format!(r#"{{"id":{id},"ok":false,"error":"busy"}}"#));
         assert_eq!(session.next(), ("connected null".to_string(), true));
         assert_eq!(session.recorder_exits(), [("disconnected".to_string(), false)]);
-    }
-
-    #[test]
-    fn the_daemon_is_looked_for_beside_this_exe() {
-        let ui = Path::new(r"C:\Program Files\Trix\trix-ui.exe");
-        assert_eq!(
-            daemon_path_beside(ui),
-            Some(PathBuf::from(r"C:\Program Files\Trix\trix-daemon.exe")),
-            "installed layout: spec §8 puts all three binaries in one directory"
-        );
-
-        let dev = Path::new(r"C:\src\trix\target\debug\trix-ui.exe");
-        assert_eq!(
-            daemon_path_beside(dev),
-            Some(PathBuf::from(r"C:\src\trix\target\debug\trix-daemon.exe")),
-            "cargo puts both binaries in the same profile directory, so dev needs no special case"
-        );
-
-        assert_eq!(daemon_path_beside(Path::new("trix-ui.exe")), None, "no parent, no guess");
     }
 
     /// Backoff exists so a daemon the user never intends to start does not

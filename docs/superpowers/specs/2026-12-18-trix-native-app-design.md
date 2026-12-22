@@ -1,6 +1,6 @@
 # Trix 2.0: one native app — design
 
-**Status: approved by the user, 2026-12-18.** Not committed. Each step in §12 gets its own implementation plan.
+**Status: approved by the user, 2026-12-18. The steps in §12 and the per-game settings (§14) are built; uploads (§15) and the release (§13) are left.** Each step has its own implementation plan in `docs/superpowers/plans/`.
 
 Mockups (private canvas): https://claude.ai/artifact/XSv5S25YW4qPGKhVHQTrjS — boards `Main`, `ClipPage` and `Settings` are direction A, "Studio", which the user chose. `Telemetry` and `System` were not chosen.
 
@@ -128,19 +128,19 @@ Single Cargo workspace on Rust 1.100.1, pinned with a root `rust-toolchain.toml`
 - `trix-proto` — additive changes only (§4).
 - **`trix-pipe` (new library)** — the pipe itself, for both ends: overlapped reads and writes. Both ends used to look every 25 ms whether something had arrived, because a plain pipe handle allows only one operation at a time. That cost 7.9 M cycles/s in the window and 7.1 M in the recorder for each open window, minimised or not (§10).
 - `trix-core`, `trix-daemon` — the recorder. `trix-daemon/src/main.rs` (319 lines: logging, Ctrl+C, shutdown watcher, auto-arm, start order) moves into the library as `run()`. Today's `trix-daemon.exe` and the recorder role both call it.
-- **`trix-client` (new library)** — today's `trix-ui` Rust half without Tauri: `pipe.rs`, `daemon.rs` (supervisor), `update/`. A window gives it two callbacks and gets told: `Notice` (connected, an event, gone) about the recorder, `UpdateState` about an update. All notices come from one thread, in the order things happened. The old UI uses this crate until 2.0, so both UIs behave the same.
-- **`trix-window` (new library)** — the window. Depends on `trix-client` and `trix-proto`, never on `trix-core` or `trix-daemon`; `scripts/ui-isolation.ps1` checks this crate as well as `trix-ui` and `trix-client`.
+- **`trix-client` (new library)** — today's `trix-ui` Rust half without Tauri: `pipe.rs`, `daemon.rs` (supervisor), `update/`. A window gives it two callbacks and gets told: `Notice` (connected, an event, gone) about the recorder, `UpdateState` about an update. All notices come from one thread, in the order things happened. The old UI used this crate too for as long as it was here, so both behaved the same.
+- **`trix-window` (new library)** — the window. Depends on `trix-client` and `trix-proto`, never on `trix-core` or `trix-daemon`; `scripts/ui-isolation.ps1` checks this crate and `trix-client`.
   - `model`: state and rules in plain Rust, no gpui. Ported from `web/src/lib/*.ts` and `state.svelte.ts` (932 lines) with their tests: trim range and snapping, grid navigation, settings fields and validation, hotkeys, volume, audio input, capabilities, clips, shots, day grouping (new), RAM estimate (new), size and time text, and which key does what on which screen.
   - `views`: gpui screens and controls. The page of a clip has two halves: `views/clips` owns the library and draws the list, the head row and the details panel; `views/stage` owns the video with its controls, also in fullscreen. Own small set of controls (button, icon button, toggle, stepper, select, slider, menu, dialog, keycap input, text field). No `gpui-component`. The text field starts from gpui 0.3's `examples/input.rs` (IME, selection, clipboard).
   - `video`: Media Foundation playback (§7).
 - **`trix-app` (new program, `Trix.exe`)** — thin: chooses the role, answers `--version` and `restart-ui`, migrates from 1.x (§9). The only crate that links both halves. Windows sees no difference between `Trix.exe` and `trix.exe`, so the CLI is called `trix-cli.exe` since step 7. Which part of Trix a start is, is decided by `role.rs`; what 1.x leaves behind goes in `leftovers.rs`.
-- gpui 0.3 from crates.io, with `[patch.crates-io] gpui_platform_windows` in the root `Cargo.toml` pointing at our patched copy (moved from `spike/native-ui/patches/`). Our changes were merged upstream on 2026-12-18 (zed-industries/gpui#757, `b2d67705`); crates.io was still at 0.3.0 that day. On 2026-12-19 there was still no newer release, so the copy stays in `vendor/`; use the first gpui release that contains our changes instead. The copy also got one of the two fixes a gpui maintainer added while merging: a failed `RedrawWindow` keeps its request (`registry.rs`). The other, for a frame request that arrives while the app is busy, is not needed here: gpui asks for a frame for every window that still needs one after each update, so a skipped one is made up for (checked with `frame_probe`, mode `reenter`). Keep its LICENSE-APACHE and mark changed files (Apache-2.0 §4).
+- gpui 0.3 from crates.io, with `[patch.crates-io] gpui_platform_windows` in the root `Cargo.toml` pointing at our patched copy in `vendor/`. Our changes were merged upstream on 2026-12-18 (zed-industries/gpui#757, `b2d67705`); crates.io was still at 0.3.0 that day. On 2026-12-19 there was still no newer release, so the copy stays in `vendor/`; use the first gpui release that contains our changes instead. The copy also got one of the two fixes a gpui maintainer added while merging: a failed `RedrawWindow` keeps its request (`registry.rs`). The other, for a frame request that arrives while the app is busy, is not needed here: gpui asks for a frame for every window that still needs one after each update, so a skipped one is made up for (checked with the spike's `frame_probe`, mode `reenter`). Keep its LICENSE-APACHE and mark changed files (Apache-2.0 §4).
 - gpui shows a window before drawing it, and before a screen reader can ask what it contains. One that asks in that moment is told "nothing" and does not ask again. So the window is opened hidden and shown by `trix-window/src/opening.rs` once it is complete. `activate_window()` is never used: it presses a made-up Alt key.
 - Update `THIRD-PARTY-NOTICES.txt` for gpui's dependencies.
 
 The window's own memory is one file, `%APPDATA%\trix\window.json`, holding the player's volume. Today that number lives in WebView2's storage, so after the update the volume starts at 100 % once. Window size and position are not remembered, as today.
 
-Known facts: the recorder crates compile clean on 1.100.1 (checked 2026-12-18 with a separate target directory); clippy adds 8 style hints (`chunks_exact_to_as_chunks`). `trix-ui` uses `windows` 0.62; the lock file also holds 0.61.
+Known facts: the recorder crates compile clean on 1.100.1 (checked 2026-12-18 with a separate target directory); clippy adds 8 style hints (`chunks_exact_to_as_chunks`).
 
 ## 6. Screens
 
@@ -179,7 +179,7 @@ RAM estimate, from the settings alone: about `replay_seconds × bitrate_kbps / 8
 
 ## 7. Video
 
-Media Foundation's Media Engine plays the MP4, decoded by the graphics card, into a child window placed over the video area in device pixels (spike: `spike/native-ui/gpui-library/src/bin/clip.rs`). One player at a time, released when the clip page closes.
+Media Foundation's Media Engine plays the MP4, decoded by the graphics card, into a child window placed over the video area in device pixels (tried out in the Phase 0 spike). One player at a time, released when the clip page closes.
 
 **Same as today:** a clip starts playing with sound when it opens and stops at its end; clicking the video plays and pauses; the volume level is remembered across starts, mute is not (§5); stepping to another clip keeps the volume and fullscreen; a clip whose library entry has no duration plays and seeks but cannot be trimmed; an In point after the Out point is named and blocks the export instead of being corrected.
 
@@ -275,7 +275,7 @@ A step that fails is logged and tried again on the next start; it never stops Tr
 
 ## 10. Performance limits
 
-Measured on this machine with a release build and the spike's scripts (`spike/native-ui/scripts/`, mainly `measure-ui.ps1`; move them to `scripts/` with the app). Start each fresh exe once before timing it: Windows scans new programs for about a second. Missing a limit blocks the release.
+Measured on this machine with a release build and the spike's scripts, which became `scripts/measure-window.ps1`. Start each fresh exe once before timing it: Windows scans new programs for about a second. Missing a limit blocks the release.
 
 | | Limit | Today |
 |---|---|---|
@@ -335,17 +335,17 @@ Each step ends with something the user can try, and waits for their go-ahead.
 7. **Switching over.** Migration, 2.x updater, both zips in CI, rehearsal from 1.6.1.
 8. **Proof.** Limits in §10, the key table in §8, and a side-by-side parity check of every screen.
 
-Then per-game settings and uploads, each with its own spec. The Tauri UI, its Node build and `trix-ui` are deleted in the 2.0 release commit. All of this is built on its own branch; `master` stays at 1.6.1 until 2.0 is released, so an urgent fix for today's users would still be possible.
+Then per-game settings and uploads, each with its own spec. The Tauri UI with its Node build (`trix-ui`) was to be deleted in the 2.0 release commit; at the user's request it went on 2026-12-22 already, together with the spikes and the finished plans of 1.x. `c0cf363` is the last commit that has them. All of this is built on its own branch; `master` stays at 1.6.1 until 2.0 is released, so an urgent fix for today's users would still be possible.
 
 ## 13. Release checklist
 
 - Submit every release's `Trix.exe` to Microsoft for false-positive review (the user does this; a Microsoft account is needed). Reason: on 2026-11-18 Defender quarantined `trix-ui.exe` on the user's machine as `Trojan:Win32/Bearfoos.A!ml`, and Trix is unsigned (SignPath declined). With one exe, a quarantine removes the whole app.
-- The version: `2.0.0-dev` becomes `2.0.0` in `Cargo.toml`. Delete `trix-ui` in the same commit (§12), and the `daemon-smoke`, `protocol-smoke` and `arm-cycle-leak` gates get `Trix.exe --background` instead of `trix-daemon.exe`.
+- The version: `2.0.0-dev` becomes `2.0.0` in `Cargo.toml`. The `daemon-smoke`, `protocol-smoke` and `arm-cycle-leak` gates get `Trix.exe --background` instead of `trix-daemon.exe`.
 - `scripts/window-gates.ps1`: everything that needs the screen. Then once more the update from 1.6.1, by hand and through GitHub, from a temporary repository (§9).
 - A trial of the workflow on the branch before that: with `-dev` in the version it does everything but draft the release.
 - `docs/ship/README.txt` is written for 2.0 (2026-12-22). Its "about a quarter of the memory" holds: 68–98 MB against 372–388 MB (§10). Per-game settings are in it; add uploads.
 - Decide about code signing before 2.0. Not part of this design; it is the user's decision and may cost money.
-- README: no more "run `trix-ui.exe`", new size (13.5 MB for the one program, 6.1 MB as a zip; the three of 1.6.1 are 8.7 MB), new measurements (§10), and the numbers of lines and crates once `trix-ui` is gone.
+- README: new size (13.5 MB for the one program, 6.1 MB as a zip; the three of 1.6.1 are 8.7 MB) and new measurements (§10). How to install and build it, and the numbers of lines and crates, are those of 2.0 since 2026-12-22.
 - Both zips, `SHA256SUMS.txt` covering both, version info and icon in the exe.
 - The new logo everywhere the old one is: exe icon, title bar, README, and the Discord application that the profile card takes its picture from (the user uploads it there).
 

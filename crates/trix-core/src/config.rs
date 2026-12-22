@@ -161,7 +161,7 @@ pub struct Config {
     ///
     /// Stored here so the settings page reaches it through the same
     /// `config.get`/`config.set` plumbing as everything else. The daemon never
-    /// reads it -- `trix-ui` is the only consumer. It is deliberately not in
+    /// reads it -- the window is the only consumer. It is deliberately not in
     /// `REQUIRES_REARM`: it has nothing to do with the capture session.
     #[serde(default = "default_true")]
     pub check_for_updates: bool,

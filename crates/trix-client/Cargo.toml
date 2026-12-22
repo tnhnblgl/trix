@@ -7,7 +7,6 @@ description = "Everything a Trix window does apart from being a window"
 [dependencies]
 trix-pipe = { path = "../trix-pipe" }
 trix-proto = { path = "../trix-proto" }
-serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 semver = "1"
@@ -57,4 +56,4 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Pipe
 # DELIBERATELY ABSENT: trix-core, and any UI toolkit. Both are checked by
 # scripts/ui-isolation.ps1. A window's every capability arrives over the control
 # socket, which is the only thing that keeps that socket good enough for a
-# third-party UI to use; and two windows are built on this crate until 2.0.
+# third-party UI to use.

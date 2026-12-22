@@ -56,7 +56,7 @@ fn no_window(recorder: RecorderProgram, opened: Box<dyn FnOnce() + Send>) -> Res
     std::thread::spawn(opened);
 
     let (say, said) = mpsc::channel();
-    let supervisor = Supervisor::start_with(recorder, move |notice| {
+    let supervisor = Supervisor::start(recorder, move |notice| {
         if let Notice::Connected { status, .. } = notice {
             let _ = say.send(status["version"].as_str().unwrap_or_default().to_string());
         }

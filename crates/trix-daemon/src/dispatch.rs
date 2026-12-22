@@ -894,14 +894,11 @@ mod tests {
         assert_eq!(response.data.expect("data")["config_file_exists"], false);
     }
 
-    /// The event `trix-ui`'s asset-scope grant (`notices.rs`) and `state.svelte.ts`'s
-    /// status refresh both depend on (whole-branch review finding 2): every
-    /// accepted `config.set` broadcasts `config_changed` to every registered
-    /// client, not just the one that sent it. Both routes to "Change clips
-    /// folder…" — the tray menu and the settings page's `folder.pick` — land
-    /// in the daemon rather than in a client's own `config.set`, so without
-    /// this event an already-open app never learns its asset scope has gone
-    /// stale.
+    /// Every accepted `config.set` broadcasts `config_changed` to every
+    /// registered client, not just the one that sent it. Both routes to "Change
+    /// clips folder…" — the tray menu and the settings page's `folder.pick` —
+    /// land in the daemon rather than in a client's own `config.set`, so without
+    /// this event an already-open app goes on showing the old folder.
     #[test]
     fn config_set_broadcasts_config_changed_with_the_accepted_keys_and_clip_dir_resolved() {
         let (daemon, _path, dir) = with_scratch_config("config-changed");

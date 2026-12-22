@@ -362,7 +362,8 @@ requires the bar to show where cuts can land, but nothing here exposed keyframe 
 client.
 
 Full account, including the reasoning behind each deviation:
-`docs/superpowers/plans/2026-08-22-trix-clip-trimming.md`.
+`docs/superpowers/plans/2026-08-22-trix-clip-trimming.md`, which was deleted on
+2026-12-22 with the other finished plans of 1.x (`c0cf363` still has it).
 
 ### 6.4 Settings
 

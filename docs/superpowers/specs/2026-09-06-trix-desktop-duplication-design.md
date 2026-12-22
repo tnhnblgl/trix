@@ -665,7 +665,8 @@ is the point of it.
 **Built**, on `spike/dd-probe`, as `trix dd-probe [--monitor N] [--seconds N]`.
 With no `--monitor` it targets the screen the config already captures, and it
 takes no single-instance lock, because the case worth measuring is running it
-while Trix is armed.
+while Trix is armed. It was deleted on 2026-12-22, long after it had answered;
+`c0cf363` is the last commit that has it.
 
 Answered on the developer machine (hybrid GPU, Intel UHD driving the panel):
 

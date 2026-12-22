@@ -1,9 +1,6 @@
 //! `trix-client`: everything a Trix window does apart from being a window.
 //!
-//! Finding the recorder, talking to it, starting it, and updating Trix. Both
-//! windows are built on it: the Tauri one (`trix-ui`) and the native one that
-//! replaces it in 2.0. Sharing the code is what keeps the two from behaving
-//! differently while both exist.
+//! Finding the recorder, talking to it, starting it, and updating Trix.
 //!
 //! Nothing in here knows what a window is. A window hands over a callback and
 //! gets told: [`daemon::Notice`] about the recorder, [`update::UpdateState`]

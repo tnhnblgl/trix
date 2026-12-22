@@ -1,6 +1,0 @@
-# gpui 0.3 uses standard-library APIs newer than the Trix workspace's
-# toolchain. Pinned here so the spikes build without moving Trix itself.
-[toolchain]
-channel = "1.100.1"
-profile = "minimal"
-components = ["clippy"]

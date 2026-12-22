@@ -201,7 +201,7 @@ impl<'a> Together<'a> {
         let program = RecorderProgram { program: running.program.clone(), args: Vec::new() };
         // The window would have a recorder go that is not the program it runs in.
         let me = std::env::current_exe().and_then(fs::canonicalize).ok();
-        let link = Supervisor::start_with(program, move |notice| {
+        let link = Supervisor::start(program, move |notice| {
             let _ = say.send(match notice {
                 Notice::Connected { status, peer } => {
                     Notice::Connected { status, peer: Peer { exe: me.clone(), ..peer } }

@@ -8,11 +8,6 @@
 *.wav
 *.png
 
-# the trix-ui app icon and its generated icon set are shipped, not probed --
-# un-ignore them from the *.png rule above.
-!/crates/trix-ui/icon-source.png
-!/crates/trix-ui/icons/**/*.png
-
 # the brand artwork the app icon is cut from -- shipped, not probed.
 !/assets/*.png
 
@@ -20,10 +15,6 @@
 # probed -- un-ignore them from the *.wav rule above.
 !/crates/trix-daemon/assets/clip.wav
 !/crates/trix-daemon/assets/shot.wav
-
-/crates/trix-ui/web/node_modules
-/crates/trix-ui/web/dist
-/crates/trix-ui/gen
 
 # the graphify knowledge graph -- generated from this repo's own sources,
 # rebuilt on demand with /graphify.

@@ -73,7 +73,7 @@ pub fn run(
         };
         let opening = cx.open_window(options, |window, cx| {
             let (tell, told) = mpsc::unbounded();
-            let supervisor = Supervisor::start_with(recorder, move |notice| {
+            let supervisor = Supervisor::start(recorder, move |notice| {
                 // Nobody listens any more once the window has closed.
                 let _ = tell.unbounded_send(notice);
             });
