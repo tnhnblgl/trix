@@ -646,9 +646,7 @@ impl Daemon {
             front: Box::new(|| None),
             sharing: Sharing::beside(config_path.as_deref(), Arc::clone(&clients)),
             config_path,
-            programs: std::env::current_exe()
-                .map(|exe| Programs::separate(&exe))
-                .unwrap_or_default(),
+            programs: std::env::current_exe().map(|exe| Programs::of(&exe)).unwrap_or_default(),
             clients,
             recorder: Mutex::new(Recorder::default()),
             published: Mutex::new(Published {

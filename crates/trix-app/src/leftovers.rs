@@ -59,7 +59,7 @@ fn clear(
         Ok(false) => {}
         Err(error) => tracing::warn!(%error, "not yet: {what}"),
     };
-    let moved = Programs::single(exe).at_login().map_or(Ok(false), take_over);
+    let moved = Programs::of(exe).at_login().map_or(Ok(false), take_over);
     match &moved {
         Ok(true) => tracing::info!("Windows starts this recorder at login now"),
         Ok(false) => {}

@@ -151,6 +151,13 @@ function Write-Sources {
                 Copy-Item -LiteralPath $file.FullName $to
             }
         }
+        # What has gone since the last time goes here as well. Cargo would go on building
+        # a program out of a src\main.rs.
+        $copied = Join-Path $sources "crates\$crate"
+        foreach ($file in Get-ChildItem -LiteralPath $copied -Recurse -File) {
+            $name = $file.FullName.Substring($copied.Length)
+            if (-not (Test-Path -LiteralPath "$folder$name")) { Remove-Item -LiteralPath $file.FullName }
+        }
     }
     $update = 'crates\trix-client\src\update'
     Set-Source "$update\check.rs" (Edit-Text (Read-Source "$update\check.rs") $ToCheck)

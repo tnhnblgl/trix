@@ -25,7 +25,7 @@ fn main() -> anyhow::Result<()> {
     let first = std::env::args().nth(1);
     let exe = std::env::current_exe()?;
     if first.as_deref() == Some("--background") {
-        return trix_daemon::run::run(trix_daemon::programs::Programs::single(&exe));
+        return trix_daemon::run::run(trix_daemon::programs::Programs::of(&exe));
     }
     let percent: u32 = first.as_deref().unwrap_or("150").parse()?;
     std::thread::spawn(move || {

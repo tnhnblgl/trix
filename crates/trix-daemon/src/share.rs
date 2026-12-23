@@ -814,7 +814,7 @@ mod tests {
         assert_eq!(rig.daemon.share_cancel(ID).revision, level + 1, "there was none left");
     }
 
-    /// `trix-daemon.exe`, which some gates still use, has nothing to send with.
+    /// Only `Daemon::new` says what sends the clips.
     #[test]
     fn a_recorder_without_the_program_says_so() {
         let rig = Rig::connected("no-program");

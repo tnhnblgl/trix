@@ -1,5 +1,4 @@
-//! The recorder as a program: what `trix-daemon.exe` does, and from 2.0
-//! `Trix.exe --background`.
+//! The recorder as a program: what `Trix.exe --background` does.
 //!
 //! Wiring only. The state lives in `state::Daemon`, the request handling in
 //! `dispatch` and the timing loops in `stats` and `watch`, where they can be
@@ -33,8 +32,8 @@ pub fn init_logging() {
 
 /// Borrows the console of whatever launched this process, when there is one.
 ///
-/// The recorder is a windowed binary in release (the `windows_subsystem`
-/// attribute in `main.rs`). It has to be: autostart registers the program in
+/// `Trix.exe` is a windowed binary in release (the `windows_subsystem`
+/// attribute in its `main.rs`). It has to be: autostart registers the program in
 /// `HKCU\...\Run` (`autostart.rs`), Windows launches a Run entry as a bare
 /// command with no creation flags, and a console-subsystem binary launched
 /// that way is handed a console window — so every login opened a black window
@@ -42,9 +41,9 @@ pub fn init_logging() {
 /// `CREATE_NO_WINDOW`; a Run value is a string, with nowhere to put one.
 ///
 /// The cost of a windowed binary is that there is no console at all, and
-/// `tracing` writes to stdout — so running `trix-daemon.exe` in a terminal to
-/// find out why something is broken would print nothing, and that output is
-/// the daemon's only diagnostic channel. `ATTACH_PARENT_PROCESS` gets it back:
+/// `tracing` writes to stdout — so running `Trix.exe --background` in a
+/// terminal to find out why something is broken would print nothing, and that
+/// output is the daemon's only diagnostic channel. `ATTACH_PARENT_PROCESS` gets it back:
 /// the parent is a shell when a person ran us, and `winlogon` at login, where
 /// there is no console to attach and this fails. That failure is the normal
 /// case and is why the result is dropped rather than reported.

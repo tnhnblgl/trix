@@ -97,7 +97,7 @@ fn read_line(source: &mut impl Read) -> Option<String> {
 #[test]
 fn an_over_cap_line_gets_its_error_before_the_stream_ends() {
     // A private name, not `pipe::PIPE_NAME`: binding the real production pipe
-    // here would race an actually-running `trix-daemon.exe` for
+    // here would race an actually-running Trix for
     // `FILE_FLAG_FIRST_PIPE_INSTANCE` and, if that daemon won, this test would
     // silently exercise its already-built binary instead of this crate's
     // code. The pid keeps concurrent test binaries (or a stale leftover) from

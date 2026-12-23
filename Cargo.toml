@@ -5,10 +5,8 @@ members = ["crates/trix-app", "crates/trix-core", "crates/trix-client", "crates/
 # holding it to our lints is not.
 exclude = ["vendor/gpui_platform_windows"]
 # No `default-members`. It once named one crate alone, to make bare `cargo run`
-# pick it instead of erroring on ambiguity — and it silently cost far more than
-# it bought: bare `cargo test` ran 5 of 99 tests and bare `cargo build
-# --release` produced no `trix-daemon.exe`, so the stage 2 gate could run fully
-# green against whatever daemon binary happened to be lying in `target/release`.
+# pick it, and silently cost far more than it bought: bare `cargo test` ran 5 of
+# 99 tests, and all of them passed.
 
 [workspace.package]
 version = "2.0.0-dev"

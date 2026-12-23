@@ -1,10 +1,9 @@
 <#
 .SYNOPSIS
-    Gate for 2.0 step 1: the recorder says when it is not recording, and goes
-    back to recording by itself.
+    The recorder says when it is not recording, and goes back to recording by itself.
 
 .DESCRIPTION
-    Starts the real trix-daemon.exe twice and puts real obstacles in its way: a
+    Starts the recorder of Trix.exe twice and puts real obstacles in its way: a
     monitor that is not there, somebody else who holds the recording slot, a
     clips folder that cannot be created. `status` has to name each one, and the
     recording has to come back without another `arm`, unless it was paused.
@@ -16,47 +15,37 @@
     clip is saved. One Windows notification ("Trix is not recording") shows up on
     purpose. Takes about a minute.
 
-    Requires a freshly built workspace:
-        cargo build --release --workspace
+    Requires a freshly built program:
+        powershell -File scripts\build-app.ps1
 
 .PARAMETER DaemonArgs
-    What the recorder is started with. `--background` with Trix.exe, which is
-    also the window.
+    What the recorder is started with. Trix.exe is also the window without it.
 #>
 [CmdletBinding()]
 param(
     [string]$DaemonPath,
-    [string[]]$DaemonArgs = @()
+    [string[]]$DaemonArgs = @('--background')
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-if (-not $DaemonPath) { $DaemonPath = Join-Path $RepoRoot 'target\release\trix-daemon.exe' }
+if (-not $DaemonPath) { $DaemonPath = Join-Path $RepoRoot 'target\app\Trix.exe' }
 
 # `recorder.rs`: the wait before a failed recording is tried again.
 $FirstRetrySeconds = 10
 
-# --- Freshness ----------------------------------------------------------------
-# Taken from protocol-smoke.ps1 by AST, like in the other gates, so that they
-# all mean the same by "fresh".
+# --- May it run? --------------------------------------------------------------
 
-$smoke = Join-Path $PSScriptRoot 'protocol-smoke.ps1'
-$ast = [System.Management.Automation.Language.Parser]::ParseFile($smoke, [ref]$null, [ref]$null)
-$fn = $ast.FindAll({ param($n)
-    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-    $n.Name -eq 'Get-NewestSourceFile' }, $true) | Select-Object -First 1
-if (-not $fn) { throw 'Get-NewestSourceFile not found in protocol-smoke.ps1' }
-. ([scriptblock]::Create($fn.Extent.Text))
-
-if (-not (Test-Path -LiteralPath $DaemonPath)) { throw "not built: $DaemonPath`nRun: cargo build --release --workspace" }
+. (Join-Path $PSScriptRoot 'newest-source.ps1')
+if (-not (Test-Path -LiteralPath $DaemonPath)) { throw "not built: $DaemonPath`nRun: powershell -File scripts\build-app.ps1" }
 $newestSource = Get-NewestSourceFile -RepoRoot $RepoRoot
 if ((Get-Item -LiteralPath $DaemonPath).LastWriteTime -lt $newestSource.LastWriteTime) {
     throw "$(Split-Path -Leaf $DaemonPath) is older than $($newestSource.Name). Build it again."
 }
 # Refused rather than killed: it may be recording for someone.
-$running = @(Get-Process -Name 'Trix', 'trix-daemon' -ErrorAction SilentlyContinue)
+$running = @(Get-Process -Name 'Trix', 'trix-daemon', 'trix-ui' -ErrorAction SilentlyContinue)
 if ($running.Count -gt 0) { throw "Trix is already running (PID $($running.Id -join ', ')). Close it and run this again." }
 
 # --- Checks -------------------------------------------------------------------

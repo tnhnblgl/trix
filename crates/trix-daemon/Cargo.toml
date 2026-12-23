@@ -3,10 +3,6 @@ name = "trix-daemon"
 version.workspace = true
 edition.workspace = true
 
-[[bin]]
-name = "trix-daemon"
-path = "src/main.rs"
-
 [dependencies]
 anyhow.workspace = true
 serde_json.workspace = true

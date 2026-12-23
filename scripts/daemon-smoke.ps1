@@ -1,14 +1,16 @@
 <#
 .SYNOPSIS
-    Stage-3 gate: the tray daemon does what spec §10 stage 3 says it does.
+    The recorder of Trix.exe with real recordings: its files, its limits, its memory.
 
 .DESCRIPTION
-    protocol-smoke.ps1 proves the control protocol answers. arm-cycle-leak.ps1
-    proves an arm/disarm round trip gives back what it took. This proves the
-    things stage 3 added on top: that a clip arrives with all three of its
-    files, that the ring reports itself honestly, that the disk ceiling deletes
-    the right clips and spares favourites, that autostart really is the
-    registry, and that the daemon stays inside §10.1's memory ceilings.
+    recorder-states-smoke.ps1 proves that it says so when it cannot record, and
+    arm-cycle-leak.ps1 that an arm/disarm round trip gives back what it took. This
+    proves that a clip arrives with all three of its files and is first in the
+    library, that the ring reports itself honestly, that a second recorder is kept
+    out for as long as this one records, that the disk ceiling deletes the right
+    clips and spares favourites, that a clips folder is tried out before it is
+    accepted, that the recorder stays inside its memory ceilings, and that it says
+    goodbye when it is asked to leave.
 
     Everything runs against a SCRATCH clip library and a SCRATCH %APPDATA%.
     That is not tidiness. This gate deliberately drives the disk ceiling until
@@ -16,25 +18,30 @@
     person's recordings. It also rewrites config.toml, which strips the
     comments out of the reference file shipped in %APPDATA%\trix.
 
-    The autostart check is the one thing that CANNOT be redirected: HKCU\...\Run
-    with the value name "Trix" is the production path and is the thing under
-    test. It is removed again at the end and the removal is asserted.
+    Records the real screen for about half a minute, without a sound. The clips
+    live in the scratch library and are deleted with it.
 
-    Captures the real screen while armed, for a few seconds. The clips it makes
-    live in the scratch library and are deleted, except the one named in the
-    receipt, which is copied out for you to play.
+    Requires a freshly built program:
+        powershell -File scripts\build-app.ps1
 
-    Requires a freshly built workspace:
-        cargo build --release --workspace
+.PARAMETER DaemonArgs
+    What the recorder is started with. Trix.exe is also the window without it.
+
+.PARAMETER Autostart
+    Tries "Start with Windows" as well. That is the one thing that cannot be
+    redirected: HKCU\...\Run with the value name "Trix" is the production path.
+    The value is there for about a second.
 
 .PARAMETER KeepArtifacts
-    Leave the scratch library in place instead of deleting it. Useful when a
-    check fails and you want to look at what it produced.
+    Leave the scratch library in place instead of deleting it, to play a clip or
+    to look at what a failed check has produced.
 #>
 [CmdletBinding()]
 param(
     [string]$DaemonPath,
+    [string[]]$DaemonArgs = @('--background'),
     [int]$ReplaySeconds = 8,
+    [switch]$Autostart,
     [switch]$KeepArtifacts
 )
 
@@ -43,47 +50,35 @@ $ErrorActionPreference = 'Stop'
 $script:NextId = 1
 $script:Checks = New-Object System.Collections.Generic.List[object]
 
-# For the cursor nudge (see Start-ArmedWait) and for decoding the thumbnail.
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-if (-not $DaemonPath) { $DaemonPath = Join-Path $RepoRoot 'target\release\trix-daemon.exe' }
+if (-not $DaemonPath) { $DaemonPath = Join-Path $RepoRoot 'target\app\Trix.exe' }
 
 $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
-# --- Freshness ----------------------------------------------------------------
-# Extracted from protocol-smoke.ps1 by AST rather than copied, so the three
-# gates cannot drift apart on what "fresh" means. Same technique, and the same
-# reason, as arm-cycle-leak.ps1.
+# --- May it run? --------------------------------------------------------------
 
-$smoke = Join-Path $PSScriptRoot 'protocol-smoke.ps1'
-if (-not (Test-Path -LiteralPath $smoke)) { throw "protocol-smoke.ps1 not found next to this script: $smoke" }
-$ast = [System.Management.Automation.Language.Parser]::ParseFile($smoke, [ref]$null, [ref]$null)
-$fn = $ast.FindAll({ param($n)
-    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-    $n.Name -eq 'Get-NewestSourceFile' }, $true) | Select-Object -First 1
-if (-not $fn) { throw 'Get-NewestSourceFile not found in protocol-smoke.ps1' }
-. ([scriptblock]::Create($fn.Extent.Text))
-
+. (Join-Path $PSScriptRoot 'newest-source.ps1')
+. (Join-Path $PSScriptRoot 'moving-window.ps1')
+# Windows delivers no pictures of a locked desktop.
+if (Get-Process LogonUI -ErrorAction SilentlyContinue) { throw 'the screen is locked. Unlock it and run this again.' }
 if (-not (Test-Path -LiteralPath $DaemonPath)) {
-    throw "not built: $DaemonPath`nRun: cargo build --release --workspace"
+    throw "not built: $DaemonPath`nRun: powershell -File scripts\build-app.ps1"
 }
+$DaemonPath = (Resolve-Path -LiteralPath $DaemonPath).ProviderPath
 $newestSource = Get-NewestSourceFile -RepoRoot $RepoRoot
 $daemonWrite = (Get-Item -LiteralPath $DaemonPath).LastWriteTime
 if ($daemonWrite -lt $newestSource.LastWriteTime) {
-    throw ("trix-daemon.exe ($daemonWrite) is older than $($newestSource.Name) " +
-           "($($newestSource.LastWriteTime)).`nRun: cargo build --release --workspace")
+    throw ("$(Split-Path -Leaf $DaemonPath) ($daemonWrite) is older than $($newestSource.Name) " +
+           "($($newestSource.LastWriteTime)). Build it again.")
 }
-Write-Host "daemon is fresh (built $daemonWrite, newest source $($newestSource.Name) $($newestSource.LastWriteTime))"
+Write-Host "the program is fresh (built $daemonWrite, newest source $($newestSource.Name) $($newestSource.LastWriteTime))"
 
 # Refused rather than killed: it may be armed and recording for someone.
-$running = @(Get-Process -Name 'trix-daemon' -ErrorAction SilentlyContinue)
+$running = @(Get-Process -Name 'Trix', 'trix-daemon', 'trix-ui' -ErrorAction SilentlyContinue)
 if ($running.Count -gt 0) {
-    throw ("trix-daemon is already running (PID $($running.Id -join ', ')). " +
-           "This gate needs a process it started itself. Stop it and re-run.")
+    throw "Trix is already running (PID $($running.Id -join ', ')). Quit it from its tray icon and run this again."
 }
-if (Get-ItemProperty -Path $RunKey -Name 'Trix' -ErrorAction SilentlyContinue) {
+if ($Autostart -and (Get-ItemProperty -Path $RunKey -Name 'Trix' -ErrorAction SilentlyContinue)) {
     throw ("HKCU\...\Run already has a Trix value. This gate asserts that it creates " +
            "and removes that value, and will not overwrite one you set yourself.")
 }
@@ -119,7 +114,7 @@ function Strip-AnsiCodes {
     process { $Line -replace '\x1B\[[0-9;]*m', '' }
 }
 
-# Deliberately NOT fail-fast, unlike protocol-smoke.ps1: this gate arms real
+# Deliberately NOT fail-fast: this gate arms real
 # hardware, writes real clips and touches the registry, so a run that stops at
 # the first failure costs a minute to learn one fact and leaves the rest
 # unmeasured. Every check runs, the receipt lists all of them, and the cleanup
@@ -182,6 +177,15 @@ function Invoke-Ok {
     $r.data
 }
 
+# The slot that keeps a second recorder out is a mutex (`acquire_single_instance`
+# in `control.rs`), and it is there for as long as somebody has it.
+function Test-RecordingSlot {
+    [System.Threading.Mutex]$slot = $null
+    $taken = [System.Threading.Mutex]::TryOpenExisting('Local\trix-capture-single-instance', [ref]$slot)
+    if ($slot) { $slot.Dispose() }
+    $taken
+}
+
 # --- Scratch library ----------------------------------------------------------
 
 $scratch = Join-Path $env:TEMP "trix-daemon-smoke-$PID"
@@ -217,6 +221,9 @@ clip_dir = '$clipDir'
 max_library_gb = 0
 stats_seconds = 1
 clip_hotkey = "ctrl+alt+shift+f9"
+clip_sound = false
+screenshot_sound = false
+discord_presence = false
 "@ | Out-File -FilePath (Join-Path $scratch 'trix\config.toml') -Encoding utf8
 
 $env:APPDATA = $scratch
@@ -226,7 +233,7 @@ $env:APPDATA = $scratch
 Write-Host "starting $DaemonPath"
 Write-Host "scratch library: $clipDir"
 ''
-$daemon = Start-Process -FilePath $DaemonPath -ArgumentList '-v' -PassThru -WindowStyle Hidden `
+$daemon = Start-Process -FilePath $DaemonPath -ArgumentList ($DaemonArgs + '-v') -PassThru -WindowStyle Hidden `
     -RedirectStandardOutput $outLog -RedirectStandardError $errLog
 
 $ready = $false
@@ -246,89 +253,32 @@ function Get-WorkingSetMB {
     [math]::Round($p.WorkingSet64 / 1MB, 1)
 }
 
-# Windows Graphics Capture delivers a frame when the desktop composes. On a
-# completely still screen it delivers nothing at all, the ring stays empty, and
-# `clip` correctly answers "nothing buffered yet" -- which looks like a gate
-# failure but is the capture working exactly as designed. After a few seconds
-# of that, the cursor is moved one pixel and put straight back, which is enough
-# to make the compositor produce frames without disturbing anything.
-# A small animated window, shown for as long as the daemon is armed.
-#
-# Not decoration, and not merely to stop the ring draining. Windows Graphics
-# Capture only delivers a frame when the desktop composes, so an idle screen
-# produces almost no frames -- and the GOP is a count of FRAMES, not of
-# seconds: `gop_size` is `fps`, which is one second only while frames actually
-# arrive at `fps`. Measured on a still desktop the daemon saw ~3 fps, making a
-# 60-frame GOP span twenty seconds of wall clock and the clip snap back to a
-# keyframe far outside its nominal window -- a 10.4 s clip from an 8 s ring,
-# with the GOP pin working perfectly. Every duration and frame-count check here
-# is therefore only meaningful against a screen that is genuinely changing, and
-# this is what guarantees one.
-function New-ActivityWindow {
-    $form = New-Object System.Windows.Forms.Form
-    $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
-    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
-    $form.Size = New-Object System.Drawing.Size(420, 54)
-    $form.Location = New-Object System.Drawing.Point(60, 60)
-    $form.TopMost = $true
-    $form.ShowInTaskbar = $false
-    $form.BackColor = [System.Drawing.Color]::FromArgb(20, 22, 26)
-    $label = New-Object System.Windows.Forms.Label
-    $label.Dock = [System.Windows.Forms.DockStyle]::Fill
-    $label.ForeColor = [System.Drawing.Color]::Gainsboro
-    $label.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
-    $label.Font = New-Object System.Drawing.Font('Consolas', 11)
-    $form.Controls.Add($label)
-    $form.Show()
-    [PSCustomObject]@{ Form = $form; Label = $label; Tick = 0 }
-}
-
-function Update-Activity {
-    param($Activity)
-    if (-not $Activity) { return }
-    $Activity.Tick++
-    # A moving marquee: the redraw is what dirties the screen, at whatever rate
-    # this is called.
-    $width = 24
-    $at = $Activity.Tick % $width
-    $bar = (' ' * $at) + '<##>' + (' ' * ($width - $at))
-    $Activity.Label.Text = "stage-3 gate recording  [$bar]"
-    $Activity.Label.Refresh()
-    [System.Windows.Forms.Application]::DoEvents()
-}
-
-# Every wait taken while armed goes through here, not Start-Sleep.
-function Start-ArmedWait {
-    param([double]$Seconds, $Activity)
-    $deadline = (Get-Date).AddSeconds($Seconds)
-    while ((Get-Date) -lt $deadline) {
-        Update-Activity $Activity
-        Start-Sleep -Milliseconds 16
+function Get-DaemonCounters {
+    $line = (Get-Content $outLog, $errLog -ErrorAction SilentlyContinue | Strip-AnsiCodes |
+        Where-Object { $_ -match 'frames=\d+ dropped=\d+ paced=\d+' } | Select-Object -Last 1)
+    if ($line -match '^\s*(\S+).*frames=(\d+) dropped=(\d+) paced=(\d+)') {
+        return [PSCustomObject]@{
+            at = [DateTimeOffset]::Parse($Matches[1], [cultureinfo]::InvariantCulture)
+            frames = [int]$Matches[2]; dropped = [int]$Matches[3]; paced = [int]$Matches[4]
+        }
     }
+    return $null
 }
 
 function Wait-ForRing {
-    param($Conn, [double]$WantSeconds, $Activity, [int]$TimeoutSeconds = 90)
+    param($Conn, [double]$WantSeconds, [int]$TimeoutSeconds = 90)
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    $nextPoll = [DateTime]::UtcNow
     while ((Get-Date) -lt $deadline) {
-        # Polled at 400 ms but animated at ~60 Hz: a `status` round trip per
-        # frame would itself become the reason frames stop arriving.
-        if ([DateTime]::UtcNow -ge $nextPoll) {
-            $st = Invoke-Ok $Conn 'status'
-            if ($st.ring_seconds_used -ge $WantSeconds) { return $st }
-            $nextPoll = [DateTime]::UtcNow.AddMilliseconds(400)
-        }
-        Update-Activity $Activity
-        Start-Sleep -Milliseconds 16
+        $st = Invoke-Ok $Conn 'status'
+        if ($st.ring_seconds_used -ge $WantSeconds) { return $st }
+        Start-Sleep -Milliseconds 400
     }
     throw ("the ring never reached $WantSeconds s in $TimeoutSeconds s. No frames are being " +
            "delivered: check the display is not asleep and that monitor_index names a real monitor.")
 }
 
 $conn = $null
-$receiptClip = $null
-$activity = $null
+$moving = $null
 try {
     $conn = Connect-TrixControl
 
@@ -343,14 +293,23 @@ try {
     Check 'arm reports an encoder by name' ([bool]$armed.encoder) `
         'arm must not answer with a null encoder'
     Write-Host "        encoder: $($armed.encoder)"
+    Check 'nobody else can record now' (Test-RecordingSlot)
 
     # The driver settles first, then the ring is confirmed full. Both matter
     # before the sample: a ring still growing and an allocator still ramping
     # both read low, and the clip below needs a full ring to have a duration
     # worth checking.
-    $activity = New-ActivityWindow
-    Start-ArmedWait 10 $activity
-    $st = Wait-ForRing $conn ($ReplaySeconds * 0.95) $activity
+    $moving = Start-MovingWindow $scratch
+    Start-Sleep -Seconds 5
+    $early = Get-DaemonCounters
+    $moved = Get-Moves $moving
+    Start-Sleep -Seconds 5
+    $late = Get-DaemonCounters
+    $moved = ((Get-Moves $moving) - $moved) / 5
+    $rate = if ($early -and $late -and $late.at -gt $early.at) { ($late.frames - $early.frames) / ($late.at - $early.at).TotalSeconds } else { 0 }
+    Check ('the screen changes often enough, or the rest says little  [{0:N0} pictures a second]' -f $rate) ($rate -ge 50) `
+        ('the small window at the top left changed {0:N0} times a second where it could be seen' -f $moved)
+    $st = Wait-ForRing $conn ($ReplaySeconds * 0.95)
     $armedMB = Get-WorkingSetMB $daemon.Id
     Check "armed working set is under 200 MB (§10.1)  [$armedMB MB]" ($armedMB -lt 200) `
         'most of this is the GPU vendor stack, but the ceiling is what catches a leak or a stray buffer'
@@ -380,11 +339,21 @@ try {
         Check "the thumbnail decodes as an image  [${tw}x${th}]" (($tw -gt 0) -and ($th -gt 0))
     }
 
+    # Said to be UTF-8, because without a BOM it is read as the ANSI code page.
+    $sidecar = Get-Content -Raw -Encoding UTF8 -LiteralPath $json | ConvertFrom-Json
+    $keys = 'id', 'title', 'created', 'duration_ms', 'bytes', 'width', 'height', 'fps', 'encoder', 'has_audio', 'favorite'
+    $odd = @(Compare-Object $keys @($sidecar.PSObject.Properties.Name) | ForEach-Object { $_.InputObject })
+    Check 'the .json has the eleven keys of a clip without a game' ($odd.Count -eq 0) "missing or unknown: $($odd -join ', ')"
+    Check 'and names the encoder that arm did' ($sidecar.encoder -eq $armed.encoder) "$($sidecar.encoder), $($armed.encoder)"
+    $list = Invoke-Ok $conn 'library.list' @{ offset = 0; limit = 50 }
+    Check 'the clip is the first one in the library' (@($list.clips)[0].id -eq $id)
+
     # --- duration ------------------------------------------------------------
     # NOT a percentage band. The ring evicts whole GOPs because a clip cannot
     # start mid-GOP, so it holds between `replay_seconds` and `replay_seconds`
-    # plus one keyframe interval -- an ABSOLUTE overshoot the GOP pin bounds to
-    # under a second, not a proportional one. A 10% band happens to fit a 20 s
+    # plus one keyframe interval. A keyframe comes every `fps` pictures, so that
+    # is an ABSOLUTE overshoot of a second at most while the screen changes
+    # often enough, not a proportional one. A 10% band happens to fit a 20 s
     # ring and cannot fit an 8 s one, and it also permits a clip that is too
     # SHORT, which is the failure that actually costs the user footage.
     $want = $ReplaySeconds * 1000
@@ -397,14 +366,6 @@ try {
         'the one-second GOP pin is what bounds this; a larger overshoot means it is not being applied'
 
     # --- dropped frames --------------------------------------------------------
-    function Get-DaemonCounters {
-        $line = (Get-Content $outLog, $errLog -ErrorAction SilentlyContinue | Strip-AnsiCodes |
-            Where-Object { $_ -match 'frames=\d+ dropped=\d+ paced=\d+' } | Select-Object -Last 1)
-        if ($line -match 'frames=(\d+) dropped=(\d+) paced=(\d+)') {
-            return [PSCustomObject]@{ frames = [int]$Matches[1]; dropped = [int]$Matches[2]; paced = [int]$Matches[3] }
-        }
-        return $null
-    }
     $daemonCounters = Get-DaemonCounters
     Check 'the daemon reported frame counters' ([bool]$daemonCounters)
     if ($daemonCounters) {
@@ -414,6 +375,7 @@ try {
     }
 
     $null = Invoke-Ok $conn 'disarm'
+    Check 'and somebody else can once it has stopped' (-not (Test-RecordingSlot))
     Start-Sleep -Seconds 5
 
     # --- the disk ceiling -----------------------------------------------------
@@ -427,7 +389,7 @@ try {
     $null = Invoke-Ok $conn 'arm'
     # Only enough footage to have something to save; this clip exists to
     # trigger the ceiling, not to be measured.
-    $null = Wait-ForRing $conn 1.0 $activity
+    $null = Wait-ForRing $conn 1.0
     $ceilingClip = Invoke-Ok $conn 'clip'
     $null = Invoke-Ok $conn 'disarm'
     Start-Sleep -Seconds 2
@@ -446,25 +408,25 @@ try {
         'pruning must never eat the clip the user just asked for'
 
     # --- autostart is the registry --------------------------------------------
-    $null = Invoke-Ok $conn 'config.set' @{ values = @{ autostart = $true } }
-    $runValue = (Get-ItemProperty -Path $RunKey -Name 'Trix' -ErrorAction SilentlyContinue).Trix
-    Check 'config.set autostart=true creates the Run value (§7.3)' ([bool]$runValue)
-    if ($runValue) {
-        Check 'the Run value is quoted and points at trix-daemon.exe' `
-            (($runValue -like '"*"') -and ($runValue -like '*trix-daemon.exe*')) `
+    if ($Autostart) {
+        $null = Invoke-Ok $conn 'config.set' @{ values = @{ autostart = $true } }
+        $runValue = (Get-ItemProperty -Path $RunKey -Name 'Trix' -ErrorAction SilentlyContinue).Trix
+        Check 'config.set autostart=true creates the Run value (§7.3)' ([bool]$runValue)
+        Check 'it starts this program as the recorder, in quotes' `
+            ($runValue -eq "`"$DaemonPath`" $DaemonArgs".Trim()) `
             "an unquoted path with spaces is parsed as a command plus arguments; got $runValue"
-    }
-    $cfg = Invoke-Ok $conn 'config.get'
-    Check 'config.get reports autostart on' ([bool]$cfg.autostart)
+        $cfg = Invoke-Ok $conn 'config.get'
+        Check 'config.get reports autostart on' ([bool]$cfg.autostart)
 
-    # The point of the design: the registry decides, not the file.
-    Remove-ItemProperty -Path $RunKey -Name 'Trix' -ErrorAction SilentlyContinue
-    $cfg = Invoke-Ok $conn 'config.get'
-    Check 'deleting the Run value behind the daemon flips config.get to off' (-not $cfg.autostart) `
-        'the registry is the source of truth; a settings page must not keep showing the toggle on'
-    $null = Invoke-Ok $conn 'config.set' @{ values = @{ autostart = $false } }
-    Check 'no Run value is left behind' `
-        (-not (Get-ItemProperty -Path $RunKey -Name 'Trix' -ErrorAction SilentlyContinue))
+        # The point of the design: the registry decides, not the file.
+        Remove-ItemProperty -Path $RunKey -Name 'Trix' -ErrorAction SilentlyContinue
+        $cfg = Invoke-Ok $conn 'config.get'
+        Check 'deleting the Run value behind the daemon flips config.get to off' (-not $cfg.autostart) `
+            'the registry is the source of truth; a settings page must not keep showing the toggle on'
+        $null = Invoke-Ok $conn 'config.set' @{ values = @{ autostart = $false } }
+        Check 'no Run value is left behind' `
+            (-not (Get-ItemProperty -Path $RunKey -Name 'Trix' -ErrorAction SilentlyContinue))
+    }
 
     # --- the clip directory is proved, not assumed ----------------------------
     # `clip_dir` is the one setting whose value can be wrong in a way that
@@ -498,21 +460,30 @@ try {
     Check 'a refused clip_dir leaves the working one in force' ($cfg.clip_dir -eq $moved) `
         "config.get reports $($cfg.clip_dir); a half-applied settings write is the bug this guards"
 
-    # Back to the scratch library: the receipt below reads clips out of it.
-    $null = Invoke-Ok $conn 'config.set' @{ values = @{ clip_dir = $clipDir } }
-
-    $receiptClip = $clip
+    # --- the goodbye ----------------------------------------------------------
+    # Without that word a window takes it for a crash, and starts the next one.
+    $null = Invoke-Ok $conn 'shutdown'
+    $lastWords = @()
+    while ($true) {
+        $task = $conn.Reader.ReadLineAsync()
+        if (-not $task.Wait(5000)) { throw 'the pipe is still open 5 s after shutdown' }
+        if ($null -eq $task.Result) { break }
+        $said = ($task.Result | ConvertFrom-Json).PSObject.Properties['event']
+        if ($said) { $lastWords += $said.Value }
+    }
+    Check "it says 'quitting' before the pipe closes" ($lastWords -contains 'quitting') "it said: $($lastWords -join ', ')"
+    Check 'and then it ends by itself' ($daemon.WaitForExit(10000))
 }
 finally {
-    if ($activity) { try { $activity.Form.Close(); $activity.Form.Dispose() } catch { } }
+    Stop-MovingWindow $moving
     if ($conn) {
         try { $conn.Reader.Dispose() } catch { }
         try { $conn.Writer.Dispose() } catch { }
         try { $conn.Pipe.Dispose() } catch { }
     }
-    if (-not $daemon.HasExited) { $daemon.Kill(); $daemon.WaitForExit(5000) }
+    if (-not $daemon.HasExited) { $daemon.Kill(); $null = $daemon.WaitForExit(5000) }
     # Belt and braces: the registry is the one thing here that is NOT scratch.
-    Remove-ItemProperty -Path $RunKey -Name 'Trix' -ErrorAction SilentlyContinue
+    if ($Autostart) { Remove-ItemProperty -Path $RunKey -Name 'Trix' -ErrorAction SilentlyContinue }
 }
 
 # --- Receipt ------------------------------------------------------------------
@@ -520,19 +491,6 @@ finally {
 ''
 $passed = @($script:Checks | Where-Object { $_.Passed }).Count
 $failed = @($script:Checks | Where-Object { -not $_.Passed }).Count
-
-if ($receiptClip -and -not $KeepArtifacts) {
-    # The clip named in the receipt is copied out before the scratch library
-    # goes: a gate that says "play this clip" and then deletes it is not a gate.
-    $keep = Join-Path ([Environment]::GetFolderPath('MyVideos')) 'Trix-gate'
-    New-Item -ItemType Directory -Force $keep | Out-Null
-    foreach ($ext in @('mp4', 'json', 'jpg')) {
-        $src = Join-Path $clipDir "$($receiptClip.id).$ext"
-        if (Test-Path -LiteralPath $src) { Copy-Item $src $keep -Force }
-    }
-    Write-Host "PLAY THIS:  $(Join-Path $keep "$($receiptClip.id).mp4")" -ForegroundColor Cyan
-    Write-Host "AND OPEN:   $(Join-Path $keep "$($receiptClip.id).jpg")  (should be the moment of the clip, not a black frame)" -ForegroundColor Cyan
-}
 
 if ($KeepArtifacts) {
     Write-Host "scratch library kept at $clipDir"
@@ -542,11 +500,10 @@ if ($KeepArtifacts) {
 
 ''
 if ($failed -gt 0) {
-    Write-Host "STAGE-3 GATE FAILED  ($passed passed, $failed failed)" -ForegroundColor Red
+    Write-Host "RECORDER GATE FAILED  ($passed passed, $failed failed)" -ForegroundColor Red
     foreach ($c in $script:Checks | Where-Object { -not $_.Passed }) {
         Write-Host "  - $($c.Name)" -ForegroundColor Red
     }
     exit 1
 }
-Write-Host "STAGE-3 GATE PASSED  ($passed checks)" -ForegroundColor Green
-Write-Host 'Machine-green is not stage 3: play the clip and open the thumbnail above.'
+Write-Host "RECORDER GATE PASSED  ($passed checks)" -ForegroundColor Green

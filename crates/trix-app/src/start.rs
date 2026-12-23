@@ -38,7 +38,7 @@ pub fn trix(
         }
         Role::Recorder => {
             run::init_logging();
-            run::run(Programs::single(&exe))?;
+            run::run(Programs::of(&exe))?;
         }
         Role::Share => trix_share::run(),
         Role::StandIn { program, args } => {

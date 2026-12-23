@@ -61,7 +61,7 @@ impl ClientHandler for EventHandler {
 /// Serves on a private name and connects one client to it.
 ///
 /// Not `pipe::PIPE_NAME`: binding the real production pipe here would race an
-/// actually-running `trix-daemon.exe` for `FILE_FLAG_FIRST_PIPE_INSTANCE` and,
+/// actually-running Trix for `FILE_FLAG_FIRST_PIPE_INSTANCE` and,
 /// if that daemon won, a test would silently exercise its already-built binary
 /// instead of this crate's code — passing either way. The pid also keeps this
 /// from colliding with the other test binaries under a parallel runner.

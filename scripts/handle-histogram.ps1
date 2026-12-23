@@ -31,7 +31,7 @@
     the same user.
 
 .EXAMPLE
-    .\handle-histogram.ps1 -ProcessId (Get-Process trix-daemon).Id -Label armed
+    .\handle-histogram.ps1 -ProcessId (Get-Process Trix).Id -Label armed
 #>
 [CmdletBinding()]
 param(

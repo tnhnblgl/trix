@@ -9,7 +9,7 @@
 [![Version](https://img.shields.io/badge/version-1.6.1-2b7fff)](https://github.com/tnhnblgl/trix/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)](#requirements)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-CE422B)](https://www.rust-lang.org/)
-[![Tests](https://img.shields.io/badge/tests-1144%20passing-3fb950)](#verification)
+[![Tests](https://img.shields.io/badge/tests-1142%20passing-3fb950)](#verification)
 [![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
 
 </div>
@@ -232,7 +232,7 @@ The release profile is hardened: `lto = "fat"`, `codegen-units = 1`, `panic = "a
 | [`trix-core`](crates/trix-core) | — | The engine: capture, encode, replay ring, mux. |
 | [`trix-proto`](crates/trix-proto) | — | Wire types only — `Request`/`Response`/`Event`, `ClipMeta`. serde only, no `windows-rs`, no `unsafe`. |
 | [`trix-pipe`](crates/trix-pipe) | — | The named pipe under the protocol, for both ends: waiting for one side never holds up the other, and costs nothing. |
-| [`trix-daemon`](crates/trix-daemon) | `trix-daemon.exe` | The recorder: control socket, arm/disarm/clip, clip library, config, hotkeys, tray. A program of its own only for the gates below. |
+| [`trix-daemon`](crates/trix-daemon) | — | The recorder: control socket, arm/disarm/clip, clip library, config, hotkeys, tray. |
 | [`trix-share`](crates/trix-share) | — | Sends one clip to Discord and ends: makes it fit, uploads it. A process of its own, so that neither the internet nor a graphics driver can ever hold up a recording. |
 | [`trix-client`](crates/trix-client) | — | Everything a window needs besides being one: finding, starting and talking to the recorder, and updating Trix. |
 | [`trix-window`](crates/trix-window) | — | The window, drawn with [gpui](https://crates.io/crates/gpui), on top of `trix-client`. |
@@ -246,7 +246,7 @@ Roughly 73,000 lines of Rust, tests included, against 256 crates from crates.io 
 
 ## Verification
 
-**1144 tests pass, none fail.**
+**1142 tests pass, none fail.**
 
 ```bash
 cargo test --workspace
@@ -257,15 +257,14 @@ Beyond unit tests, `scripts/` holds the hardware-in-the-loop gates that unit tes
 | Script | Proves |
 | --- | --- |
 | `arm-cycle-leak.ps1` | Repeated arm/disarm cycles do not leak memory or handles |
-| `protocol-smoke.ps1` | The control socket honours its documented contract |
 | `recorder-states-smoke.ps1` | The recorder says when it is not recording and why, and goes back to it by itself |
 | `app-smoke.ps1` | The app with its real window: first run, pill, keyboard, second start, crashes, quitting, everything that can be done with clips, on the page of one and with screenshots, settings and how a recording takes them up, a game with settings of its own, another recorder in the way |
 | `measure-window.ps1` | What the window costs while it is open, against the limits in its spec |
 | `recorder-cost.ps1` | What recording costs: memory, CPU, lost frames |
 | `ui-isolation.ps1` | The window has not grown a dependency on the engine or on the recorder, and the recorder none on the internet |
 | `update-rehearsal.ps1` | The updates, with the updater that is on users' computers: from 1.x to this build, from one 2.x to the next, and those that fail |
-| `window-gates.ps1` | The four above that open the window, one after the other, for a computer nobody uses meanwhile |
-| `daemon-smoke.ps1` | The daemon starts, arms, clips and shuts down cleanly |
+| `daemon-smoke.ps1` | The recorder on its own: a clip has all its files, the library stays under its limit and spares favourites, memory stays under its ceilings, a second recorder is kept out |
+| `window-gates.ps1` | All of the above that need the screen, one after the other, for a computer nobody uses meanwhile |
 | `ship-zip.ps1` | A release zip is refusable — see below |
 
 `ship-zip.ps1` is mostly gates rather than packaging, because a release artifact is the one build

@@ -81,7 +81,7 @@ function Get-FunctionsFrom {
         $found.Extent.Text
     }
 }
-. ([scriptblock]::Create((Get-FunctionsFrom 'protocol-smoke.ps1' 'Get-NewestSourceFile') -join "`n"))
+. (Join-Path $PSScriptRoot 'newest-source.ps1')
 . ([scriptblock]::Create((Get-FunctionsFrom 'recorder-states-smoke.ps1' @(
     'Check', 'Receive-Message', 'Send-Command', 'Get-Reason', 'Wait-ForState', 'Connect-Daemon')) -join "`n"))
 $script:Failed = 0
@@ -1158,9 +1158,10 @@ try {
         $null = Send-Command $conn 'games.set' @{ game = $game }
         Check 'one that somebody else has added is there as well' (Test-There $app '^A game$')
         $named = "Ready $([char]0xB7) A game"
-        Check 'its settings count while it is in front, and the pill says so' (Wait-ForPill $app $named 8) (Get-PillName $app)
-        $status = (Send-Command $conn 'status').data
-        Check 'the recorder agrees' ($status.game -eq 'A game' -and $status.ring_seconds_total -eq 8) ($status | ConvertTo-Json -Compress)
+        Check 'the pill says which game is in front' (Wait-ForPill $app $named 8) (Get-PillName $app)
+        # A second later than the pill, so that a glance at a game costs nobody the buffer.
+        $counts = Wait-For { $now = (Send-Command $conn 'status').data; $now.game -eq 'A game' -and $now.ring_seconds_total -eq 8 } 5
+        Check 'and its settings count for the recording' ([bool]$counts) ((Send-Command $conn 'status').data | ConvertTo-Json -Compress)
 
         Press $app '^A game$'
         Check 'its page shows what it has of its own' (Wait-ForValue $app 'Replay buffer' 8)

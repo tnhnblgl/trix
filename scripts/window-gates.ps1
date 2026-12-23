@@ -5,17 +5,20 @@
 .DESCRIPTION
     They open the real window, move the real mouse for half a minute, and measure. So
     nobody may use the computer meanwhile, for about a quarter of an hour, and Trix must
-    not be running. When it says that the computer can be used again, one gate is left,
-    which only talks to the recorder.
+    not be running. When it says that the computer can be used again, the recorder is
+    tried out on its own, which takes five minutes more.
 
       app-smoke.ps1 -Mouse             everything the window can do
       update-rehearsal.ps1 -Window     the updates, up to the window that opens at the end
       measure-window.ps1               what the window costs
       recorder-cost.ps1                what recording costs, on both graphics cards
-      recorder-states-smoke.ps1        the recorder on its own
+      recorder-states-smoke.ps1        the recorder with something in its way
+      daemon-smoke.ps1                 its clips, its limits, its memory
+      arm-cycle-leak.ps1               whether it gives back what it takes
 
     What is on the screen while the cost of recording is measured goes no further than
-    the memory of the recorder. Nothing is saved.
+    the memory of the recorder. daemon-smoke.ps1 saves two clips of it, without a sound,
+    and deletes them again.
 
     Build first:
         powershell -File scripts\build-app.ps1
@@ -79,7 +82,7 @@ $app = "$RepoRoot\target\app\Trix.exe"
 foreach ($card in 'high-performance', 'power-saving') {
     $name = "recorder-cost-$card"
     $how = "-Seconds 30 -Gpu $card -OutFile '$Results\recorder-cost.jsonl'"
-    Invoke-Gate 'recorder-cost.ps1' "-DaemonPath '$app' -DaemonArgs '--background' -UiPath '$app' -Label new -Check $how" $name
+    Invoke-Gate 'recorder-cost.ps1' "-UiPath '$app' -Label new -Check $how" $name
     if ($name -notin $failed) { continue }
     # Most of that memory is the graphics driver's. It needs up to 3 MB more in one run
     # than in the next, and a new one may need more for good, both for 1.6.1 as well. So
@@ -96,7 +99,9 @@ foreach ($card in 'high-performance', 'power-saving') {
     }
 }
 Write-Host "The computer can be used again, since $(Get-Date -Format 'HH:mm')."
-Invoke-Gate 'recorder-states-smoke.ps1' "-DaemonPath '$app' -DaemonArgs '--background'"
+Invoke-Gate 'recorder-states-smoke.ps1'
+Invoke-Gate 'daemon-smoke.ps1'
+Invoke-Gate 'arm-cycle-leak.ps1'
 
 if ($ran -eq 0) { throw "no gate fits '$Only'" }
 if ($failed.Count -gt 0) { Write-Host "NOT READY: $($failed -join ', '). See $Results" -ForegroundColor Red; exit 1 }

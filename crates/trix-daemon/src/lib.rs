@@ -1,11 +1,6 @@
 //! The recorder: its state, the dispatcher that drives it, the pipe transport,
 //! the client registry, the tray icon and the hotkeys, and [`run`], which puts
-//! them together.
-//!
-//! A library, with `trix-daemon.exe` as a thin program around it, for three
-//! reasons. `tests/` can drive the transport directly. Code in a bin-only crate
-//! that `main` does not reach yet is dead code to the compiler, however well
-//! tested it is. And from 2.0 on the same recorder runs inside `Trix.exe`.
+//! them together. `Trix.exe --background` is all of it.
 
 pub mod autostart;
 pub mod clients;

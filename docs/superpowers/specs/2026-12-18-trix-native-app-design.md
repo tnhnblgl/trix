@@ -128,7 +128,7 @@ Single Cargo workspace on Rust 1.100.1, pinned with a root `rust-toolchain.toml`
 
 - `trix-proto` — additive changes only (§4).
 - **`trix-pipe` (new library)** — the pipe itself, for both ends: overlapped reads and writes. Both ends used to look every 25 ms whether something had arrived, because a plain pipe handle allows only one operation at a time. That cost 7.9 M cycles/s in the window and 7.1 M in the recorder for each open window, minimised or not (§10).
-- `trix-core`, `trix-daemon` — the recorder. `trix-daemon/src/main.rs` (319 lines: logging, Ctrl+C, shutdown watcher, auto-arm, start order) moves into the library as `run()`. Today's `trix-daemon.exe` and the recorder role both call it.
+- `trix-core`, `trix-daemon` — the recorder. `trix-daemon/src/main.rs` (319 lines: logging, Ctrl+C, shutdown watcher, auto-arm, start order) moves into the library as `run()`, for `trix-daemon.exe` and the recorder role alike. The program of its own went on 2026-12-23: only the gates still used it, and they now try out what people get, `Trix.exe --background`.
 - **`trix-client` (new library)** — today's `trix-ui` Rust half without Tauri: `pipe.rs`, `daemon.rs` (supervisor), `update/`. A window gives it two callbacks and gets told: `Notice` (connected, an event, gone) about the recorder, `UpdateState` about an update. All notices come from one thread, in the order things happened. The old UI used this crate too for as long as it was here, so both behaved the same.
 - **`trix-window` (new library)** — the window. Depends on `trix-client` and `trix-proto`, never on `trix-core` or `trix-daemon`; `scripts/ui-isolation.ps1` checks this crate and `trix-client`.
   - `model`: state and rules in plain Rust, no gpui. Ported from `web/src/lib/*.ts` and `state.svelte.ts` (932 lines) with their tests: trim range and snapping, grid navigation, settings fields and validation, hotkeys, volume, audio input, capabilities, clips, shots, day grouping (new), RAM estimate (new), size and time text, and which key does what on which screen.
@@ -352,8 +352,8 @@ Then per-game settings and uploads, each with its own spec. The Tauri UI with it
 ## 13. Release checklist
 
 - Submit every release's `Trix.exe` to Microsoft for false-positive review (the user does this; a Microsoft account is needed). Reason: on 2026-11-18 Defender quarantined `trix-ui.exe` on the user's machine as `Trojan:Win32/Bearfoos.A!ml`, and Trix is unsigned (SignPath declined). With one exe, a quarantine removes the whole app.
-- The version: `2.0.0-dev` becomes `2.0.0` in `Cargo.toml`. The `daemon-smoke`, `protocol-smoke` and `arm-cycle-leak` gates get `Trix.exe --background` instead of `trix-daemon.exe`.
-- `scripts/window-gates.ps1`: everything that needs the screen. Then once more the update from 1.6.1, by hand and through GitHub, from a temporary repository (§9).
+- The version: `2.0.0-dev` becomes `2.0.0` in `Cargo.toml`. The `daemon-smoke` and `arm-cycle-leak` gates run `Trix.exe --background` since 2026-12-23; `protocol-smoke` has become part of `daemon-smoke`.
+- `scripts/window-gates.ps1`: everything that needs the screen, since 2026-12-23 also the gates of the recorder. Then once more the update from 1.6.1, by hand and through GitHub, from a temporary repository (§9).
 - A trial of the workflow on the branch before that: with `-dev` in the version it does everything but draft the release.
 - `docs/ship/README.txt` is written for 2.0 (2026-12-22). Its "about a quarter of the memory" holds: 68–98 MB against 372–388 MB (§10). Per-game settings and sharing are in it.
 - Decide about code signing before 2.0. Not part of this design; it is the user's decision and may cost money.

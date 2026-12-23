@@ -1084,14 +1084,11 @@ fn open_clips_folder(daemon: &Arc<Daemon>) {
     tracing::debug!(dir = %dir.display(), "opened the clips folder");
 }
 
-/// Opens the window, or the clips folder if there is none.
+/// Opens the window, or the clips folder if the program is no longer where it was
+/// started.
 ///
-/// The fallback is not politeness: `trix-daemon.exe` is a supported thing to
-/// run on its own (it is what the autostart entry runs, and what the smoke
-/// scripts drive), so "Open Trix" has to do something useful on a machine that
-/// has the daemon and no app. A second click is the window's own business: the
-/// program that is already open comes to the front and the new one leaves. This
-/// side always just runs the exe.
+/// A second click is the window's own business: the program that is already open
+/// comes to the front and the new one leaves. This side always just runs the exe.
 fn open_app(daemon: &Arc<Daemon>) {
     let Some(window) = daemon.programs().window().filter(|path| path.exists()) else {
         open_clips_folder(daemon);

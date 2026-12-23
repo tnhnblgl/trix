@@ -68,13 +68,16 @@
     have a different floor -- if this fails on an AMD or NVIDIA machine, verify
     with the tests above before believing it.
 
-    Requires a freshly built daemon:
-        cargo build --release --workspace
-    The binary's timestamp is checked against the newest source file, for the
-    same reason protocol-smoke.ps1 checks it -- a gate that runs green against
-    a stale binary proves nothing.
+    Requires a freshly built program:
+        powershell -File scripts\build-app.ps1
+    The binary's timestamp is checked against the newest source file: a gate that
+    runs green against a stale binary proves nothing.
 
-    Captures the real screen while armed. Saves no clips and writes no config.
+    Records the real screen while armed. Saves no clip, and reads no settings but
+    its own.
+
+.PARAMETER DaemonArgs
+    What the recorder is started with. Trix.exe is also the window without it.
 
 .PARAMETER Cycles
     Arm/disarm round trips. Fewer than 4 cannot establish a slope.
@@ -99,6 +102,7 @@ param(
     [int]$ArmSeconds = 2,
     [int]$SettleSeconds = 12,
     [string]$DaemonPath,
+    [string[]]$DaemonArgs = @('--background'),
     [double]$MaxMbPerCycle = 20,
     [double]$MaxThreadsPerCycle = 1.0,
     [double]$MaxHandlesPerCycle = 15
@@ -109,39 +113,27 @@ $ErrorActionPreference = 'Stop'
 $script:NextId = 1
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-if (-not $DaemonPath) { $DaemonPath = Join-Path $RepoRoot 'target\release\trix-daemon.exe' }
+if (-not $DaemonPath) { $DaemonPath = Join-Path $RepoRoot 'target\app\Trix.exe' }
 
-# --- Freshness ----------------------------------------------------------------
-# Get-NewestSourceFile is extracted from protocol-smoke.ps1 by AST rather than
-# copied, so the two gates cannot drift apart on what "fresh" means. Same
-# technique protocol-smoke-selftest.ps1 uses, for the same reason.
+# --- May it run? --------------------------------------------------------------
 
-$smoke = Join-Path $PSScriptRoot 'protocol-smoke.ps1'
-if (-not (Test-Path -LiteralPath $smoke)) { throw "protocol-smoke.ps1 not found next to this script: $smoke" }
-$ast = [System.Management.Automation.Language.Parser]::ParseFile($smoke, [ref]$null, [ref]$null)
-$fn = $ast.FindAll({ param($n)
-    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-    $n.Name -eq 'Get-NewestSourceFile' }, $true) | Select-Object -First 1
-if (-not $fn) { throw 'Get-NewestSourceFile not found in protocol-smoke.ps1' }
-. ([scriptblock]::Create($fn.Extent.Text))
-
+. (Join-Path $PSScriptRoot 'newest-source.ps1')
+if (Get-Process LogonUI -ErrorAction SilentlyContinue) { throw 'the screen is locked. Unlock it and run this again.' }
 if (-not (Test-Path -LiteralPath $DaemonPath)) {
-    throw "daemon not built: $DaemonPath`nRun: cargo build --release --workspace"
+    throw "not built: $DaemonPath`nRun: powershell -File scripts\build-app.ps1"
 }
 $newestSource = Get-NewestSourceFile -RepoRoot $RepoRoot
 $daemonWrite = (Get-Item -LiteralPath $DaemonPath).LastWriteTime
 if ($daemonWrite -lt $newestSource.LastWriteTime) {
-    throw ("trix-daemon.exe ($daemonWrite) is older than $($newestSource.Name) " +
-           "($($newestSource.LastWriteTime)).`nRun: cargo build --release --workspace")
+    throw ("$(Split-Path -Leaf $DaemonPath) ($daemonWrite) is older than $($newestSource.Name) " +
+           "($($newestSource.LastWriteTime)). Build it again.")
 }
-Write-Host "daemon is fresh (built $daemonWrite, newest source $($newestSource.Name) $($newestSource.LastWriteTime))"
+Write-Host "the program is fresh (built $daemonWrite, newest source $($newestSource.Name) $($newestSource.LastWriteTime))"
 
-# A daemon already running would make the baseline meaningless, and it may be
-# armed and recording for someone. Refuse rather than kill it.
-$running = @(Get-Process -Name 'trix-daemon' -ErrorAction SilentlyContinue)
+# Refused rather than killed: it may be armed and recording for someone.
+$running = @(Get-Process -Name 'Trix', 'trix-daemon', 'trix-ui' -ErrorAction SilentlyContinue)
 if ($running.Count -gt 0) {
-    throw ("trix-daemon is already running (PID $($running.Id -join ', ')). " +
-           "This gate needs a process it started itself. Stop it and re-run.")
+    throw "Trix is already running (PID $($running.Id -join ', ')). Quit it from its tray icon and run this again."
 }
 
 # --- Pipe client --------------------------------------------------------------
@@ -202,12 +194,19 @@ function Get-Sample {
 
 # --- Run ----------------------------------------------------------------------
 
-$outLog = Join-Path $env:TEMP 'trix-arm-cycle-leak.out.log'
-$errLog = Join-Path $env:TEMP 'trix-arm-cycle-leak.err.log'
-foreach ($f in @($outLog, $errLog)) { if (Test-Path $f) { Remove-Item $f -Force } }
+$scratch = Join-Path $env:TEMP "trix-arm-cycle-leak-$PID"
+New-Item -ItemType Directory -Force (Join-Path $scratch 'trix') | Out-Null
+@"
+clip_dir = '$scratch\clips'
+clip_hotkey = "ctrl+alt+shift+f9"
+discord_presence = false
+"@ | Out-File -FilePath (Join-Path $scratch 'trix\config.toml') -Encoding utf8
+$env:APPDATA = $scratch
+$outLog = Join-Path $scratch 'recorder.out.log'
+$errLog = Join-Path $scratch 'recorder.err.log'
 
 Write-Host "starting $DaemonPath"
-$daemon = Start-Process -FilePath $DaemonPath -PassThru -WindowStyle Hidden `
+$daemon = Start-Process -FilePath $DaemonPath -ArgumentList ($DaemonArgs + '-v') -PassThru -WindowStyle Hidden `
     -RedirectStandardOutput $outLog -RedirectStandardError $errLog
 
 $ready = $false
@@ -245,6 +244,9 @@ try {
         Write-Host ("  cycle {0,-3} private {1,7} MB   handles {2,5}   threads {3,3}" -f `
             $i, $s.PrivateMB, $s.Handles, $s.Threads)
     }
+    # Asked to leave, so that its icon goes from the tray as well.
+    $null = Send-TrixCommand -Conn $conn -Cmd 'shutdown'
+    $null = $daemon.WaitForExit(10000)
 }
 finally {
     if ($conn) {
@@ -252,7 +254,7 @@ finally {
         try { $conn.Writer.Dispose() } catch { }
         try { $conn.Pipe.Dispose() } catch { }
     }
-    if (-not $daemon.HasExited) { $daemon.Kill(); $daemon.WaitForExit(5000) }
+    if (-not $daemon.HasExited) { $daemon.Kill(); $null = $daemon.WaitForExit(5000) }
 }
 
 # --- Verdict ------------------------------------------------------------------
@@ -297,4 +299,4 @@ if ($failures.Count -gt 0) {
 }
 
 Write-Host 'LEAK GATE PASSED — an arm/disarm cycle returns what it took' -ForegroundColor Green
-"daemon log: $outLog"
+Remove-Item -Recurse -Force -LiteralPath $scratch -ErrorAction SilentlyContinue

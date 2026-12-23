@@ -134,7 +134,7 @@ fn decode(line: &str) -> Response {
 #[test]
 fn two_requests_written_at_once_both_get_answered() {
     // A private, pid-qualified name with its own prefix: binding
-    // `pipe::PIPE_NAME` would race a real `trix-daemon.exe`, and sharing a
+    // `pipe::PIPE_NAME` would race a real Trix, and sharing a
     // prefix with the other test binaries would let them collide under a
     // parallel runner.
     let name = format!(r"\\.\pipe\trix-roundtrip-test-{}", std::process::id());

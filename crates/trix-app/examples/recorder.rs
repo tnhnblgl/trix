@@ -10,5 +10,5 @@ fn main() -> anyhow::Result<()> {
     run::init_logging();
     let exe = std::env::current_exe()?;
     let helper = std::env::var_os("TRIX_HELPER").context("which program sends the clips?")?;
-    run::run(Programs::single(&exe).sending_with(Path::new(&helper)))
+    run::run(Programs::of(&exe).sending_with(Path::new(&helper)))
 }

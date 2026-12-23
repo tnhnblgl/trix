@@ -518,7 +518,7 @@ mod tests {
         assert!(decode_request("not json at all").is_err());
     }
 
-    /// The app sends this before replacing trix-daemon.exe on disk. It is the
+    /// The app sends this before replacing the program on disk. It is the
     /// only command whose success the caller confirms by watching the process
     /// leave, so it must parse from a bare request with no arguments.
     #[test]

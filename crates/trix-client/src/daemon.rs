@@ -119,7 +119,7 @@ pub(crate) fn after_connection(delay: Duration, lasted: Duration) -> (Duration, 
 /// The pipe is bound with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so while the name
 /// resolves some daemon owns it, no matter who started it or who is talking
 /// to it. The updater has to get this exactly right before it renames
-/// `trix-daemon.exe`.
+/// `Trix.exe`.
 pub fn pipe_exists() -> bool {
     name_exists(PIPE_PATH)
 }
