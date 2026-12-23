@@ -174,7 +174,7 @@ Colours from the boards: background `#0D0E11`, surface `#14161A`, raised `#1B1E2
 
 `stats_seconds` stays in `config.toml` and the protocol for other clients; Trix's own window no longer subscribes to statistics at all.
 
-RAM estimate, from the settings alone: about `replay_seconds × bitrate_kbps / 8` KB, at most the same with the peak bitrate (peak 0 = 1.5× target; CBR has no higher peak). 15 s at 8,000 kbps → "≈ 15 MB of RAM · at most 22.5 MB".
+RAM estimate, from the settings alone: about `(replay_seconds + 3) × (bitrate_kbps + 1536) / 8` KB, at most the same with the peak bitrate (peak 0 = 1.5× target; CBR has no higher peak). The recorder keeps 3 s more than asked for, so that a clip can begin on a keyframe, and the sound without compressing it (1,536 kbit/s); neither was counted before 2026-12-23. 15 s at 8,000 kbps → "≈ 21.5 MB of RAM · at most 30.5 MB".
 
 **Others**: first-run wizard, "recorder stopped" screen, update banner and toasts keep today's behaviour in the Studio look.
 
@@ -272,7 +272,7 @@ A step that fails is logged and tried again on the next start; it never stops Tr
 
 **Rehearsal:** `scripts/update-rehearsal.ps1` runs the updater of 1.6.1 and of 1.3.0, taken out of git with nothing changed but the address, against a server on the same computer that answers like GitHub. All of it passed on 2026-12-22, a failed update and unzipping by hand included.
 
-**Release gate:** rehearse the whole 1.6.1 → 2.0 update with the 1.6.1 update code, changed only to point at a temporary GitHub repository the user creates. Also rehearse an older 1.x version, a failed and rolled-back update, and unzipping by hand over an old folder.
+**Release gate:** the rehearsal above. Doing it once more through GitHub, from a temporary repository, was planned as well; the user decided against that on 2026-12-23. Instead, the user's own 1.6.1 is the first to update once 2.0 is published, so that a release that fails there can be taken back at once.
 
 ## 10. Performance limits
 
@@ -352,14 +352,14 @@ Then per-game settings and uploads, each with its own spec. The Tauri UI with it
 ## 13. Release checklist
 
 - Submit every release's `Trix.exe` to Microsoft for false-positive review (the user does this; a Microsoft account is needed). Reason: on 2026-11-18 Defender quarantined `trix-ui.exe` on the user's machine as `Trojan:Win32/Bearfoos.A!ml`, and Trix is unsigned (SignPath declined). With one exe, a quarantine removes the whole app.
-- The version: `2.0.0-dev` becomes `2.0.0` in `Cargo.toml`. The `daemon-smoke` and `arm-cycle-leak` gates run `Trix.exe --background` since 2026-12-23; `protocol-smoke` has become part of `daemon-smoke`.
-- `scripts/window-gates.ps1`: everything that needs the screen, since 2026-12-23 also the gates of the recorder. Then once more the update from 1.6.1, by hand and through GitHub, from a temporary repository (§9).
-- A trial of the workflow on the branch before that: with `-dev` in the version it does everything but draft the release.
+- The version: `2.0.0` in `Cargo.toml` since 2026-12-23. The `daemon-smoke` and `arm-cycle-leak` gates run `Trix.exe --background` since 2026-12-23; `protocol-smoke` has become part of `daemon-smoke`.
+- `scripts/window-gates.ps1`: everything that needs the screen, since 2026-12-23 also the gates of the recorder. They passed that day.
+- No trial of the workflow (the user, 2026-12-23): the real run only drafts a release as well, and the user looks at the draft before publishing it. Right after that, the user's own 1.6.1 updates first (§9).
 - `docs/ship/README.txt` is written for 2.0 (2026-12-22). Its "about a quarter of the memory" holds: 68–98 MB against 372–388 MB (§10). Per-game settings and sharing are in it.
 - Decide about code signing before 2.0. Not part of this design; it is the user's decision and may cost money.
-- README: new size (13.5 MB for the one program, 6.1 MB as a zip; the three of 1.6.1 are 8.7 MB) and new measurements (§10). How to install and build it, and the numbers of lines and crates, are those of 2.0 since 2026-12-22.
+- README: written for 2.0 on 2026-12-23, with its size (14.3 MB for the one program, 6.6 MB as a zip; the three of 1.6.1 are 8.7 MB), the measurements of §10 and the threads the code really has.
 - Both zips, `SHA256SUMS.txt` covering both, version info and icon in the exe.
-- The new logo everywhere the old one is: exe icon, title bar, README, and the Discord application that the profile card takes its picture from (the user uploads it there).
+- The new logo everywhere the old one is: exe icon, title bar, README, and the Discord application that the profile card takes its picture from (the user uploads it there). Done on 2026-12-23.
 
 ## 14. Per-game settings — own spec, built
 

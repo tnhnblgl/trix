@@ -100,4 +100,4 @@ Results on 2026-12-22: 63 checks, all passed, in a minute and a half. The update
 - [x] README, spec §9, memory, this plan's results.
 - [x] Report to the user in Turkish, with a short hand test.
 - [x] The rehearsal with the real window: in step 8, 29 checks passed.
-- [ ] Before the release: once through GitHub, with a temporary repository (spec §9 and §13).
+- [x] Before the release: once through GitHub, with a temporary repository. Dropped by the user on 2026-12-23 (spec §9).
