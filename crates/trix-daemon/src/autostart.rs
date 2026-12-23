@@ -81,8 +81,8 @@ fn open_key(path: &str, access: REG_SAM_FLAGS) -> Result<Key> {
 }
 
 /// Opens `path`, creating it if it is not there. Only the write path needs
-/// this: the real Run key always exists, but a test's scratch key does not,
-/// and creating on demand is what lets the key path be a parameter at all.
+/// this: an account that has never had an entry may have no Run key yet, and a
+/// test's scratch key is not there either.
 fn create_key(path: &str) -> Result<Key> {
     let mut key = HKEY::default();
     let status = unsafe {
@@ -348,8 +348,13 @@ mod tests {
     /// The test above is safe *because* a missing key reads as off — which
     /// means a typo in [`RUN_KEY`] would make autostart silently report off
     /// forever and never fail a test. This is the check that catches that.
+    ///
+    /// The key itself may be missing, as on GitHub's computers: it comes with
+    /// the first entry. What it lies in is always there.
     #[test]
-    fn the_key_the_daemon_writes_to_actually_exists() {
-        open_key(RUN_KEY, KEY_READ).expect("HKCU Run did not open for reading");
+    fn the_key_the_daemon_writes_to_is_the_one_windows_reads() {
+        let (above, key) = RUN_KEY.rsplit_once('\\').unwrap();
+        open_key(above, KEY_READ).expect("HKCU CurrentVersion did not open for reading");
+        assert_eq!(key, "Run");
     }
 }

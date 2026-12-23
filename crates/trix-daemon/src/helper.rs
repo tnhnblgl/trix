@@ -151,7 +151,10 @@ pub(crate) mod tests {
     use std::time::Instant;
 
     use trix_proto::share::Secret;
-    use windows::Win32::System::Threading::{GetPriorityClass, NORMAL_PRIORITY_CLASS};
+    use windows::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass, IDLE_PRIORITY_CLASS,
+        NORMAL_PRIORITY_CLASS,
+    };
 
     use super::*;
 
@@ -299,8 +302,12 @@ pub(crate) mod tests {
         let helper = Helper::start(&scripts.sender(), &order()).unwrap();
         let process = helper.process();
         assert!(speed::is_behind(process.handle()), "it may have the big cores");
+        // Windows hands a low class on to whatever is started, and GitHub runs the
+        // tests in one.
+        let own = unsafe { GetPriorityClass(GetCurrentProcess()) };
+        let low = [IDLE_PRIORITY_CLASS.0, BELOW_NORMAL_PRIORITY_CLASS.0].contains(&own);
         let class = unsafe { GetPriorityClass(process.handle()) };
-        assert_eq!(class, NORMAL_PRIORITY_CLASS.0);
+        assert_eq!(class, if low { own } else { NORMAL_PRIORITY_CLASS.0 });
     }
 
     #[test]

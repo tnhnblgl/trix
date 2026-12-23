@@ -273,8 +273,9 @@ try {
     Write-Host 'Tests' -ForegroundColor Cyan
     if ($SkipTests) { Write-Host '  [SKIP] all of them -- -SkipTests' -ForegroundColor Yellow }
     else {
-        # Not piped: see above.
-        cargo test --workspace --locked
+        # Not piped: see above. All of them, so that one red run on GitHub names
+        # everything that is wrong.
+        cargo test --workspace --locked --no-fail-fast
         Require 'cargo test --workspace' ($LASTEXITCODE -eq 0) "exit code $LASTEXITCODE"
     }
 

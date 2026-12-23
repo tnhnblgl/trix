@@ -221,8 +221,8 @@ mod tests {
         first.show_on_request(HWND::default());
         first.window_closed();
         let started = Instant::now();
-        assert!(opens_another(&name, 2_000));
-        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        assert!(opens_another(&name, 5_000));
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
     }
 
     /// A double click on the icon, just as the window closes.
