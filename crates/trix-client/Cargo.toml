@@ -13,7 +13,11 @@ semver = "1"
 sha2 = "0.10"
 # `native-tls` rather than `rustls`: on Windows it resolves to schannel and uses
 # the certificate store the OS already maintains, which is both smaller and
-# correct on machines with a corporate trust root.
+# correct on machines with a corporate trust root. That last part is up to
+# `RootCerts::PlatformVerifier` in `src/update/download.rs`: the feature brings a
+# list of certificates of its own along, and trusts that by default. There is a
+# `native-tls-no-default` without the list, but with it alone ureq 3.4 has no
+# encryption at all and panics.
 ureq = { version = "3", default-features = false, features = ["native-tls"] }
 # Reading the release zip, and nothing else. `default-features = false` drops
 # AES, bzip2, zstd, lzma, xz, ppmd and deflate64 -- a `ZipFile::CreateFromDirectory`

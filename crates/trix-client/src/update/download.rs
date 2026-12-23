@@ -104,6 +104,9 @@ const MAX_REDIRECTS: u8 = 5;
 /// since the update check runs when the app opens, it takes the app with it.
 /// That shipped in 0.4.0 and 0.5.0.
 ///
+/// `RootCerts::PlatformVerifier` leaves it to Windows which certificates are
+/// good. It has to be named as well, whatever the Cargo feature says.
+///
 /// `max_redirects(0)` lives here for the same reason -- one place, applied to
 /// every request -- and is explained at [`get`].
 fn agent() -> &'static ureq::Agent {
@@ -111,7 +114,10 @@ fn agent() -> &'static ureq::Agent {
     AGENT.get_or_init(|| {
         ureq::Agent::config_builder()
             .tls_config(
-                ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).build(),
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::NativeTls)
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
             )
             .max_redirects(0)
             .build()
@@ -429,6 +435,37 @@ mod tests {
     #[test]
     fn the_agent_asks_for_the_tls_backend_that_is_linked() {
         assert_eq!(agent().config().tls_config().provider(), ureq::tls::TlsProvider::NativeTls);
+    }
+
+    /// Windows decides which certificates are good. `ureq`'s default is a list
+    /// of its own inside the program, and behind a virus scanner that looks into
+    /// encrypted connections, whose certificate only Windows knows, no update
+    /// was ever found.
+    #[test]
+    fn the_agent_trusts_what_windows_trusts() {
+        let config = agent().config();
+        let trusted = config.tls_config().root_certs();
+        assert!(matches!(trusted, ureq::tls::RootCerts::PlatformVerifier), "{trusted:?}");
+    }
+
+    /// The two settings above are worth nothing if the encryption itself was
+    /// not built in, which is what a Cargo feature with a promising name
+    /// (`native-tls-no-default`) does. It takes a connection to notice, but not
+    /// one to the internet: whatever happens to this one, it has to come back
+    /// as an error.
+    #[test]
+    fn an_encrypted_connection_is_tried_and_does_not_panic() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hello = std::thread::spawn(move || {
+            let mut first = [0u8; 1];
+            let (mut stream, _) = listener.accept().unwrap();
+            std::io::Read::read_exact(&mut stream, &mut first).unwrap();
+            first[0]
+        });
+        assert!(agent().get(format!("https://127.0.0.1:{port}/")).call().is_err());
+        // 0x16 is how every encrypted connection begins.
+        assert_eq!(hello.join().unwrap(), 0x16);
     }
 
     /// `get` turns redirects off at the transport and follows each `Location`
