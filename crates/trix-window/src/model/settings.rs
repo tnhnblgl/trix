@@ -364,10 +364,18 @@ pub fn rests(key: &str, config: &Config) -> bool {
     }
 }
 
-/// "≈ 15 MB of RAM · at most 22.5 MB": what the replay buffer takes, worked out
-/// from the settings alone.
+/// What the recorder keeps beside the seconds that are asked for, so that a clip
+/// can begin on a keyframe (`KEYFRAME_MARGIN_100NS` in `trix-core`).
+const MARGIN_SECONDS: u64 = 3;
+
+/// The sound in the replay buffer, in kbit/s: 48 kHz, 16 bits, two channels. It
+/// is compressed only when a clip is saved.
+const SOUND_KBPS: u64 = 48 * 16 * 2;
+
+/// "≈ 21.5 MB of RAM · at most 30.5 MB": what the replay buffer takes, worked
+/// out from the settings alone.
 pub fn memory(config: &Config) -> String {
-    let seconds = u64::from(number(config, "replay_seconds"));
+    let seconds = u64::from(number(config, "replay_seconds")) + MARGIN_SECONDS;
     let target = u64::from(number(config, "bitrate_kbps"));
     let peak = match u64::from(number(config, "max_bitrate_kbps")) {
         _ if words(config, "rate_control") == "cbr" => target,
@@ -383,12 +391,13 @@ pub fn memory(config: &Config) -> String {
         format!("{}{decimal}\u{a0}{}", tenths / 10, if gigabytes { "GB" } else { "MB" })
     };
     let nearest = |value: u64, unit: u64| (value + unit / 2) / unit;
-    let about = format!("≈ {} of RAM", write(seconds * target / 8, nearest));
+    let size = |video: u64| seconds * (video + SOUND_KBPS) / 8;
+    let about = format!("≈ {} of RAM", write(size(target), nearest));
     if peak <= target {
         return about;
     }
     // Rounded down it would not be the most.
-    format!("{about} · at most {}", write(seconds * peak / 8, u64::div_ceil))
+    format!("{about} · at most {}", write(size(peak), u64::div_ceil))
 }
 
 /// Bitrates that have a name, in kbit/s.
@@ -707,18 +716,18 @@ mod tests {
                 "rate_control": rate,
             })))
         };
-        assert_eq!(of(15, 8000, 0, "vbr"), "≈ 15\u{a0}MB of RAM · at most 22.5\u{a0}MB");
-        assert_eq!(of(15, 8000, 10_000, "vbr"), "≈ 15\u{a0}MB of RAM · at most 18.8\u{a0}MB");
-        assert_eq!(of(15, 8000, 0, "cbr"), "≈ 15\u{a0}MB of RAM");
+        assert_eq!(of(15, 8000, 0, "vbr"), "≈ 21.5\u{a0}MB of RAM · at most 30.5\u{a0}MB");
+        assert_eq!(of(15, 8000, 10_000, "vbr"), "≈ 21.5\u{a0}MB of RAM · at most 26\u{a0}MB");
+        assert_eq!(of(15, 8000, 0, "cbr"), "≈ 21.5\u{a0}MB of RAM");
         assert_eq!(
             of(15, 8000, 4000, "vbr"),
-            "≈ 15\u{a0}MB of RAM",
+            "≈ 21.5\u{a0}MB of RAM",
             "a peak below the target is none"
         );
-        assert_eq!(of(600, 20_000, 0, "vbr"), "≈ 1.5\u{a0}GB of RAM · at most 2.3\u{a0}GB");
-        assert_eq!(of(600, 200_000, 200_000, "vbr"), "≈ 15\u{a0}GB of RAM");
-        assert_eq!(of(1, 1000, 0, "cbr"), "≈ 0.1\u{a0}MB of RAM");
-        assert_eq!(memory(&Config::new()), "≈ 0\u{a0}MB of RAM");
+        assert_eq!(of(600, 20_000, 0, "vbr"), "≈ 1.6\u{a0}GB of RAM · at most 2.4\u{a0}GB");
+        assert_eq!(of(600, 200_000, 200_000, "vbr"), "≈ 15.2\u{a0}GB of RAM");
+        assert_eq!(of(1, 1000, 0, "cbr"), "≈ 1.3\u{a0}MB of RAM");
+        assert_eq!(memory(&Config::new()), "≈ 0.6\u{a0}MB of RAM");
     }
 
     #[test]

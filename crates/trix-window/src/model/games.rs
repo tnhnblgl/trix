@@ -173,7 +173,7 @@ mod tests {
         let config =
             in_force(&sample(), &game(json!({ "replay_seconds": 60, "bitrate_kbps": 20_000 })));
         assert_eq!((&config["fps"], &config["replay_seconds"]), (&json!(60), &json!(60)));
-        assert_eq!(memory(&config), "≈ 150\u{a0}MB of RAM · at most 225\u{a0}MB");
+        assert_eq!(memory(&config), "≈ 169.6\u{a0}MB of RAM · at most 248.4\u{a0}MB");
     }
 
     #[test]
