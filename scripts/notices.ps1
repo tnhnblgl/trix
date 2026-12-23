@@ -97,7 +97,9 @@ function Get-Names { param($Of) $names = @($Of | ForEach-Object { "$($_.Name) $(
 
 $rule = '-' * 72
 $text = New-Object System.Text.StringBuilder
-function Add { param([string]$Block) $null = $text.Append($Block.Trim("`n")).Append("`n`n") }
+# What is written down in this script has the line endings that git gave it, and on
+# GitHub's computer those are the ones of Windows.
+function Add { param([string]$Block) $null = $text.Append(($Block -replace "`r`n", "`n").Trim("`n")).Append("`n`n") }
 function Add-Title { param([string]$Title) Add "$rule`n$Title`n$rule" }
 
 Add (Read-Text (Join-Path $RepoRoot 'docs\ship\icons-notice.txt'))
@@ -167,6 +169,14 @@ if ($free.Count -gt 0) { Add-Title "Given away by their authors (Unlicense):`n`n
 $new = $text.ToString().TrimEnd() + "`n"
 $is = if (Test-Path -LiteralPath $target) { Read-Text $target } else { '' }
 if ($new -ceq $is) { Write-Host "THIRD-PARTY-NOTICES.txt is up to date  [$(@($libraries).Count) libraries]"; exit 0 }
-if ($Check) { Write-Host 'THIRD-PARTY-NOTICES.txt is out of date. Run scripts\notices.ps1 and look at what has changed.' -ForegroundColor Red; exit 1 }
+if ($Check) {
+    Write-Host 'THIRD-PARTY-NOTICES.txt is out of date. Run scripts\notices.ps1 and look at what has changed.' -ForegroundColor Red
+    $before = @($is -split "`n"); $now = @($new -split "`n")
+    $at = 0
+    while ($at -lt $before.Count -and $at -lt $now.Count -and $before[$at] -ceq $now[$at]) { $at++ }
+    function Show { param($Lines) if ($at -lt $Lines.Count) { ConvertTo-Json $Lines[$at] } else { 'nothing' } }
+    Write-Host "Line $($at + 1) says $(Show $before) and should say $(Show $now)."
+    exit 1
+}
 [System.IO.File]::WriteAllText($target, $new, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "wrote THIRD-PARTY-NOTICES.txt  [$(@($libraries).Count) libraries, $([math]::Round($new.Length / 1KB)) KB]"
