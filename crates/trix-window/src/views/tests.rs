@@ -267,6 +267,13 @@ fn can(node: &Value, action: &str) -> bool {
     node["on_action"].as_array().is_some_and(|all| all.iter().any(|one| one == action))
 }
 
+/// To something that says whether it is selected, Windows offers a screen reader no way
+/// to press it, unless it is one of several to choose from.
+fn can_be_pressed(node: &Value) -> bool {
+    let one_of_several = ["ListBoxOption", "ListItem", "Tab"].map(Value::from);
+    node["selected"].is_null() || one_of_several.contains(&node["role"])
+}
+
 /// Everything that can be clicked has a name of its own, and is clicked where it is and
 /// not where it was: see `in_sight`.
 #[gpui::test]
@@ -291,6 +298,7 @@ fn a_screen_reader_can_press_what_it_reads(cx: &mut TestAppContext) {
             if can(&node, "Click") && !other {
                 let name = node["label"].as_str().unwrap_or_default();
                 assert!(!name.is_empty() && can(&node, "ScrollIntoView"), "{screen}: {node}");
+                assert!(can_be_pressed(&node), "{screen}: {node}");
                 // Two clips may have the same title.
                 let is_own = names.insert((node["role"].to_string(), name.to_string()))
                     || name == twice

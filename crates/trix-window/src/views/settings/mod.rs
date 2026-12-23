@@ -520,7 +520,8 @@ impl Settings {
         let link = |section: Section| {
             let open = section == here;
             control(name_of_link(section), Role::Link, section.name())
-                .aria_selected(open)
+                // Not `aria_selected`: a screen reader cannot press a link that has it.
+                .when(open, |link| link.aria_description("You are here"))
                 .px(px(S3))
                 .py(px(S2))
                 .rounded(px(RADIUS_CONTROL))
