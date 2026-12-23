@@ -4,6 +4,7 @@ use serde_json::Value;
 
 use crate::game::Game;
 use crate::message::Request;
+use crate::share::{Part, Secret};
 
 /// Page size when `library.list` omits `limit`.
 pub const DEFAULT_LIST_LIMIT: usize = 50;
@@ -55,7 +56,8 @@ pub enum Command {
         clip_id: String,
     },
     /// Every keyframe position in a clip, in milliseconds. The trim bar draws
-    /// a tick at each one and snaps the in-point to them (spec §6.3).
+    /// a tick at each one and snaps the in-point to them (spec §6.3). With
+    /// them, how many bytes of the file come before each.
     LibraryKeyframes {
         clip_id: String,
     },
@@ -120,6 +122,38 @@ pub enum Command {
     /// Plays the configured clip sound once, so the user can hear what they
     /// just chose without saving a clip.
     SoundTest,
+    /// The channel, the server's boost level, and what is on its way.
+    ShareGet,
+    /// Asks Discord about the address of a webhook, and shares there from then
+    /// on. The channel before it stays if Discord does not know the new one.
+    ShareConnect {
+        address: Secret,
+    },
+    ShareDisconnect,
+    /// The server's boost level, which Discord does not tell.
+    ShareSet {
+        boost_level: u8,
+    },
+    /// Sends a clip, or a part of it, and with `shrink` makes it fit first.
+    /// Answered at once: how it goes comes as `share_changed`, and once it is
+    /// there as `clip_changed`.
+    ShareSend {
+        clip_id: String,
+        shrink: bool,
+        part: Option<Part>,
+    },
+    /// A link to the video that was posted, and until when it works.
+    ShareLink {
+        clip_id: String,
+    },
+    /// Stops sending a clip, or forgets that it could not be sent.
+    ShareCancel {
+        clip_id: String,
+    },
+    /// Deletes the post of a clip. The clip itself stays.
+    ShareDelete {
+        clip_id: String,
+    },
     /// Ends the daemon process. Answered before the process exits, so the
     /// caller can tell a clean shutdown from a crashed socket.
     Shutdown,
@@ -199,6 +233,26 @@ impl Command {
             "folder.pick" => Self::FolderPick,
             "sound.pick" => Self::SoundPick,
             "sound.test" => Self::SoundTest,
+            "share.get" => Self::ShareGet,
+            "share.connect" => Self::ShareConnect { address: Secret(str_arg(req, "address")?) },
+            "share.disconnect" => Self::ShareDisconnect,
+            "share.set" => Self::ShareSet {
+                boost_level: match u64_arg(req, "boost_level")? {
+                    // It raises nothing.
+                    0 | 1 => 0,
+                    2 => 2,
+                    3 => 3,
+                    other => return Err(format!("share.set: there is no boost level {other}")),
+                },
+            },
+            "share.send" => Self::ShareSend {
+                clip_id: str_arg(req, "clip_id")?,
+                shrink: bool_arg(req, "shrink")?,
+                part: part(req)?,
+            },
+            "share.link" => Self::ShareLink { clip_id: str_arg(req, "clip_id")? },
+            "share.cancel" => Self::ShareCancel { clip_id: str_arg(req, "clip_id")? },
+            "share.delete" => Self::ShareDelete { clip_id: str_arg(req, "clip_id")? },
             "shutdown" => Self::Shutdown,
             other => return Err(format!("unknown command {other:?}")),
         })
@@ -225,6 +279,18 @@ fn u64_arg(req: &Request, key: &str) -> Result<u64, String> {
         .get(key)
         .and_then(Value::as_u64)
         .ok_or_else(|| format!("{} requires a non-negative integer {key:?}", req.cmd))
+}
+
+/// Both ends of it, or neither.
+fn part(req: &Request) -> Result<Option<Part>, String> {
+    if !["start_ms", "end_ms"].iter().any(|key| req.args.contains_key(*key)) {
+        return Ok(None);
+    }
+    let part = Part { start_ms: u64_arg(req, "start_ms")?, end_ms: u64_arg(req, "end_ms")? };
+    if part.start_ms >= part.end_ms {
+        return Err(format!("{}: the part ends before it starts", req.cmd));
+    }
+    Ok(Some(part))
 }
 
 /// An absent argument means `default`; a present one that is not a
@@ -355,6 +421,67 @@ mod tests {
             let error = parse(line).1.expect_err(line);
             assert!(error.contains("games.") && error.contains(missing), "{line}: {error}");
         }
+    }
+
+    #[test]
+    fn the_sharing_commands_parse_with_their_arguments() {
+        let id = || "20261222_211405".to_string();
+        let send = |shrink, part| Command::ShareSend { clip_id: id(), shrink, part };
+        let part = Some(Part { start_ms: 9400, end_ms: 20900 });
+        let clip = json!({"clip_id": id()});
+        for (cmd, args, expected) in [
+            ("share.get", json!({}), Command::ShareGet),
+            (
+                "share.connect",
+                json!({"address": "https://…"}),
+                Command::ShareConnect { address: Secret("https://…".to_string()) },
+            ),
+            ("share.disconnect", json!({}), Command::ShareDisconnect),
+            ("share.set", json!({"boost_level": 3}), Command::ShareSet { boost_level: 3 }),
+            // The same as none, so it is kept as none.
+            ("share.set", json!({"boost_level": 1}), Command::ShareSet { boost_level: 0 }),
+            ("share.send", json!({"clip_id": id(), "shrink": true}), send(true, None)),
+            (
+                "share.send",
+                json!({"clip_id": id(), "shrink": false, "start_ms": 9400, "end_ms": 20900}),
+                send(false, part),
+            ),
+            ("share.link", clip.clone(), Command::ShareLink { clip_id: id() }),
+            ("share.cancel", clip.clone(), Command::ShareCancel { clip_id: id() }),
+            ("share.delete", clip, Command::ShareDelete { clip_id: id() }),
+        ] {
+            assert_eq!(Command::parse(&req(cmd, args)), Ok(expected));
+        }
+    }
+
+    #[test]
+    fn a_sharing_command_that_makes_no_sense_is_refused() {
+        for (cmd, args, said) in [
+            ("share.connect", json!({}), "address"),
+            ("share.set", json!({"boost_level": 4}), "4"),
+            ("share.set", json!({"boost_level": "2"}), "boost_level"),
+            ("share.send", json!({"clip_id": "a"}), "shrink"),
+            ("share.send", json!({"clip_id": "a", "shrink": false, "start_ms": 1}), "end_ms"),
+            ("share.send", json!({"clip_id": "a", "shrink": false, "end_ms": 1}), "start_ms"),
+            (
+                "share.send",
+                json!({"clip_id": "a", "shrink": false, "start_ms": 2, "end_ms": 2}),
+                "part",
+            ),
+            ("share.link", json!({}), "clip_id"),
+        ] {
+            let error = Command::parse(&req(cmd, args.clone())).expect_err(cmd);
+            assert!(error.contains(cmd) && error.contains(said), "{cmd} {args}: {error}");
+        }
+    }
+
+    /// The address is in this one, and commands are the kind of thing that gets
+    /// logged one day.
+    #[test]
+    fn the_address_of_a_channel_does_not_show_in_the_command() {
+        let args = json!({"address": "https://discord.com/api/webhooks/123/token"});
+        let command = Command::parse(&req("share.connect", args)).unwrap();
+        assert_eq!(format!("{command:?}"), "ShareConnect { address: Secret }");
     }
 
     #[test]

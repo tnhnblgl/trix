@@ -333,6 +333,15 @@ where
     }
 }
 
+/// What a request that takes long has to wait for. Two of a client that wait for
+/// the same are answered one after the other. A clip is not saved later because
+/// the internet is slow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    Recorder,
+    Internet,
+}
+
 /// What the transport needs from the daemon: turn one request into one
 /// response, and learn each client's id so events can be routed to it.
 pub trait ClientHandler {
@@ -345,9 +354,9 @@ pub trait ClientHandler {
     fn client_disconnected(&self, client: u64);
     fn dispatch(&self, client: u64, request: &trix_proto::Request) -> trix_proto::Response;
 
-    /// Whether `dispatch` may need seconds for this request, or minutes. Other
-    /// requests of the same client are then answered beside it.
-    fn takes_long(&self, request: &trix_proto::Request) -> bool;
+    /// What this request waits for, if `dispatch` may need seconds for it, or
+    /// minutes. Other requests of the same client are then answered beside it.
+    fn takes_long(&self, request: &trix_proto::Request) -> Option<Lane>;
 
     /// This client's eviction flag, if the handler keeps one. Set by the
     /// registry when a broadcast overflows the client's queue and its entry is
@@ -437,7 +446,7 @@ struct Session {
 impl Session {
     /// Reads requests and answers them, one after the other, until the client
     /// leaves or is given up on. What takes long is answered on threads in
-    /// `scope`, also one after the other.
+    /// `scope`, one after the other in each [`Lane`].
     fn answer<'scope, H: ClientHandler + Sync>(
         &'scope self,
         read: ReadHalf,
@@ -446,7 +455,8 @@ impl Session {
     ) {
         let mut reader = BufReader::new(read);
         let mut line = String::new();
-        let mut last_long: Option<ScopedJoinHandle<'scope, ()>> = None;
+        let mut last_recorder: Option<ScopedJoinHandle<'scope, ()>> = None;
+        let mut last_internet = None;
         while !self.is_evicted() {
             match read_line_capped(&mut reader, &mut line) {
                 Ok(false) => break, // clean EOF
@@ -471,8 +481,12 @@ impl Session {
 
             let request = decode_request(&line);
             if let Ok(request) = &request
-                && handler.takes_long(request)
+                && let Some(lane) = handler.takes_long(request)
             {
+                let last_long = match lane {
+                    Lane::Recorder => &mut last_recorder,
+                    Lane::Internet => &mut last_internet,
+                };
                 let (request, before) = (request.clone(), last_long.take());
                 let work = move || {
                     if let Some(before) = before {
@@ -484,7 +498,7 @@ impl Session {
                 };
                 let thread = std::thread::Builder::new().name("trix-client-long".into());
                 if let Ok(started) = thread.spawn_scoped(scope, work) {
-                    last_long = Some(started);
+                    *last_long = Some(started);
                     continue;
                 }
             }

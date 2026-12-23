@@ -593,7 +593,7 @@ mod tests {
         assert_eq!(ask.request().0, "shots.list");
         assert_eq!(ask.request().1["limit"], 500);
         shots.answered(&ask, page(&[A, B], 2));
-        assert_eq!(shots.summary(), "2 screenshots · 2.0 MB");
+        assert_eq!(shots.summary(), "2 screenshots · 2.0\u{a0}MB");
 
         // One was deleted in the Explorer meanwhile.
         let ask = asked(&shots.opened(Instant::now()));
@@ -663,7 +663,7 @@ mod tests {
         assert_eq!(shots.nothing(start + PATIENCE), Nothing::Loading);
         shots.answered(&ask, page(&[], 0));
         assert_eq!(shots.nothing(start), Nothing::NoShots);
-        assert_eq!(shots.summary(), "0 screenshots · 0 B");
+        assert_eq!(shots.summary(), "0 screenshots · 0\u{a0}B");
 
         let ask = asked(&shots.retry());
         shots.answered(&ask, Some(Err("The disk is on fire.".to_string())));

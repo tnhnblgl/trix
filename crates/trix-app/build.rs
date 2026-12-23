@@ -11,9 +11,10 @@
 
 use std::path::Path;
 
-/// What of Windows only the window uses. The recorder is the same program, and would
-/// have all of them in its memory for nothing: two megabytes, while a game runs.
-const FOR_THE_WINDOW: [&str; 12] = [
+/// What of Windows only the window uses, or what sends a clip. The recorder is the same
+/// program, and would have all of them in its memory for nothing: two megabytes, while a
+/// game runs.
+const NOT_FOR_THE_RECORDER: [&str; 12] = [
     "comctl32",
     "crypt32",
     "dcomp",
@@ -30,7 +31,7 @@ const FOR_THE_WINDOW: [&str; 12] = [
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    for library in FOR_THE_WINDOW {
+    for library in NOT_FOR_THE_RECORDER {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{library}.dll");
     }
     // What loads them.

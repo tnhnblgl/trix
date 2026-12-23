@@ -1,8 +1,4 @@
 //! `games.toml`: the games that have recording settings of their own.
-//!
-//! Beside `config.toml` and not in it. That file is refused as a whole over a
-//! key it does not know, so a Trix from before there were games would lose
-//! every setting of somebody who goes back to it.
 
 use std::path::{Path, PathBuf};
 
@@ -10,10 +6,11 @@ use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use trix_proto::Game;
 
-/// Where the list lives, given where the settings do. Derived, so that a test
-/// with settings of its own has a list of its own too.
+use crate::beside;
+
+/// Where the list lives, given where the settings do.
 pub fn path(config_path: &Path) -> PathBuf {
-    config_path.with_file_name("games.toml")
+    beside::beside(config_path, "games.toml")
 }
 
 #[derive(Deserialize)]
@@ -32,11 +29,7 @@ struct Written<'a> {
 /// People edit it by hand, so an entry that is no game is left out and the rest
 /// counts. What the settings in an entry are worth is not decided here.
 pub fn load(path: &Path) -> Result<Vec<Game>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
+    let Some(text) = beside::read(path)? else { return Ok(Vec::new()) };
     let read: Read =
         toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     let mut games = Vec::with_capacity(read.games.len());
@@ -49,28 +42,10 @@ pub fn load(path: &Path) -> Result<Vec<Game>> {
     Ok(games)
 }
 
-/// Writes the whole list to a file beside `path` and puts that in its place, so
-/// a crash in between costs nobody their games.
+/// Writes down the whole list.
 pub fn save(path: &Path, games: &[Game]) -> Result<()> {
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder)
-            .with_context(|| format!("creating {}", folder.display()))?;
-    }
     let text = toml::to_string_pretty(&Written { games }).context("writing down the games")?;
-    let new = path.with_extension("toml.new");
-    std::fs::write(&new, text).with_context(|| format!("writing {}", new.display()))?;
-    std::fs::rename(&new, path).with_context(|| format!("renaming into {}", path.display()))
-}
-
-/// Moves a file nobody could read out of the way of the next one, and says
-/// where it is now: somebody typed what is in there. `None` if it is gone.
-pub fn set_aside(path: &Path) -> Result<Option<PathBuf>> {
-    let aside = path.with_extension("toml.unreadable");
-    match std::fs::rename(path, &aside) {
-        Ok(()) => Ok(Some(aside)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("moving {} out of the way", path.display())),
-    }
+    beside::write(path, &text)
 }
 
 #[cfg(test)]
@@ -80,25 +55,15 @@ mod tests {
     use super::*;
 
     /// A folder of its own for each test, gone when the test is over.
-    struct Scratch(PathBuf);
+    struct Scratch(beside::tests::Scratch);
 
     impl Scratch {
         fn new(name: &str) -> Self {
-            let folder =
-                std::env::temp_dir().join(format!("trix-games-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&folder);
-            std::fs::create_dir_all(&folder).unwrap();
-            Self(folder)
+            Self(beside::tests::Scratch::new(&format!("games-{name}")))
         }
 
         fn file(&self) -> PathBuf {
-            path(&self.0.join("config.toml"))
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            path(&self.0.config())
         }
     }
 
@@ -132,8 +97,6 @@ mod tests {
         // Once more over the file that is there.
         save(&scratch.file(), &games[1..]).unwrap();
         assert_eq!(load(&scratch.file()).unwrap(), games[1..]);
-        let left: Vec<_> = std::fs::read_dir(&scratch.0).unwrap().flatten().collect();
-        assert_eq!(left.len(), 1, "nothing is left lying about: {left:?}");
     }
 
     /// The form of it, which people will type themselves.
@@ -177,9 +140,9 @@ name = "Hades II"
         let error = format!("{:#}", load(&scratch.file()).expect_err("this is no TOML"));
         assert!(error.contains("games.toml"), "the message names the file: {error}");
 
-        let aside = set_aside(&scratch.file()).unwrap().expect("it was there");
+        let aside = beside::set_aside(&scratch.file()).unwrap().expect("it was there");
         assert_eq!(std::fs::read_to_string(aside).unwrap(), "[[games]\nexe = ");
         assert_eq!(load(&scratch.file()).unwrap(), []);
-        assert_eq!(set_aside(&scratch.file()).unwrap(), None, "now it is not");
+        assert_eq!(beside::set_aside(&scratch.file()).unwrap(), None, "now it is not");
     }
 }

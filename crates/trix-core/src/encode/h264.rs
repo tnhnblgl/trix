@@ -73,7 +73,7 @@ impl Drop for H264Encoder {
     /// moment after it had begun. Telling the encoder to drain or to flush does
     /// not help, because it answers before that thread is done.
     fn drop(&mut self) {
-        if !self.finish() {
+        if !self.finish(&mut |_| {}) {
             tracing::warn!(
                 pictures = self.frames_in.saturating_sub(self.packets_out),
                 "the encoder is shut down with pictures still inside"
@@ -127,6 +127,16 @@ impl H264Encoder {
         manager: &IMFDXGIDeviceManager,
         settings: &RecorderSettings,
     ) -> Result<Self> {
+        Self::with_keyframes(device, manager, settings, gop_size(settings.fps))
+    }
+
+    /// With this many frames from one keyframe to the next.
+    pub(crate) fn with_keyframes(
+        device: &ID3D11Device,
+        manager: &IMFDXGIDeviceManager,
+        settings: &RecorderSettings,
+        gop: u32,
+    ) -> Result<Self> {
         crate::encode::mf::ensure_mf_started()?;
         unsafe {
             // From here on every way out shuts it down, a failed start too.
@@ -168,12 +178,7 @@ impl H264Encoder {
             // "every frame is a keyframe" on others — either would silently
             // undo this.
             if let Ok(codec) = transform.cast::<ICodecAPI>() {
-                set_codec_u32(
-                    &codec,
-                    &CODECAPI_AVEncMPVGOPSize,
-                    gop_size(settings.fps),
-                    "GOP size",
-                );
+                set_codec_u32(&codec, &CODECAPI_AVEncMPVGOPSize, gop, "GOP size");
             }
 
             let info = transform.GetOutputStreamInfo(0)?;
@@ -237,15 +242,15 @@ impl H264Encoder {
         Ok(())
     }
 
-    /// Waits until every picture that went in has come out, and says whether
-    /// they all did. Nobody gets them any more.
-    fn finish(&mut self) -> bool {
+    /// Waits until every picture that went in has come out into `sink`, and says
+    /// whether they all did. No more can go in after that.
+    pub(crate) fn finish(&mut self, sink: &mut impl FnMut(EncodedPacket)) -> bool {
         let began = Instant::now();
         let mut told = false;
         while self.packets_out < self.frames_in {
             // An encoder that reports an error gets the time to end its work
             // as well.
-            let _ = self.pump(&mut |_| {});
+            let _ = self.pump(sink);
             if began.elapsed() > LONGEST_FINISH {
                 return false;
             }

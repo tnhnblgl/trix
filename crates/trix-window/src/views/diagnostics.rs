@@ -18,6 +18,7 @@ pub fn copy<T: 'static>(link: Arc<dyn Link>, cx: &mut Context<T>) -> Task<()> {
             config: answer("config.get"),
             monitors: answer("monitors.list"),
             encoders: answer("encoders.list"),
+            share: answer("share.get"),
         };
         diagnostics::text(env!("CARGO_PKG_VERSION"), &windows_version::describe(), &answers)
     });

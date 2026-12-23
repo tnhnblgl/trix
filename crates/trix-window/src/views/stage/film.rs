@@ -59,7 +59,7 @@ impl Stage {
         let told = Told { runs: true, seeks: 0, volume };
         showing.film = Some(Film { number, video, told, listening, free });
         // Not sooner: whoever holds an arrow key down passes many clips.
-        if showing.trim.as_ref().is_some_and(|trim| !trim.knows_keyframes()) {
+        if showing.trim.as_ref().is_some_and(|trim| !trim.knows_cuts()) {
             cx.emit(StageEvent::FindKeyframes);
         }
         self.follow();

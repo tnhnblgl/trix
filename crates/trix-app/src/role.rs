@@ -10,7 +10,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use trix_client::update::RESTART;
-use trix_daemon::programs::RECORDER_ARG;
+use trix_daemon::programs::{RECORDER_ARG, SHARE_ARG};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
@@ -22,6 +22,8 @@ pub enum Role {
     /// Says which version this is.
     Version,
     Recorder,
+    /// Sends one clip to Discord, for the recorder.
+    Share,
     /// The window, once the process with this number has ended.
     Window {
         after: Option<u32>,
@@ -38,6 +40,10 @@ impl Role {
         let told = |wanted: &str| args.iter().any(|arg| arg == wanted);
         if told("--version") {
             return Self::Version;
+        }
+        // Whoever starts this is the recorder, and it means this very program.
+        if told(SHARE_ARG) {
+            return Self::Share;
         }
         if let Some(real) = stands_in(exe, told(RECORDER_ARG)) {
             return real;
@@ -130,6 +136,7 @@ mod tests {
         assert_eq!(role(exe, "--background"), Role::Recorder);
         assert_eq!(role(exe, "--background -v"), Role::Recorder);
         assert_eq!(role(exe, "--version"), Role::Version);
+        assert_eq!(role(exe, "--share"), Role::Share);
     }
 
     /// The first half is the command line of every updater since 0.5.3. No program that
@@ -165,6 +172,7 @@ mod tests {
         for name in ["trix-ui.exe", "trix-daemon.exe"] {
             assert_eq!(role(&folder.join(name), ""), Role::Window { after: None }, "{name}");
             assert_eq!(role(&folder.join(name), "--background"), Role::Recorder, "{name}");
+            assert_eq!(role(&folder.join(name), "--share"), Role::Share, "{name}");
         }
         // This is the command line tool of 1.x, and it knows no window.
         folder.put("trix.exe", b"something else");

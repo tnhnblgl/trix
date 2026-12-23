@@ -34,8 +34,10 @@ pub const PLUS: &str = "icons/plus.svg";
 pub const POWER: &str = "icons/power.svg";
 pub const REFRESH: &str = "icons/refresh.svg";
 pub const SELECT: &str = "icons/select.svg";
+pub const SEND: &str = "icons/send.svg";
 pub const SETTINGS: &str = "icons/settings.svg";
 pub const SHOTS: &str = "icons/shots.svg";
+pub const SHRINK: &str = "icons/shrink.svg";
 pub const SPEAKER: &str = "icons/speaker.svg";
 pub const SPEAKER_LOW: &str = "icons/speaker-low.svg";
 pub const SPEAKER_OFF: &str = "icons/speaker-off.svg";
@@ -161,6 +163,12 @@ const FILES: &[(&str, &str)] = &[
         ),
     ),
     (
+        SEND,
+        lucide!(
+            r#"<path d="M12 15V4M7.5 8.5L12 4l4.5 4.5M5 14v4a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4"/>"#
+        ),
+    ),
+    (
         SETTINGS,
         lucide!(
             r#"<path d="M20 7h-9M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/>"#
@@ -172,6 +180,7 @@ const FILES: &[(&str, &str)] = &[
             r#"<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="M21 15l-3.09-3.09a2 2 0 0 0-2.82 0L6 21"/>"#
         ),
     ),
+    (SHRINK, lucide!(r#"<path d="M4 14h6v6M20 10h-6V4M14 10l6-6M10 14l-6 6"/>"#)),
     (
         SPEAKER,
         lucide!(
@@ -295,8 +304,10 @@ mod tests {
             POWER,
             REFRESH,
             SELECT,
+            SEND,
             SETTINGS,
             SHOTS,
+            SHRINK,
             SPEAKER,
             SPEAKER_LOW,
             SPEAKER_OFF,

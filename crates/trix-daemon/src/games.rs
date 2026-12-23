@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use serde_json::Value;
-use trix_core::{config::Config, games as file};
+use trix_core::{beside, config::Config, games as file};
 use trix_proto::{GAME_SETTINGS, Game};
 
 use crate::state::check_ranges;
@@ -106,7 +106,7 @@ impl Games {
             .as_deref()
             .context("there is nowhere to save the games — APPDATA is not set")?;
         if self.unreadable {
-            if let Some(aside) = file::set_aside(path)? {
+            if let Some(aside) = beside::set_aside(path)? {
                 tracing::warn!(file = %aside.display(), "the games file nobody could read is here");
             }
             self.unreadable = false;

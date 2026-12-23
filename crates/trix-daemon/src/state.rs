@@ -36,8 +36,10 @@ use trix_proto::{ClipMeta, Event, Game, Problem, Reason, RecorderState, ShotMeta
 
 use crate::clients::Clients;
 use crate::games::{Front, Games};
-use crate::programs::Programs;
+use crate::helper::Sender;
+use crate::programs::{Programs, SHARE_ARG};
 use crate::recorder::{Recorder, Session, outdated};
+use crate::share::Sharing;
 
 /// What `status` answers with, and the payload of the `armed` event.
 ///
@@ -515,6 +517,8 @@ pub struct Daemon {
     /// The games with settings of their own, and which one is being played.
     games: Mutex<Games>,
     front: FindFront,
+    /// The channel clips are shared to, and what is on its way there.
+    pub(crate) sharing: Sharing,
     /// The library, scanned once at startup and updated incrementally.
     /// `library.list` never touches the disk after that (spec §5.2).
     pub library: Mutex<Vec<ClipMeta>>,
@@ -531,9 +535,10 @@ pub struct Daemon {
 
 // Lock ordering: `published`, then `recorder`, then `config` or `library`,
 // never the other way around. `games` comes last: whoever holds it takes no
-// other lock. `clients` is taken alone or under `published`, and never under
-// `recorder`: a broadcast must not have to wait for an engine to start, however
-// many clients are connected.
+// other lock. What is inside `sharing` stands on its own. `clients` is taken
+// alone or under one of `published` and `sharing`, and never under `recorder`: a
+// broadcast must not have to wait for an engine to start, however many clients
+// are connected.
 //
 // `recorder` is deliberately held across the slow operations:
 // `EngineHandle::spawn` can take seconds, `EngineHandle::clip` blocks until the
@@ -585,15 +590,25 @@ impl Daemon {
     /// The daemon over the real `%APPDATA%\trix\config.toml`, belonging to
     /// `programs`. Production callers want this one.
     pub fn new(config: Config, programs: Programs) -> Self {
-        let front = Box::new(crate::foreground::finder());
-        Self { programs, front, ..Self::new_at(config, Config::path()) }
+        let mut daemon = Self::new_at(config, Config::path());
+        daemon.front = Box::new(crate::foreground::finder());
+        if let Some(program) = programs.sender() {
+            daemon.sharing.send_with(Sender {
+                program: program.to_path_buf(),
+                args: vec![SHARE_ARG.to_string()],
+                work: std::env::temp_dir().join("Trix-share"),
+            });
+        }
+        daemon.programs = programs;
+        daemon
     }
 
     /// The daemon with `config.set` persisting to `config_path` — the same seam
     /// as the pipe name of [`crate::pipe::Listener::bind`], and for the same
     /// reason: without it, a test that exercises `config.set` at all would
-    /// rewrite the settings of whoever ran `cargo test`. It has the games beside
-    /// that file, and to it nobody is ever in front.
+    /// rewrite the settings of whoever ran `cargo test`. It has the games and the
+    /// channel beside that file, nothing to send clips with, and to it nobody is
+    /// ever in front.
     pub(crate) fn new_at(config: Config, config_path: Option<PathBuf>) -> Self {
         let clip_dir = config.clip_dir_path();
         // Best-effort, deliberately not fatal. On a fresh install
@@ -624,15 +639,17 @@ impl Daemon {
             }
         };
         let gains = AudioGains::new(config.system_volume, config.mic_volume);
+        let clients = Arc::new(Clients::default());
         Self {
             config: Mutex::new(config),
             games: Mutex::new(Games::beside(config_path.as_deref())),
             front: Box::new(|| None),
+            sharing: Sharing::beside(config_path.as_deref(), Arc::clone(&clients)),
             config_path,
             programs: std::env::current_exe()
                 .map(|exe| Programs::separate(&exe))
                 .unwrap_or_default(),
-            clients: Arc::new(Clients::default()),
+            clients,
             recorder: Mutex::new(Recorder::default()),
             published: Mutex::new(Published {
                 report: StateReport::of(RecorderState::Idle),
@@ -1910,8 +1927,12 @@ impl Daemon {
     /// and that is an error. The sidecar and the thumbnail are derived files —
     /// nothing writes a `.jpg` yet, and a sidecar can legitimately be missing
     /// on an adopted clip — so their absence is not.
+    ///
+    /// If it is just being sent, that stops first: the file is in use for as
+    /// long.
     pub fn delete(&self, id: &str) -> Result<()> {
         let paths = self.paths_for(id)?;
+        self.sharing.let_go(id);
 
         // A missing `.mp4` is still an error, but it is not a reason to stop:
         // the companion cleanup and the cache eviction below both have to run
@@ -2007,7 +2028,8 @@ impl Daemon {
             .with_context(|| format!("could not show clip {id} in Explorer"))
     }
 
-    /// Every keyframe position in a clip, for the trim bar's ticks.
+    /// Every keyframe position in a clip, for the trim bar's ticks, and how much
+    /// of the file comes before each, for how large a part of it would be.
     ///
     /// [`Self::paths_for`] is the sealed choke point: it runs
     /// `library::is_valid_id` before it builds a single path, so a hostile id
@@ -2022,11 +2044,13 @@ impl Daemon {
         if !paths.mp4().is_file() {
             bail!("no clip {clip_id}");
         }
-        let keys = export::keyframes_ms(paths.mp4())
+        let keys = export::keyframes(paths.mp4())
             .with_context(|| format!("could not index the keyframes of clip {clip_id}"))?;
         let mut out = Map::new();
         out.insert("clip_id".to_string(), Value::from(clip_id));
-        out.insert("keyframes".to_string(), Value::from(keys));
+        let list = |of: fn(&export::Keyframe) -> u64| keys.iter().map(of).collect::<Vec<_>>();
+        out.insert("keyframes".to_string(), Value::from(list(|key| key.at_ms)));
+        out.insert("bytes".to_string(), Value::from(list(|key| key.bytes_before)));
         Ok(Value::Object(out))
     }
 
@@ -2142,6 +2166,7 @@ impl Daemon {
             has_audio: outcome.has_audio,
             favorite: false,
             game: source_meta.game.clone(),
+            shared: None,
         };
         // A sidecar that will not write is not a failed export: the `.mp4` is
         // on disk and `library::scan` synthesizes metadata for a bare clip, so
@@ -2200,6 +2225,19 @@ impl Daemon {
         ClipPaths::for_id(dir, id)
     }
 
+    /// The video of a clip, whether or not it is there.
+    pub(crate) fn clip_path(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.paths_for(id)?.mp4().to_path_buf())
+    }
+
+    /// A clip as the library has it.
+    pub(crate) fn known_clip(&self, id: &str) -> Result<ClipMeta> {
+        self.paths_for(id)?;
+        let library = self.lock_library();
+        let known = library.iter().find(|clip| clip.id == id);
+        known.cloned().with_context(|| format!("no clip {id} in the library"))
+    }
+
     /// Disk first, then cache. Shared by `rename` and `set_favorite` so the two
     /// cannot drift on validation, on ordering, or on what a failed write
     /// leaves behind.
@@ -2220,16 +2258,9 @@ impl Daemon {
     /// because `delete` has already evicted the cache entry. No behaviour
     /// change here either — one desktop user, acceptable — but worth knowing
     /// if `delete` is ever made to hold this lock across its own write.
-    fn edit_meta(&self, id: &str, edit: impl FnOnce(&mut ClipMeta)) -> Result<ClipMeta> {
+    pub(crate) fn edit_meta(&self, id: &str, edit: impl FnOnce(&mut ClipMeta)) -> Result<ClipMeta> {
         let paths = self.paths_for(id)?;
-
-        let mut meta = {
-            let library = self.lock_library();
-            let Some(found) = library.iter().find(|clip| clip.id == id) else {
-                bail!("no clip {id} in the library");
-            };
-            found.clone()
-        };
+        let mut meta = self.known_clip(id)?;
         edit(&mut meta);
 
         // The sidecar is rewritten before the cache is touched: if this fails,
@@ -2422,6 +2453,7 @@ mod tests {
             has_audio: true,
             favorite: false,
             game: None,
+            shared: None,
         }
     }
 

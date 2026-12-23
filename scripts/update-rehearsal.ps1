@@ -136,7 +136,7 @@ $before = $version -replace '-.*$', '-alpha'
 if ($before -eq $version) { throw "nothing is older than $version" }
 
 function Write-Sources {
-    $crates = 'trix-app', 'trix-client', 'trix-core', 'trix-daemon', 'trix-pipe', 'trix-proto'
+    $crates = 'trix-app', 'trix-client', 'trix-core', 'trix-daemon', 'trix-pipe', 'trix-proto', 'trix-share'
     # Without the window there is no gpui to build, and these two cannot do without it.
     $leftOut = 'crates\trix-app\src\main.rs', 'crates\trix-app\examples\scaled.rs'
     foreach ($crate in $crates) {

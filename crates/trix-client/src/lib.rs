@@ -1,6 +1,7 @@
 //! `trix-client`: everything a Trix window does apart from being a window.
 //!
-//! Finding the recorder, talking to it, starting it, and updating Trix.
+//! Finding the recorder, talking to it, starting it, updating Trix, and showing what was
+//! posted on Discord.
 //!
 //! Nothing in here knows what a window is. A window hands over a callback and
 //! gets told: [`daemon::Notice`] about the recorder, [`update::UpdateState`]
@@ -14,4 +15,6 @@
 pub mod daemon;
 pub mod peer;
 mod pipe;
+pub mod post;
+mod shell;
 pub mod update;

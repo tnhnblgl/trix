@@ -8,6 +8,10 @@
 //!
 //! It does not happen to what a script or a terminal starts. Only a Trix that
 //! was opened like any other program shows it, once its window is closed.
+//!
+//! What sends a clip is told to stay on the small cores, however it was started.
+//! Making a clip smaller takes a third longer there at most, and the big cores
+//! are free for the game.
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::{
@@ -18,7 +22,13 @@ use windows::Win32::System::Threading::{
 
 /// Full speed for `process`, whether or not anybody can see it.
 pub fn full(process: HANDLE) {
-    take_from_windows(process, PROCESS_POWER_THROTTLING_EXECUTION_SPEED);
+    tell_windows(process, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0);
+}
+
+/// The small cores for `process`, for as long as it runs.
+pub(crate) fn behind(process: HANDLE) {
+    let speed = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    tell_windows(process, speed, speed);
 }
 
 /// Full speed for this program until this is dropped. Then it is up to Windows
@@ -35,16 +45,17 @@ impl FullSpeed {
 
 impl Drop for FullSpeed {
     fn drop(&mut self) {
-        take_from_windows(unsafe { GetCurrentProcess() }, 0);
+        tell_windows(unsafe { GetCurrentProcess() }, 0, 0);
     }
 }
 
-/// Windows no longer decides about `what`, and none of it slows `process` down.
-fn take_from_windows(process: HANDLE, what: u32) {
+/// Windows no longer decides about `what`. As much of it as is in `slowed` slows
+/// `process` down.
+fn tell_windows(process: HANDLE, what: u32, slowed: u32) {
     let state = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         ControlMask: what,
-        StateMask: 0,
+        StateMask: slowed,
     };
     let set = unsafe {
         SetProcessInformation(
@@ -61,6 +72,18 @@ fn take_from_windows(process: HANDLE, what: u32) {
 
 #[cfg(test)]
 pub(crate) fn is_full(process: HANDLE) -> bool {
+    said_to(process) == (PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn is_behind(process: HANDLE) -> bool {
+    let slowed = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    said_to(process) == (slowed, slowed)
+}
+
+/// What Windows no longer decides about this process, and what slows it down.
+#[cfg(test)]
+fn said_to(process: HANDLE) -> (u32, u32) {
     use windows::Win32::System::Threading::GetProcessInformation;
     let mut state = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -75,7 +98,7 @@ pub(crate) fn is_full(process: HANDLE) -> bool {
         )
         .expect("Windows says how fast a process may run");
     }
-    state.ControlMask == PROCESS_POWER_THROTTLING_EXECUTION_SPEED && state.StateMask == 0
+    (state.ControlMask, state.StateMask)
 }
 
 #[cfg(test)]

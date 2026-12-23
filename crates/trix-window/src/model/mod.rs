@@ -18,6 +18,7 @@ pub mod playback;
 pub mod preferences;
 pub mod recorder;
 pub mod settings;
+pub mod sharing;
 pub mod shots;
 pub mod text;
 pub mod time;

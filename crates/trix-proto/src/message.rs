@@ -4,6 +4,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::share::Shared;
+
 /// Longest accepted protocol line, including the newline. A client that opens
 /// the pipe and never sends a `\n` must not be able to grow the daemon's read
 /// buffer without bound.
@@ -85,6 +87,9 @@ pub struct ClipMeta {
     /// Stays when the clip is renamed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game: Option<String>,
+    /// Where it was posted last. The post may have been deleted since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<Shared>,
 }
 
 /// One screenshot's metadata: the payload of `shot_saved` and `shots.list`.
@@ -181,6 +186,29 @@ mod tests {
         clip.game = Some("Counter-Strike 2".into());
         let json = serde_json::to_string(&clip).expect("serialize");
         assert!(json.ends_with(r#""favorite":false,"game":"Counter-Strike 2"}"#), "{json}");
+        assert_eq!(serde_json::from_str::<ClipMeta>(&json).expect("deserialize"), clip);
+    }
+
+    /// The same for one that was never shared. What is written about a post has to
+    /// be readable for as long as the clip is kept.
+    #[test]
+    fn a_clip_says_where_it_was_posted_only_if_it_was() {
+        let old = r#"{"id":"a","title":"t","created":"c","duration_ms":1,"bytes":2,"width":3,"height":4,"fps":5,"encoder":"e","has_audio":true,"favorite":false}"#;
+        let mut clip: ClipMeta = serde_json::from_str(old).expect("deserialize");
+        assert_eq!(clip.shared, None);
+
+        clip.shared = Some(Shared {
+            webhook_id: "1".into(),
+            guild_id: "2".into(),
+            channel_id: "3".into(),
+            message_id: "4".into(),
+            in_thread: false,
+            sent: "2026-12-23T21:16:00+03:00".into(),
+            bytes: 20_251_000,
+        });
+        let json = serde_json::to_string(&clip).expect("serialize");
+        let shared = r#","shared":{"webhook_id":"1","guild_id":"2","channel_id":"3","message_id":"4","sent":"2026-12-23T21:16:00+03:00","bytes":20251000}}"#;
+        assert!(json.ends_with(shared), "{json}");
         assert_eq!(serde_json::from_str::<ClipMeta>(&json).expect("deserialize"), clip);
     }
 }

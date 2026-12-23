@@ -12,7 +12,8 @@ use serde_json::Value;
 ///
 /// Not on the list, with the reason: `clip_dir` and `clip_sound_path` are
 /// folders and usually hold the user's name, and `mic_device` is an id that only
-/// means something on that PC. Whether the last two are set is told instead.
+/// means something on that PC. Whether the last two are set is told instead. The
+/// same goes for the Discord channel, whose address is as good as a password.
 const SETTINGS: [&str; 18] = [
     "replay_seconds",
     "fps",
@@ -45,6 +46,7 @@ pub struct Answers {
     pub config: Value,
     pub monitors: Value,
     pub encoders: Value,
+    pub share: Value,
 }
 
 pub fn text(version: &str, windows: &str, answers: &Answers) -> String {
@@ -68,6 +70,13 @@ pub fn text(version: &str, windows: &str, answers: &Answers) -> String {
             let _ =
                 writeln!(out, "- {name}: {}", if value.is_empty() { "default" } else { "changed" });
         }
+    }
+    if let Some(channel) = answers.share.get("channel") {
+        let _ =
+            writeln!(out, "- Discord channel: {}", if channel.is_null() { "none" } else { "set" });
+    }
+    if let Some(level) = answers.share.get("boost_level").and_then(plain) {
+        let _ = writeln!(out, "- server boost level = {level}");
     }
     out
 }
@@ -165,6 +174,7 @@ mod tests {
             encoders: json!({ "encoders": [
                 { "name": "NVENC", "codec": "H.264", "hardware": true },
             ]}),
+            share: json!({ "available": true, "channel": null, "boost_level": 2, "jobs": [] }),
         }
     }
 
@@ -184,7 +194,9 @@ mod tests {
                         - rate_control = vbr\n\
                         - clips folder: changed\n\
                         - sound file: default\n\
-                        - microphone: changed\n";
+                        - microphone: changed\n\
+                        - Discord channel: none\n\
+                        - server boost level = 2\n";
         assert_eq!(text, expected);
     }
 
@@ -200,9 +212,15 @@ mod tests {
                 "message": r"C:\Users\somebody\Videos is read-only",
             },
         });
+        answers.share = json!({
+            "channel": { "name": "somebody's clips" },
+            "address": "https://discord.com/api/webhooks/1/secret",
+            "jobs": [{ "clip_id": "20261220_135000", "stage": "waiting" }],
+        });
         let text = text("2.0.0", "Windows 11", &answers);
         assert!(text.contains("State: not_recording (clip_dir)\n"), "{text}");
-        for secret in ["somebody", "Users", "webhook", "example.com", "guid"] {
+        assert!(text.contains("- Discord channel: set\n"), "{text}");
+        for secret in ["somebody", "Users", "webhook", "example.com", "guid", "discord.", "2026"] {
             assert!(!text.contains(secret), "{secret} is in:\n{text}");
         }
     }

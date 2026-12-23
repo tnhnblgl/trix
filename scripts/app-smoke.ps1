@@ -777,7 +777,8 @@ try {
 
         Send-Key $app $VK_APPS
         $items = @(Wait-For { $all = @(Get-Names $app ([System.Windows.Automation.ControlType]::MenuItem)); if ($all.Count -gt 0) { $all } } 3)
-        Check 'the menu key opens the menu' (($items -join ', ') -eq 'Favourite, Rename, Show in folder, Delete') ($items -join ', ')
+        Check 'the menu key opens the menu' (($items -join ', ') -eq 'Share, Favourite, Rename, Show in folder, Delete') ($items -join ', ')
+        Send-Key $app $VK_DOWN
         Send-Key $app $VK_RETURN
         Check 'a clip becomes a favourite' ((Wait-ForFocus $app '^Sunset 7,.+, favourite$') -and (Get-Saved 'Sunset 7').favorite) (Get-Focused $app)
         Send-Key $app $VK_APPS
@@ -1093,6 +1094,18 @@ try {
         $says = Wait-For { $it = Find-Control $app '^(Input detected|No signal|Too loud|Microphone unavailable)'; if ($it) { $it.Current.Name } } 5
         Check "it says how loud the microphone is  [$says]" ([bool]$says)
         Save-Picture $app 'settings-microphone'
+
+        # Sharing: the part of Trix that sends clips begins, and refuses what cannot be the
+        # address of a channel. It does not ask Discord about that.
+        (Find-Control $app '^Webhook URL$').SetFocus()
+        $null = Wait-ForFocus $app '^Webhook URL$'
+        Send-Key $app $VK_RETURN
+        # The field that comes now has the name of what was there before.
+        Start-Sleep -Milliseconds 300
+        Send-Text $app 'https://example.com/1'
+        Send-Key $app $VK_RETURN
+        Check 'what cannot be the address of a channel is refused' (Test-There $app '^That is no webhook URL\.')
+        Save-Picture $app 'settings-sharing'
         Use-Clipboard {
             Press $app '^Copy diagnostic info$'
             $told = Wait-For { $text = [System.Windows.Forms.Clipboard]::GetText(); if ($text -match "Trix $([regex]::Escape($expected))") { $text } } 5

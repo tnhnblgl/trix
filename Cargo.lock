@@ -5422,9 +5422,12 @@ version = "2.0.0-dev"
 dependencies = [
  "anyhow",
  "embed-resource",
+ "serde_json",
  "tracing",
  "trix-client",
  "trix-daemon",
+ "trix-pipe",
+ "trix-share",
  "trix-window",
  "windows 0.62.2",
 ]
@@ -5487,6 +5490,18 @@ version = "2.0.0-dev"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "trix-share"
+version = "2.0.0-dev"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "trix-core",
+ "trix-proto",
+ "ureq",
+ "windows 0.62.2",
 ]
 
 [[package]]

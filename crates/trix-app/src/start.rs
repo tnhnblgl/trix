@@ -40,6 +40,7 @@ pub fn trix(
             run::init_logging();
             run::run(Programs::single(&exe))?;
         }
+        Role::Share => trix_share::run(),
         Role::StandIn { program, args } => {
             if let Err(error) = role::start(&program, &args) {
                 trouble::say(&format!("Trix could not be started: {error}"));

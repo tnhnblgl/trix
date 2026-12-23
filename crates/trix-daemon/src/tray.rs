@@ -7,6 +7,8 @@
 //! is created, updated, and destroyed by `window.rs`'s pump and never touched
 //! from the worker. The worker asks for a state change by posting a message.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::{Result, anyhow};
 use trix_proto::{RecorderState, StateReport};
 use windows::Win32::Foundation::{HWND, POINT};
@@ -32,6 +34,19 @@ pub const ID_OPEN_UI: usize = 2;
 pub const ID_OPEN_FOLDER: usize = 3;
 pub const ID_QUIT: usize = 4;
 pub const ID_CHANGE_FOLDER: usize = 5;
+
+/// Whether a clip is on its way to Discord. The menu is made by a thread that
+/// knows nothing about the recorder, so it finds this here.
+static SENDING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_sending(sending: bool) {
+    SENDING.store(sending, Ordering::Release);
+}
+
+/// The last item of the menu says what else ends with Trix.
+fn quit_item(sending: bool) -> &'static str {
+    if sending { "Quit and stop sending" } else { "Quit" }
+}
 
 /// The only answer to "is it recording?" without opening anything, so it names
 /// the state outright.
@@ -228,7 +243,8 @@ pub unsafe fn show_menu(hwnd: HWND, toggle: &str) -> Option<usize> {
         let _ =
             AppendMenuW(menu, MF_STRING, ID_CHANGE_FOLDER, &HSTRING::from("Change clips folder…"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, &HSTRING::from("Quit"));
+        let quit = quit_item(SENDING.load(Ordering::Acquire));
+        let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, &HSTRING::from(quit));
 
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
@@ -264,6 +280,12 @@ mod tests {
     ];
     const REASONS: [Reason; 5] =
         [Reason::ClipDir, Reason::Monitor, Reason::Encoder, Reason::Busy, Reason::Capture];
+
+    #[test]
+    fn quit_says_what_else_it_ends() {
+        assert_eq!(quit_item(false), "Quit");
+        assert_eq!(quit_item(true), "Quit and stop sending");
+    }
 
     #[test]
     fn every_text_fits_the_buffer_windows_gives_it() {

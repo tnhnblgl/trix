@@ -11,10 +11,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::SyncSender;
 
 use serde_json::{Map, Value};
-use trix_proto::{ClipMeta, Command, Event, Request, Response};
+use trix_proto::{ClipMeta, Command, Event, Request, Response, ShareState};
 
 use crate::clients::ClientId;
-use crate::pipe::ClientHandler;
+use crate::pipe::{ClientHandler, Lane};
 use crate::state::{ConfigUpdate, Daemon};
 
 /// What `clip` answers when the ring holds no footage yet.
@@ -39,10 +39,14 @@ impl ClientHandler for Daemon {
         self.clients.eviction_flag(client)
     }
 
-    /// Whatever keeps the recorder busy, and what writes a new clip from an old
-    /// one.
-    fn takes_long(&self, request: &Request) -> bool {
-        ["arm", "disarm", "clip", "screenshot", "library.export"].contains(&&*request.cmd)
+    /// Whatever keeps the recorder busy, what writes a new clip from an old one,
+    /// and what Discord is asked about.
+    fn takes_long(&self, request: &Request) -> Option<Lane> {
+        match &*request.cmd {
+            "arm" | "disarm" | "clip" | "screenshot" | "library.export" => Some(Lane::Recorder),
+            "share.connect" | "share.link" | "share.delete" => Some(Lane::Internet),
+            _ => None,
+        }
     }
 
     /// `client` identifies the connection that sent this request. Only
@@ -168,6 +172,27 @@ impl ClientHandler for Daemon {
                 }
                 Err(e) => Response::err(request.id, format!("{e:#}")),
             },
+            Ok(Command::ShareGet) => share_state(request.id, Ok(self.share_state())),
+            Ok(Command::ShareConnect { address }) => {
+                share_state(request.id, self.share_connect(address))
+            }
+            Ok(Command::ShareDisconnect) => share_state(request.id, self.share_disconnect()),
+            Ok(Command::ShareSet { boost_level }) => {
+                share_state(request.id, self.share_set(boost_level))
+            }
+            Ok(Command::ShareSend { clip_id, shrink, part }) => {
+                share_state(request.id, self.share_send(&clip_id, shrink, part))
+            }
+            Ok(Command::ShareCancel { clip_id }) => {
+                share_state(request.id, Ok(self.share_cancel(&clip_id)))
+            }
+            Ok(Command::ShareLink { clip_id }) => match self.share_link(&clip_id) {
+                Ok(link) => Response::ok(request.id, link),
+                Err(e) => Response::err(request.id, format!("{e:#}")),
+            },
+            Ok(Command::ShareDelete { clip_id }) => {
+                updated_clip(request.id, self.share_delete(&clip_id))
+            }
             // `monitors_true_pixels`, not `monitors`: DXGI's sizes are
             // DPI-virtualised and a settings dropdown must offer the resolution
             // clips actually come out at.
@@ -414,6 +439,19 @@ fn updated_clip(id: u64, result: anyhow::Result<ClipMeta>) -> Response {
     }
 }
 
+/// The response for what changes something about sharing: how things are now.
+/// Whoever asked need not wait for the event to know.
+fn share_state(id: u64, result: anyhow::Result<ShareState>) -> Response {
+    match result.map(serde_json::to_value) {
+        Ok(Ok(state)) => Response::ok(id, state),
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "could not serialize what is being shared");
+            Response::err(id, "what is being shared could not be serialized")
+        }
+        Err(e) => Response::err(id, format!("{e:#}")),
+    }
+}
+
 /// The response for `library.delete` and `library.reveal`, which have no data
 /// to return: `{"clip_id":"…"}` names what the daemon acted on, so a UI that
 /// pipelined several deletes can drop the right row without keeping its own
@@ -594,6 +632,68 @@ mod tests {
         assert_eq!(removed, Ok(serde_json::json!({"exe": "cs2.exe"})));
         assert_eq!(told(), Some(serde_json::json!({"games": []})));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What every client sees of sharing. What it does is in `share.rs`.
+    #[test]
+    fn the_sharing_commands_on_the_wire() {
+        let (daemon, _, dir) = with_scratch_config("share");
+        let (tx, events) = std::sync::mpsc::sync_channel(crate::clients::OUTBOUND_QUEUE_DEPTH);
+        daemon.client_connected(tx);
+        let ask = |cmd: &str, args: &[(&str, Value)]| {
+            let answer = daemon.dispatch(1, &request_with(1, cmd, args));
+            answer.data.ok_or(answer.error.unwrap_or_default())
+        };
+        let state = |revision: u64, level: u8, mib: u64| {
+            serde_json::json!({
+                "revision": revision,
+                "available": false,
+                "channel": null,
+                "boost_level": level,
+                "limit_bytes": mib * 1024 * 1024,
+                "jobs": [],
+            })
+        };
+        assert_eq!(ask("share.get", &[]), Ok(state(0, 0, 20)));
+        assert_eq!(ask("share.set", &[("boost_level", 2.into())]), Ok(state(1, 2, 50)));
+        let event: Event = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
+        assert_eq!((&*event.event, event.data), ("share_changed", state(1, 2, 50)));
+
+        // This one has no program to send with. Its answers are refusals, but
+        // they come from the right place.
+        let clip = [("clip_id", Value::from("20260726_100000"))];
+        let send = [clip[0].clone(), ("shrink", false.into())];
+        for (cmd, args, said) in [
+            ("share.connect", &[("address", "https://secret".into())][..], "no program"),
+            ("share.send", &send, "no clip"),
+            ("share.link", &clip, "no clip"),
+            ("share.delete", &clip, "no clip"),
+            ("share.send", &[("clip_id", "..".into()), ("shrink", true.into())], "not a valid"),
+        ] {
+            let refused = ask(cmd, args).expect_err(cmd);
+            assert!(refused.contains(said) && !refused.contains("secret"), "{cmd}: {refused}");
+        }
+        assert_eq!(ask("share.cancel", &clip), Ok(state(1, 2, 50)), "there was nothing to cancel");
+        assert_eq!(ask("share.disconnect", &[]), Ok(state(2, 2, 50)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The recorder must not wait for Discord.
+    #[test]
+    fn what_waits_for_the_internet_does_not_hold_up_the_recorder() {
+        let daemon = idle("lanes");
+        for (cmd, lane) in [
+            ("clip", Some(Lane::Recorder)),
+            ("arm", Some(Lane::Recorder)),
+            ("share.connect", Some(Lane::Internet)),
+            ("share.link", Some(Lane::Internet)),
+            ("share.delete", Some(Lane::Internet)),
+            // Answered at once: the clip is sent afterwards.
+            ("share.send", None),
+            ("share.cancel", None),
+        ] {
+            assert_eq!(daemon.takes_long(&request(1, cmd)), lane, "{cmd}");
+        }
     }
 
     /// The wording names the step the caller missed, rather than an internal

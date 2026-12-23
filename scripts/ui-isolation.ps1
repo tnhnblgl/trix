@@ -10,6 +10,10 @@
 # around -- and a third-party UI, which has no such shortcut, becomes a
 # second-class client. The rule is cheap to keep and impossible to restore
 # after it has been broken for a release.
+#
+# And the recorder may not speak to the internet. What sends a clip to Discord is a
+# program of its own, which it starts: trix-share. The same Trix.exe holds all of
+# them, so here, too, nothing but this keeps them apart.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
@@ -19,6 +23,9 @@ try {
         @{ Crate = 'trix-client'; Forbidden = 'trix-core' }
         @{ Crate = 'trix-window'; Forbidden = 'trix-core' }
         @{ Crate = 'trix-window'; Forbidden = 'trix-daemon' }
+        @{ Crate = 'trix-window'; Forbidden = 'trix-share' }
+        @{ Crate = 'trix-daemon'; Forbidden = 'trix-share' }
+        @{ Crate = 'trix-daemon'; Forbidden = 'ureq' }
     )
     $broken = $false
     foreach ($rule in $rules) {
@@ -38,7 +45,7 @@ try {
         # The whole package name, so that `trix-core` is not found in a longer one.
         $offenders = @($tree | Where-Object { $_ -match "^$([regex]::Escape($rule.Forbidden)) v" } | Select-Object -Unique)
         if ($offenders.Count -gt 0) {
-            Write-Host "FAIL: $($rule.Crate) depends on $($rule.Forbidden) (spec 3.2)"
+            Write-Host "FAIL: $($rule.Crate) depends on $($rule.Forbidden)"
             $offenders | ForEach-Object { Write-Host "  $_" }
             $broken = $true
         }

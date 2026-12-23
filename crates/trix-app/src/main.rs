@@ -1,8 +1,9 @@
-//! `Trix.exe`: the window, and behind `--background` the recorder.
+//! `Trix.exe`: the window, behind `--background` the recorder, and behind `--share` what
+//! sends a clip to Discord.
 //!
-//! The only program that links both halves, and all it does is choose one. They run as two
-//! processes, so that a window that crashes takes no recording with it, and one that is
-//! closed gives all of its memory back.
+//! The only program that links all of them, and all it does is choose one. They run as
+//! processes of their own, so that a window that crashes takes no recording with it, and one
+//! that is closed gives all of its memory back.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 // This is its name on the users' computers.

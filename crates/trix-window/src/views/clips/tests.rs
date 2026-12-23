@@ -29,6 +29,12 @@ impl Clips {
         let confirm = self.confirm.as_ref().unwrap();
         confirm.update(cx, |confirm, cx| confirm.set_busy(how_far, window, cx));
     }
+
+    /// Presses Share on the clip whose page is open.
+    pub fn press_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.on_page().unwrap().meta.id.clone();
+        self.share(&id, window, cx);
+    }
 }
 
 impl Opened<'_> {
@@ -193,7 +199,7 @@ fn the_right_button_opens_the_menu_at_the_pointer(cx: &mut TestAppContext) {
     window.right_click_at(at);
     assert!(window.has_menu());
     assert_eq!(window.marked(), Some(3));
-    let first = window.place("Favourite");
+    let first = window.place("Share");
     assert!(first.left() > at.x && first.left() < at.x + px(20.0), "{first:?}");
     assert!(first.top() > at.y && first.top() < at.y + px(20.0), "{first:?}");
 
@@ -211,7 +217,7 @@ fn the_menu_never_leaves_the_window(cx: &mut TestAppContext) {
     let last = window.id(4);
     let last = window.place(&last);
     window.right_click_at(last.top_right() + point(px(-4.0), px(44.0)));
-    let first = window.place("Favourite");
+    let first = window.place("Share");
     assert!(first.right() < px(1180.0), "{first:?}");
     window.right_click_at(point(px(60.0), px(745.0)));
     assert_eq!(window.marked(), Some(5));
@@ -228,7 +234,7 @@ fn the_button_of_a_card_opens_the_menu_under_it(cx: &mut TestAppContext) {
     window.point_at(at);
     window.click(&button);
     assert!(window.has_menu());
-    let (button, first) = (window.place(&button), window.place("Favourite"));
+    let (button, first) = (window.place(&button), window.place("Share"));
     assert!(first.top() > button.bottom(), "{button:?} {first:?}");
     assert!(first.right() <= button.right(), "{button:?} {first:?}");
 
@@ -261,8 +267,8 @@ fn the_menu_listens_to_keys(cx: &mut TestAppContext) {
     let mut window = open(cx, sample_library());
     window.keys("right right menu");
     assert_eq!((window.has_menu(), window.marked()), (true, Some(1)));
-    // Down to the third, then a key the list would want.
-    window.keys("down down left enter");
+    // Down to the fourth, then a key the list would want.
+    window.keys("down down down left enter");
     let id = window.id(1);
     assert_eq!(window.told(), [("library.reveal".to_string(), json!({ "clip_id": id }))]);
     assert_eq!((window.has_menu(), window.marked()), (false, Some(1)));
@@ -448,7 +454,7 @@ fn a_clip_is_renamed_in_its_place(cx: &mut TestAppContext) {
 fn esc_leaves_the_title_as_it_was_and_everything_else_saves_it(cx: &mut TestAppContext) {
     let mut window = open(cx, sample_library());
     let before = window.title(1);
-    window.keys("right right menu down enter");
+    window.keys("right right menu down down enter");
     assert!(window.is_renaming());
     window.write("Nothing");
     window.keys("escape");
@@ -456,14 +462,14 @@ fn esc_leaves_the_title_as_it_was_and_everything_else_saves_it(cx: &mut TestAppC
     assert_eq!(window.told(), []);
     assert!(window.list_has_the_keyboard());
 
-    window.keys("menu down enter");
+    window.keys("menu down down enter");
     window.write("By a click");
     let other = window.on(4);
     window.click_at(other, Modifiers::none());
     assert_eq!((window.is_renaming(), window.title(1)), (false, "By a click".to_string()));
     assert_eq!(window.marked(), Some(4));
 
-    window.keys("menu down enter");
+    window.keys("menu down down enter");
     window.write("By another window");
     window.cx.deactivate_window();
     window.cx.run_until_parked();
@@ -473,7 +479,7 @@ fn esc_leaves_the_title_as_it_was_and_everything_else_saves_it(cx: &mut TestAppC
 #[gpui::test]
 fn the_field_has_a_menu_of_its_own(cx: &mut TestAppContext) {
     let mut window = open(cx, sample_library());
-    window.keys("right right menu down enter");
+    window.keys("right right menu down down enter");
     let field = window.place("text").center();
     window.right_click_at(field);
     assert!(window.is_there("Select all"));

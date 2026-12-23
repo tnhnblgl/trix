@@ -23,12 +23,13 @@ use gpui::{
     AppContext as _, Context, EventEmitter, FocusHandle, RenderImage, SharedString, Task, Window,
 };
 use trix_proto::ClipMeta;
+use trix_proto::share::Part;
 
 use super::thumbs::{self, Extent};
 use crate::model::keys::OnPage;
 use crate::model::playback::Playback;
 use crate::model::toasts::Toast;
-use crate::model::trim::Trim;
+use crate::model::trim::{Cut, Trim};
 use crate::world::World;
 use band::Band;
 use film::Film;
@@ -73,12 +74,25 @@ struct Showing {
     playback: Playback,
     /// `None` if the library does not know how long the clip is.
     trim: Option<Trim>,
+    /// While the user chooses which part of the clip to send, `trim` is that part.
+    choosing: Option<Choosing>,
     film: Option<Film>,
     /// Waits for the keys to rest.
     opening: Option<Task<()>>,
     /// It has no film because nobody can see the window.
     away: bool,
     trouble: Option<Trouble>,
+}
+
+/// The user is choosing which part of the clip to send to Discord.
+struct Choosing {
+    /// The largest file Discord takes.
+    limit: u64,
+    /// The trim that was there before. It comes back afterwards.
+    own: Option<Trim>,
+    /// Where the part begins and ends that was selected for them. As long as they have
+    /// not moved it, a better one can take its place.
+    suggested: Option<(u64, u64)>,
 }
 
 /// Why a clip cannot be played.
@@ -97,6 +111,10 @@ pub enum StageEvent {
         from: u64,
         to: u64,
     },
+    /// Send this part of it to Discord.
+    Send(Part),
+    /// Do not send a part of it after all.
+    KeepToOneself,
     ShowInFolder,
     Say(Toast),
 }
@@ -162,7 +180,8 @@ impl Stage {
             file,
             ratio: ratio((clip.width, clip.height)).unwrap_or(USUAL),
             playback: Playback::new(clip.duration_ms, !window.visibility().is_visible()),
-            trim: Trim::new(clip.duration_ms),
+            trim: Trim::new(clip.duration_ms, clip.bytes),
+            choosing: None,
             film: None,
             opening: None,
             away: false,
@@ -213,12 +232,36 @@ impl Stage {
     }
 
     /// What the recorder has said in the meantime.
-    pub fn learn(&mut self, keyframes: &[u64], exporting: bool, cx: &mut Context<Self>) {
+    pub fn learn(&mut self, cuts: &[Cut], exporting: bool, cx: &mut Context<Self>) {
         self.exporting = exporting;
-        let trim = self.showing.as_mut().and_then(|showing| showing.trim.as_mut());
-        if let Some(trim) = trim.filter(|_| !keyframes.is_empty()) {
-            trim.set_keyframes(keyframes.to_vec());
+        if let Some(showing) = self.showing.as_mut().filter(|_| !cuts.is_empty()) {
+            showing.learn(cuts);
+            self.follow();
         }
+        cx.notify();
+    }
+
+    /// Whether there is a video, as far as anybody knows.
+    pub fn can_play(&self) -> bool {
+        self.showing.as_ref().is_some_and(|showing| showing.trouble.is_none())
+    }
+
+    /// The user chooses which part of the clip to send. Nothing larger than `limit` can
+    /// be. `None` once they do not choose any more.
+    pub fn choose_part(&mut self, limit: Option<u64>, cx: &mut Context<Self>) {
+        let Some(showing) = &mut self.showing else { return };
+        match (limit, showing.choosing.take()) {
+            (Some(limit), None) => {
+                let own = showing.trim.clone();
+                showing.choosing = Some(Choosing { limit, own, suggested: None });
+                showing.suggest();
+            }
+            (None, Some(choosing)) => showing.trim = choosing.own,
+            (_, choosing) => return showing.choosing = choosing,
+        }
+        // Nobody holds on to an end that has jumped away.
+        self.band.let_go();
+        self.follow();
         cx.notify();
     }
 
@@ -269,6 +312,9 @@ impl Stage {
     fn export(&mut self, cx: &mut Context<Self>) {
         let exporting = self.exporting;
         let Some(showing) = self.playable().filter(|_| !exporting) else { return };
+        if showing.choosing.is_some() {
+            return;
+        }
         match &showing.trim {
             // What is wrong stands beside the button.
             Some(trim) if trim.wrong().is_some() => {}
@@ -283,6 +329,33 @@ impl Stage {
     /// The clip, unless there is nothing to play.
     fn playable(&mut self) -> Option<&mut Showing> {
         self.showing.as_mut().filter(|showing| showing.trouble.is_none())
+    }
+}
+
+impl Showing {
+    /// Where the clip can be cut. That never changes.
+    fn learn(&mut self, cuts: &[Cut]) {
+        let Some(trim) = self.trim.as_mut().filter(|trim| !trim.knows_cuts()) else { return };
+        let ends = (trim.from(), trim.to());
+        trim.set_cuts(cuts.to_vec());
+        if let Some(choosing) = &mut self.choosing {
+            if let Some(own) = &mut choosing.own {
+                own.set_cuts(cuts.to_vec());
+            }
+            if choosing.suggested == Some(ends) {
+                self.suggest();
+            }
+        }
+    }
+
+    /// Selects the last part of the clip that is small enough, and goes to where that
+    /// begins.
+    fn suggest(&mut self) {
+        let (Some(choosing), Some(trim)) = (&mut self.choosing, &mut self.trim) else { return };
+        let Some(part) = trim.last_part(choosing.limit) else { return };
+        choosing.suggested = Some((part.from(), part.to()));
+        self.playback.seek(part.from());
+        *trim = part;
     }
 }
 

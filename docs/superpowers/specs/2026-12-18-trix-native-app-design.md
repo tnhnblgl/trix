@@ -1,6 +1,6 @@
 # Trix 2.0: one native app — design
 
-**Status: approved by the user, 2026-12-18. The steps in §12 and the per-game settings (§14) are built; uploads (§15) and the release (§13) are left.** Each step has its own implementation plan in `docs/superpowers/plans/`.
+**Status: approved by the user, 2026-12-18. The steps in §12, the per-game settings (§14) and sharing to Discord (§15) are built; the release (§13) is left.** Each step has its own implementation plan in `docs/superpowers/plans/`.
 
 Mockups (private canvas): https://claude.ai/artifact/XSv5S25YW4qPGKhVHQTrjS — boards `Main`, `ClipPage` and `Settings` are direction A, "Studio", which the user chose. `Telemetry` and `System` were not chosen.
 
@@ -152,7 +152,7 @@ Colours from the boards: background `#0D0E11`, surface `#14161A`, raised `#1B1E2
 **Clips**
 - Latest clip, large: label "Latest clip · 2 min ago", title, "0:15 · 1920×1200 · 60 fps · 18.4 MB", encoder line, buttons Play, Show in folder, ⋯. No Trim button: it would open the same page as Play (user, 2026-12-21).
 - Day-grouped grid below: Today, Yesterday, then dates; each with clip count and total size. Cards: thumbnail with duration badge, favourite star, title, time and size; hover shows play and ⋯.
-- Everything today's grid does stays: Select mode with bulk delete, Favourites filter, right-click menu, ⋯ menu (Favourite, Rename, Show in folder, Delete), in-place rename, confirm before delete, Enter opens, Space plays a muted looping preview in the card.
+- Everything today's grid does stays: Select mode with bulk delete, Favourites filter, right-click menu, ⋯ menu (Share, Favourite, Rename, Show in folder, Delete), in-place rename, confirm before delete, Enter opens, Space plays a muted looping preview in the card.
 - **Select** and **Favourites** stand at the right of the first day heading, where the mockup has "Newest first". The Select bar floats at the lower edge. The number and size of all clips stand at the end of the list. With the filter on there is no large area.
 - Times are written as Windows' region setting says (13:48 or 1:48 PM).
 - Empty state names the user's real hotkey.
@@ -160,7 +160,7 @@ Colours from the boards: background `#0D0E11`, surface `#14161A`, raised `#1B1E2
 **Clip page**
 - Top row: back to Clips, "4 / 12" counter, previous, next.
 - Left: video; below it play/pause, the trim timeline (keyframe ticks, dimmed outside the range, range with two handles, playhead), time, volume, fullscreen; below that "In · Out · selected" and **Export trimmed**.
-- Right panel (300 px): date, title, Length / Video / Size / Encoder / Audio, then Favourite, Rename, Show in folder and Delete side by side, in the order of the menu (user, 2026-12-21: Delete looked odd alone at the bottom).
+- Right panel (300 px): date, title, Length / Video / Size / Encoder / Audio, then Share, Favourite, Rename, Show in folder and Delete side by side, in the order of the menu (user, 2026-12-21: Delete looked odd alone at the bottom). While a clip is on its way to Discord, a card stands there instead, and above them once it has arrived (§15).
 
 **Shots**: day-grouped grid like Clips, no large area. One click opens the viewer (today it takes two), with previous and next, copy, show in folder and delete in one row above the picture. A card has Copy and ⋯ on it, so nothing has to be opened for that.
 
@@ -346,7 +346,7 @@ Then per-game settings and uploads, each with its own spec. The Tauri UI with it
 - The version: `2.0.0-dev` becomes `2.0.0` in `Cargo.toml`. The `daemon-smoke`, `protocol-smoke` and `arm-cycle-leak` gates get `Trix.exe --background` instead of `trix-daemon.exe`.
 - `scripts/window-gates.ps1`: everything that needs the screen. Then once more the update from 1.6.1, by hand and through GitHub, from a temporary repository (§9).
 - A trial of the workflow on the branch before that: with `-dev` in the version it does everything but draft the release.
-- `docs/ship/README.txt` is written for 2.0 (2026-12-22). Its "about a quarter of the memory" holds: 68–98 MB against 372–388 MB (§10). Per-game settings are in it; add uploads.
+- `docs/ship/README.txt` is written for 2.0 (2026-12-22). Its "about a quarter of the memory" holds: 68–98 MB against 372–388 MB (§10). Per-game settings and sharing are in it.
 - Decide about code signing before 2.0. Not part of this design; it is the user's decision and may cost money.
 - README: new size (13.5 MB for the one program, 6.1 MB as a zip; the three of 1.6.1 are 8.7 MB) and new measurements (§10). How to install and build it, and the numbers of lines and crates, are those of 2.0 since 2026-12-22.
 - Both zips, `SHA256SUMS.txt` covering both, version info and icon in the exe.
@@ -364,7 +364,9 @@ Design, approved on 2026-12-22: `2026-12-22-trix-per-game-settings-design.md`. I
 - Detection only looks at the program name of the front window (a `SetWinEventHook` foreground event, no polling). No reading of game memory, nothing loaded into the game: safe with anti-cheat.
 - "Game sound" means today's PC sound (the whole PC). Recording only the game's own sound is a separate, bigger feature, out of scope.
 
-## 15. Later: upload services — outline approved, own spec
+## 15. Upload services — own spec, Discord built
+
+Design, approved on 2026-12-23: `2026-12-23-trix-discord-sharing-design.md`. It departs from this outline in two points: a clip that does not fit can be shrunk as well as trimmed, and an upload goes on when the window closes. The outline:
 
 - Nothing uploads by itself; only the Share button on a clip uploads.
 - Each service is a small module (name, size limit, sign-in, send, delete), so more can be added.

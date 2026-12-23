@@ -11,6 +11,7 @@
 pub mod command;
 pub mod game;
 pub mod message;
+pub mod share;
 pub mod state;
 
 pub use command::{Command, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT};
@@ -19,4 +20,5 @@ pub use message::{
     ClipMeta, Event, MAX_LINE_BYTES, RESERVED_ID, Request, Response, ShotMeta, decode_request,
     encode_line,
 };
+pub use share::{ShareState, Shared};
 pub use state::{Problem, Reason, RecorderState, StateReport};

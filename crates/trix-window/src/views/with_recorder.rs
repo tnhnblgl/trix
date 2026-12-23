@@ -36,7 +36,7 @@ use crate::world::World;
 
 /// What the window may say to it. Whoever sits at this computer would notice the rest:
 /// a sound, an Explorer window, something else on the clipboard.
-const HARMLESS: [&str; 19] = [
+const HARMLESS: [&str; 22] = [
     "arm",
     "audio.inputs",
     "config.get",
@@ -52,6 +52,9 @@ const HARMLESS: [&str; 19] = [
     "library.list",
     "library.rename",
     "monitors.list",
+    "share.connect",
+    "share.get",
+    "share.set",
     "shots.delete",
     "shots.list",
     "shutdown",
@@ -63,7 +66,10 @@ struct Careful(Arc<Supervisor>);
 impl Link for Careful {
     fn call(&self, command: &str, args: Map<String, Value>) -> Result<Value, String> {
         let changes_windows = args.get("values").is_some_and(|all| !all["autostart"].is_null());
-        assert!(HARMLESS.contains(&command) && !changes_windows, "{command} {args:?}");
+        // Any other address goes no further than the recorder's own helper.
+        let asks_discord = args.get("address").is_some_and(|it| it.to_string().contains("discord"));
+        let harmless = HARMLESS.contains(&command) && !changes_windows && !asks_discord;
+        assert!(harmless, "{command} {args:?}");
         self.0.call(command, args)
     }
 
@@ -155,6 +161,11 @@ impl Running {
     /// Those with settings of their own. The first one makes the file.
     fn games(&self) -> String {
         fs::read_to_string(self.home.join(r"trix\games.toml")).unwrap_or_default()
+    }
+
+    /// What is set up about sharing.
+    fn sharing(&self) -> String {
+        fs::read_to_string(self.home.join(r"trix\share.toml")).unwrap_or_default()
     }
 
     fn shots(&self) -> usize {
@@ -279,11 +290,11 @@ fn they_understand_each_other(cx: &mut TestAppContext) {
     assert!(both.hears("ListBoxOption Sunset 1, 0:04, Today "));
     both.until("why nothing is recorded", |both| both.hears("Button Choose monitor"));
     assert!(both.hears("Button Not recording"));
-    both.window.keys("right right menu enter");
+    both.window.keys("right right menu down enter");
     both.until("a favourite", |both| {
         both.running.clip("Sunset 2").is_some_and(|clip| clip["favorite"] == true)
     });
-    both.window.keys("menu down enter");
+    both.window.keys("menu down down enter");
     both.window.write("Şık gol");
     both.window.keys("enter");
     both.until("another title", |both| both.running.clip("Şık gol").is_some());
@@ -294,6 +305,10 @@ fn they_understand_each_other(cx: &mut TestAppContext) {
     // The page of one.
     both.window.keys("enter");
     both.until("its page", |both| both.hears("Label Clip 2 of 12"));
+    both.until("somewhere to share", |both| both.window.is_there("share"));
+    both.window.click("share");
+    assert!(both.hears("AlertDialog Send clips to Discord"));
+    both.window.keys("escape");
     both.window.says(Said::At { at: 1_400, seek: 0 });
     both.window.keys("i");
     assert_eq!(both.value("Trim start"), 1.0, "the recorder said where it can cut");
@@ -359,6 +374,18 @@ fn they_understand_each_other(cx: &mut TestAppContext) {
     both.window.click("remove-game");
     both.until("none", |both| !both.running.games().contains("Satranç"));
     assert!(both.hears("Button Add a game") && !both.hears("Button Satranç"));
+
+    // Sharing. The part of Trix that sends clips begins, and refuses what cannot be the
+    // address of a channel. It does not ask Discord about that.
+    both.window.click("to-sharing");
+    both.window.click("webhook");
+    both.window.write("https://example.com/api/webhooks/1/a-secret");
+    both.window.keys("enter");
+    both.until("a refusal", |both| both.hears("Status That is no webhook URL."));
+    assert!(both.window.is_there("webhook"));
+    both.window.click("2");
+    both.until("a level", |both| both.running.sharing().contains("boost_level = 2"));
+    assert!(!both.running.sharing().contains("a-secret"));
 
     both.window.bring("diagnostics");
     both.window.click("copy-diagnostics");

@@ -13,6 +13,7 @@ mod games;
 mod microphone;
 mod number;
 mod row;
+mod sharing;
 #[cfg(test)]
 mod tests;
 
@@ -31,6 +32,7 @@ use trix_client::update::current_version;
 use trix_proto::Event;
 
 use super::controls::{control, key_of};
+use super::discord::Discord;
 use super::hotkey_field::HotkeyField;
 use super::in_sight::scrolls;
 use super::menu::{Item, Menu, MenuEvent};
@@ -41,6 +43,7 @@ use super::text_field::TextField;
 use super::theme::*;
 use super::updating::Updating;
 use crate::model::settings::{Config, Control, Options, ROWS, Range, Row, Section};
+use crate::model::sharing::Sharing;
 use crate::world::World;
 use games::Games;
 use microphone::Ear;
@@ -55,16 +58,20 @@ const GAP: f32 = 18.0;
 /// On a wide screen the control should not be a day's journey from its name.
 const WIDEST: f32 = 980.0;
 
-// What is no setting and has to be in sight as well once the keyboard is on it: the last
-// row of "Trix", the first one of "Games", and the upper end of a game's page.
+// What is none of the settings and has to be in sight as well once the keyboard is on it:
+// the last row of "Trix", the first one of "Games", the upper end of a game's page, and
+// both rows of "Sharing".
 const DIAGNOSTICS: &str = "diagnostics";
 const GAMES: &str = "games";
 const HEAD: &str = "head";
+const CHANNEL: &str = "discord";
+const BOOST: &str = "boost_level";
 
 pub struct Settings {
     world: World,
     prefs: Entity<Prefs>,
     updating: Entity<Updating>,
+    discord: Entity<Discord>,
     /// It is what the window shows.
     open: bool,
     /// Something is being recorded, so the microphone is open.
@@ -86,6 +93,8 @@ pub struct Settings {
     own_bitrate: bool,
     sliding: Option<(&'static str, u32)>,
     hotkeys: HashMap<&'static str, Entity<HotkeyField>>,
+    /// The address of a channel is being typed.
+    address: Option<Entity<TextField>>,
     test: Test,
     ear: Ear,
     /// "Copied" is shown until this is over.
@@ -149,6 +158,7 @@ impl Settings {
         world: World,
         prefs: Entity<Prefs>,
         updating: Entity<Updating>,
+        discord: Entity<Discord>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -158,11 +168,13 @@ impl Settings {
         })
         .detach();
         cx.observe(&updating, |_, _, cx| cx.notify()).detach();
+        cx.observe(&discord, |_, _, cx| cx.notify()).detach();
         // Nobody sees the level of a minimised window. Once it is back, it is
         // listened to again.
         cx.observe_window_visibility(window, |settings, _, window, cx| settings.listen(window, cx))
             .detach();
-        let keys = ROWS.iter().map(|row| row.key).chain([DIAGNOSTICS, GAMES, HEAD]);
+        let others = [DIAGNOSTICS, GAMES, HEAD, CHANNEL, BOOST];
+        let keys = ROWS.iter().map(|row| row.key).chain(others);
         let spots = keys.map(|key| (key, Spot::new(cx))).collect();
         let hotkeys = ROWS.iter().filter(|row| matches!(row.control, Control::Hotkey(_)));
         let hotkeys = hotkeys.map(|row| {
@@ -174,6 +186,7 @@ impl Settings {
             world,
             prefs,
             updating,
+            discord,
             open: false,
             recording: false,
             scroll: ScrollHandle::new(),
@@ -187,6 +200,7 @@ impl Settings {
             own_bitrate: false,
             sliding: None,
             hotkeys,
+            address: None,
             test: Test::Off,
             ear: Ear::default(),
             copied: None,
@@ -224,6 +238,8 @@ impl Settings {
             self.finish_typing(range, true, |value| value, window, cx);
         }
         self.finish_renaming(true, window, cx);
+        self.close_address(window, cx);
+        self.discord.update(cx, |discord, cx| discord.change(Sharing::forget_refusal, cx));
         self.ear.stop();
         self.close_list(window, cx);
         self.stop_looking();
@@ -403,7 +419,8 @@ impl Settings {
         self.scroll_to(top, cx);
         self.went_to = Some((section, self.scrolled()));
         if by_key {
-            let first = section.rows().next().map_or(GAMES, |row| row.key);
+            let other = if section == Section::Sharing { CHANNEL } else { GAMES };
+            let first = section.rows().next().map_or(other, |row| row.key);
             window.focus(&self.spots[first].focus, cx);
         }
     }
@@ -597,6 +614,7 @@ impl Settings {
             .collect();
         match section {
             Section::Games => rows = self.list_of_games(window, cx),
+            Section::Sharing => rows = self.sharing(cx),
             Section::Trix => rows.push(self.diagnostics(cx).into_any_element()),
             _ => {}
         }
@@ -666,6 +684,7 @@ fn name_of_link(section: Section) -> &'static str {
         Section::Quality => "to-quality",
         Section::Games => "to-games",
         Section::Clips => "to-clips",
+        Section::Sharing => "to-sharing",
         Section::Trix => "to-trix",
         Section::Updates => "to-updates",
     }

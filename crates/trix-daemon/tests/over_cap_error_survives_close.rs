@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
-use trix_daemon::pipe::{self, ClientHandler};
+use trix_daemon::pipe::{self, ClientHandler, Lane};
 use trix_proto::{MAX_LINE_BYTES, Request, Response};
 
 /// Never actually dispatches anything in this test — the client disconnects
@@ -36,8 +36,8 @@ impl ClientHandler for StubHandler {
         None
     }
 
-    fn takes_long(&self, _request: &Request) -> bool {
-        false
+    fn takes_long(&self, _request: &Request) -> Option<Lane> {
+        None
     }
 }
 

@@ -1,0 +1,26 @@
+[package]
+name = "trix-share"
+version.workspace = true
+edition.workspace = true
+description = "Makes a clip fit and posts it to Discord. Trix.exe is this with --share"
+
+[dependencies]
+anyhow = { workspace = true }
+serde_json = { workspace = true }
+trix-core = { path = "../trix-core" }
+trix-proto = { path = "../trix-proto" }
+# The other crate with an HTTP client is trix-client, for updates. Its `Cargo.toml`
+# says why the feature is this one.
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+# `Win32_Security_Cryptography` keeps the address of the channel so that only this
+# account of Windows can read it (`src/sealed.rs`).
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security_Cryptography",
+    "Win32_System_Threading"] }
+
+[dev-dependencies]
+# Asks how long a game may keep the helper waiting on the graphics card.
+windows = { version = "0.62", features = ["Wdk_Graphics_Direct3D"] }
+
+# DELIBERATELY ABSENT from trix-daemon: this crate. The recorder starts it as a
+# program of its own, and has no network code in it. scripts/ui-isolation.ps1
+# checks that.

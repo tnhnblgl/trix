@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/trix-app", "crates/trix-core", "crates/trix-client", "crates/trix-daemon", "crates/trix-pipe", "crates/trix-proto", "crates/trix-window"]
+members = ["crates/trix-app", "crates/trix-core", "crates/trix-client", "crates/trix-daemon", "crates/trix-pipe", "crates/trix-proto", "crates/trix-share", "crates/trix-window"]
 # Somebody else's code with our changes in it. Building it is our business,
 # holding it to our lints is not.
 exclude = ["vendor/gpui_platform_windows"]

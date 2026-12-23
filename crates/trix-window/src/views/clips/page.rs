@@ -57,6 +57,7 @@ impl Clips {
             self.renaming = None;
             self.library.keep();
             self.follow_question(window, cx);
+            self.follow_sharing(window, cx);
             cx.notify();
         }
     }
@@ -78,7 +79,7 @@ impl Clips {
         self.stage.update(cx, |stage, cx| {
             let (file, picture) = (library.file(&clip.id, "mp4"), library.file(&clip.id, "jpg"));
             stage.show(clip, file, picture, window, cx);
-            stage.learn(library.keyframes(&clip.id), library.is_exporting(), cx);
+            stage.learn(library.cuts(&clip.id), library.is_exporting(), cx);
             if library.question().is_none() {
                 // It may have let go of a file that is still there.
                 stage.take_up(window, cx);
@@ -99,6 +100,8 @@ impl Clips {
         let orders = match event {
             StageEvent::FindKeyframes => self.library.find_keyframes(&id),
             StageEvent::Export { from, to } => self.library.export(&id, *from, *to),
+            StageEvent::Send(part) => return self.send(false, Some(*part), cx),
+            StageEvent::KeepToOneself => return self.stop_sharing(cx),
             StageEvent::ShowInFolder => self.library.reveal(&id),
             StageEvent::Say(toast) => return cx.emit(toast.clone()),
         };
@@ -125,7 +128,10 @@ impl Clips {
             OnPage::Delete => self.ask_to_delete_this(window, cx),
             OnPage::Escape => {
                 let left = self.stage.update(cx, |stage, cx| stage.leave_fullscreen(window, cx));
-                if !left {
+                if !left && self.discord.read(cx).asks_about().is_some() {
+                    // No part of it is to be sent after all.
+                    self.stop_sharing(cx);
+                } else if !left {
                     self.back(window, cx);
                 }
             }

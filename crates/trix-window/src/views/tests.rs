@@ -13,6 +13,7 @@ use gpui::{
 use serde_json::{Value, json};
 use trix_client::daemon::Notice;
 use trix_proto::ClipMeta;
+use trix_proto::share::{Channel, Stage as Far};
 
 use super::shell::{Shell, Tab, bind_keys};
 use crate::dialogs::Pick;
@@ -271,8 +272,10 @@ fn can(node: &Value, action: &str) -> bool {
 #[gpui::test]
 fn a_screen_reader_can_press_what_it_reads(cx: &mut TestAppContext) {
     let mut window = open_after(cx, sample_library(), Memory::default(), |recorder, props| {
-        recorder.recorder().shots = sample_shots();
-        recorder.recorder().games = sample_games();
+        let mut recorder = recorder.recorder();
+        recorder.shots = sample_shots();
+        recorder.games = sample_games();
+        recorder.share.channel = Some(Channel { name: "Trix clips".to_string() });
         *props.desk.open.lock().unwrap() = vec![program("Fortnite.exe", "Fortnite")];
     });
     window.cx.simulate_accessibility_activation();
@@ -299,27 +302,42 @@ fn a_screen_reader_can_press_what_it_reads(cx: &mut TestAppContext) {
     };
     check(&mut window, "the clips", 30);
     window.keys("right menu");
-    check(&mut window, "a menu", 34);
+    check(&mut window, "a menu", 35);
     window.keys("escape enter");
-    check(&mut window, "a clip", 14);
+    check(&mut window, "a clip", 15);
     window.keys("delete");
     check(&mut window, "a question", 12);
-    window.keys("escape");
+    window.keys("escape right");
+    window.click("share");
+    check(&mut window, "a clip that is too large", 13);
+    window.click("Trim it");
+    check(&mut window, "the part to send", 11);
+    window.click("send-part");
+    check(&mut window, "a clip on its way", 11);
+    let id = window.id(1);
+    window.recorder.arrives(&id);
+    window.cx.run_until_parked();
+    check(&mut window, "a clip on Discord", 18);
+    window.click("share");
+    window.click("Shrink to fit");
+    window.recorder.gets_to(&id, Far::Failed { why: "No.".to_string() });
+    window.cx.run_until_parked();
+    check(&mut window, "a clip that was not sent", 12);
     window.click("Shots");
     check(&mut window, "the screenshots", 40);
     window.keys("right enter");
     check(&mut window, "a screenshot", 9);
     window.click("Settings");
-    check(&mut window, "the settings", 48);
+    check(&mut window, "the settings", 54);
     window.click("capture_method");
-    check(&mut window, "a list", 51);
+    check(&mut window, "a list", 57);
     let settings = what_is_told(&mut window);
     let list = settings.iter().find(|node| node["label"] == "Capture method").unwrap();
     assert!(can(list, "Expand") && can(list, "Collapse"), "{list}");
     window.keys("escape");
     window.click("to-games");
     window.click("add-game");
-    check(&mut window, "the programs", 50);
+    check(&mut window, "the programs", 56);
     window.keys("escape");
     window.click("game cs2.exe");
     check(&mut window, "a game", 30);

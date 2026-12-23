@@ -122,7 +122,8 @@ impl Made {
             .unwrap_or(Self { local: 0, offset: None })
     }
 
-    fn written(text: &str) -> Option<Self> {
+    /// What the recorder wrote, if that is a moment.
+    pub fn written(text: &str) -> Option<Self> {
         let separators = [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':')];
         if separators.iter().any(|(at, what)| text.as_bytes().get(*at) != Some(what)) {
             return None;
@@ -163,6 +164,18 @@ impl Made {
         let day = self.day().heading(today);
         let day = if matches!(today.0 - self.day().0, 0 | 1) { day.to_lowercase() } else { day };
         format!("{day}, {}", self.clock(hours))
+    }
+
+    /// "today at 13:48" or "on Monday, 14 December at 13:48", for the end of a sentence. It
+    /// may be still to come.
+    pub fn at(self, today: Day, hours: Hours) -> String {
+        let day = match self.day().0 - today.0 {
+            -1 => "yesterday".to_string(),
+            0 => "today".to_string(),
+            1 => "tomorrow".to_string(),
+            _ => format!("on {}", self.day().heading(today)),
+        };
+        format!("{day} at {}", self.clock(hours))
     }
 
     /// How long ago, for the latest clip: the older, the rougher.

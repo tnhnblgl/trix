@@ -10,10 +10,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use trix_proto::ClipMeta;
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::System::{
     SystemInformation::GetLocalTime,
     SystemServices::TIME_ZONE_ID_DAYLIGHT,
-    Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION},
+    Time::{
+        FileTimeToSystemTime, GetTimeZoneInformation, SystemTimeToFileTime,
+        SystemTimeToTzSpecificLocalTime, TIME_ZONE_INFORMATION,
+    },
 };
 
 pub fn mp4_path(dir: &Path, id: &str) -> PathBuf {
@@ -268,6 +272,7 @@ fn adopt(dir: &Path, id: &str) -> ClipMeta {
         has_audio: false,
         favorite: false,
         game: None,
+        shared: None,
     }
 }
 
@@ -375,6 +380,34 @@ pub fn now_rfc3339_local() -> String {
     format_rfc3339(now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, -bias)
 }
 
+/// Another moment in the same form, given in seconds since 1970. `None` if no
+/// calendar goes that far.
+pub fn rfc3339_local(seconds: u64) -> Option<String> {
+    /// How long before 1970 Windows starts to count, in tenths of a microsecond.
+    const EPOCH: u64 = 116_444_736_000_000_000;
+    let ticks =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    let then = seconds.checked_mul(10_000_000)?.checked_add(EPOCH)?;
+    let then = FILETIME { dwLowDateTime: then as u32, dwHighDateTime: (then >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    let mut shifted = FILETIME::default();
+    unsafe {
+        FileTimeToSystemTime(&then, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+        SystemTimeToFileTime(&local, &mut shifted).ok()?;
+    }
+    let offset = (ticks(shifted) as i64 - ticks(then) as i64) / 600_000_000;
+    Some(format_rfc3339(
+        local.wYear,
+        local.wMonth,
+        local.wDay,
+        local.wHour,
+        local.wMinute,
+        local.wSecond,
+        offset as i32,
+    ))
+}
+
 /// Split out from [`now_rfc3339_local`] so the offset arithmetic is testable
 /// without running in a particular time zone.
 pub fn format_rfc3339(
@@ -397,12 +430,31 @@ pub fn format_rfc3339(
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+
     use super::*;
 
     /// Istanbul is UTC+3; Windows reports that as a Bias of -180 minutes.
     #[test]
     fn rfc3339_renders_a_positive_offset() {
         assert_eq!(format_rfc3339(2026, 7, 26, 14, 30, 12, 180), "2026-07-26T14:30:12+03:00");
+    }
+
+    /// The same moment by both ways, and the end of a link Discord has given.
+    #[test]
+    fn another_moment_is_written_like_this_one() {
+        // `SystemTime` reads another clock, which is a few milliseconds ahead.
+        let seconds = || {
+            let now = unsafe { GetSystemTimeAsFileTime() };
+            let now = (u64::from(now.dwHighDateTime) << 32) | u64::from(now.dwLowDateTime);
+            now / 10_000_000 - 11_644_473_600
+        };
+        let (before, now, after) = (now_rfc3339_local(), seconds(), now_rfc3339_local());
+        let by_seconds = rfc3339_local(now).unwrap();
+        assert!((&before..=&after).contains(&&by_seconds), "{before} {by_seconds} {after}");
+        assert_eq!(rfc3339_local(0x6b2c_4d50).unwrap().len(), "2026-12-24T21:20:00+03:00".len());
+        assert_eq!(rfc3339_local(u64::MAX), None);
+        assert_eq!(rfc3339_local(u64::MAX / 10_000_000 - 20_000_000_000), None);
     }
 
     #[test]
@@ -633,6 +685,7 @@ mod tests {
             has_audio: true,
             favorite: false,
             game: None,
+            shared: None,
         }
     }
 }

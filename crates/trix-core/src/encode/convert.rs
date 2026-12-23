@@ -1,4 +1,5 @@
-//! GPU BGRA → NV12 conversion via the D3D11 video processor (Phase 5).
+//! GPU BGRA → NV12 conversion via the D3D11 video processor (Phase 5), and
+//! NV12 to NV12 of another size for a clip that has to become smaller.
 //!
 //! Doing this conversion ourselves (instead of letting the sink writer insert
 //! MF's Video Processor MFT) matters twice: the encoder can be fed NV12
@@ -8,6 +9,7 @@
 //! memory back.
 
 use anyhow::{Context as _, Result};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
@@ -19,7 +21,17 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
 
-/// One reusable BGRA→NV12 GPU blit path plus a small pool of NV12 targets.
+/// Full-range RGB: what a screen shows.
+const SCREEN: D3D11_VIDEO_PROCESSOR_COLOR_SPACE =
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
+
+/// BT.709 studio-range YCbCr — what every H.264 consumer expects for HD content.
+/// Bitfield: YCbCr_Matrix (bit 2) = 1 → BT.709, Nominal_Range (bits 4-5) = 1 →
+/// 16..235
+const VIDEO: D3D11_VIDEO_PROCESSOR_COLOR_SPACE =
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) };
+
+/// One reusable GPU blit path to NV12 plus a small pool of targets.
 pub struct VideoConverter {
     video_context: ID3D11VideoContext,
     processor: ID3D11VideoProcessor,
@@ -34,10 +46,42 @@ pub struct VideoConverter {
 unsafe impl Send for VideoConverter {}
 
 impl VideoConverter {
+    /// For pictures of the screen, which keep their size.
     pub fn new(
         device: &ID3D11Device,
         width: u32,
         height: u32,
+        fps: u32,
+        pool_size: usize,
+    ) -> Result<Self> {
+        Self::build(device, SCREEN, (width, height), (width, height), fps, pool_size)
+    }
+
+    /// For the pictures of a decoder, which come out `to` large.
+    pub(crate) fn rescaling(
+        device: &ID3D11Device,
+        from: (u32, u32),
+        to: (u32, u32),
+        fps: u32,
+        pool_size: usize,
+    ) -> Result<Self> {
+        let converter = Self::build(device, VIDEO, from, to, fps, pool_size)?;
+        // A decoder's textures are up to 15 lines higher than its pictures.
+        let picture = RECT { left: 0, top: 0, right: from.0 as i32, bottom: from.1 as i32 };
+        unsafe {
+            let (context, processor) = (&converter.video_context, &converter.processor);
+            context.VideoProcessorSetStreamSourceRect(processor, 0, true, Some(&picture));
+            // Drivers have ideas of their own about how a video should look.
+            context.VideoProcessorSetStreamAutoProcessingMode(processor, 0, false);
+        }
+        Ok(converter)
+    }
+
+    fn build(
+        device: &ID3D11Device,
+        input: D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+        from: (u32, u32),
+        to: (u32, u32),
         fps: u32,
         pool_size: usize,
     ) -> Result<Self> {
@@ -50,11 +94,11 @@ impl VideoConverter {
         let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: Default::default(), // progressive
             InputFrameRate: DXGI_RATIONAL { Numerator: fps, Denominator: 1 },
-            InputWidth: width,
-            InputHeight: height,
+            InputWidth: from.0,
+            InputHeight: from.1,
             OutputFrameRate: DXGI_RATIONAL { Numerator: fps, Denominator: 1 },
-            OutputWidth: width,
-            OutputHeight: height,
+            OutputWidth: to.0,
+            OutputHeight: to.1,
             Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
         };
         let enumerator =
@@ -63,19 +107,13 @@ impl VideoConverter {
             unsafe { video_device.CreateVideoProcessor(&enumerator, 0).context("VP create")? };
 
         unsafe {
-            // Input: full-range RGB. Output: BT.709 studio-range YCbCr —
-            // what every H.264 consumer expects for HD content.
-            let input_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE::default();
-            video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &input_cs);
-            // bitfield: YCbCr_Matrix (bit 2) = 1 → BT.709,
-            //           Nominal_Range (bits 4-5) = 1 → 16..235
-            let output_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) };
-            video_context.VideoProcessorSetOutputColorSpace(&processor, &output_cs);
+            video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &input);
+            video_context.VideoProcessorSetOutputColorSpace(&processor, &VIDEO);
         }
 
         let tex_desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
+            Width: to.0,
+            Height: to.1,
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_NV12,
@@ -103,10 +141,19 @@ impl VideoConverter {
         self.pool.len()
     }
 
-    /// Blits `source` (BGRA) into the next NV12 pool texture and returns it.
+    /// Blits `source` into the next NV12 pool texture and returns it.
     /// The returned texture is reused after `pool_size` further calls — the
     /// caller must apply backpressure before then.
     pub fn convert(&mut self, source: &ID3D11Texture2D) -> Result<&ID3D11Texture2D> {
+        self.convert_slice(source, 0)
+    }
+
+    /// The same for one texture of an array, which is what a decoder has.
+    pub(crate) fn convert_slice(
+        &mut self,
+        source: &ID3D11Texture2D,
+        slice: u32,
+    ) -> Result<&ID3D11Texture2D> {
         let target = &self.pool[self.next];
         self.next = (self.next + 1) % self.pool.len();
         unsafe {
@@ -116,7 +163,7 @@ impl VideoConverter {
                 ..Default::default()
             };
             in_desc.Anonymous.Texture2D.MipSlice = 0;
-            in_desc.Anonymous.Texture2D.ArraySlice = 0;
+            in_desc.Anonymous.Texture2D.ArraySlice = slice;
             let mut input_view = None;
             self.video_device
                 .CreateVideoProcessorInputView(

@@ -373,7 +373,7 @@ mod tests {
     const AXIS: Axis = Axis { left: 100.0, width: 600.0, length: 12_000, scale: 1.0 };
 
     fn trim(from: u64, to: u64) -> Trim {
-        let mut trim = Trim::new(AXIS.length).unwrap();
+        let mut trim = Trim::new(AXIS.length, 0).unwrap();
         trim.set_from(from);
         trim.set_to(to);
         trim

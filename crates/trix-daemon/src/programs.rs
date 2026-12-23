@@ -10,10 +10,14 @@ use std::path::{Path, PathBuf};
 /// Starts the one program of 2.0 as the recorder instead of as the window.
 pub const RECORDER_ARG: &str = "--background";
 
+/// Starts it as what sends a clip to Discord, for the recorder.
+pub const SHARE_ARG: &str = "--share";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Programs {
     window: Option<PathBuf>,
     at_login: Option<String>,
+    sender: Option<PathBuf>,
 }
 
 impl Programs {
@@ -29,6 +33,7 @@ impl Programs {
         Self {
             window: folder.map(|folder| folder.join("trix-ui.exe")),
             at_login: Some(quoted(recorder)),
+            sender: None,
         }
     }
 
@@ -37,6 +42,7 @@ impl Programs {
         Self {
             window: Some(exe.to_path_buf()),
             at_login: Some(format!("{} {RECORDER_ARG}", quoted(exe))),
+            sender: Some(exe.to_path_buf()),
         }
     }
 
@@ -49,6 +55,18 @@ impl Programs {
     /// The command line Windows runs at login.
     pub fn at_login(&self) -> Option<&str> {
         self.at_login.as_deref()
+    }
+
+    /// With another program to send clips with. For tests, which have a Discord of
+    /// their own: what ships only knows the real one.
+    pub fn sending_with(self, program: &Path) -> Self {
+        Self { sender: Some(program.to_path_buf()), ..self }
+    }
+
+    /// The program that sends clips, if it is started with [`SHARE_ARG`]. The two
+    /// programs of 1.x know nothing of that.
+    pub fn sender(&self) -> Option<&Path> {
+        self.sender.as_deref()
     }
 }
 
@@ -67,6 +85,7 @@ mod tests {
         let programs = Programs::separate(Path::new(r"C:\Program Files\Trix\trix-daemon.exe"));
         assert_eq!(programs.window(), Some(Path::new(r"C:\Program Files\Trix\trix-ui.exe")));
         assert_eq!(programs.at_login(), Some(r#""C:\Program Files\Trix\trix-daemon.exe""#));
+        assert_eq!(programs.sender(), None);
     }
 
     #[test]
@@ -83,5 +102,6 @@ mod tests {
         let programs = Programs::single(exe);
         assert_eq!(programs.window(), Some(exe));
         assert_eq!(programs.at_login(), Some(r#""D:\My Games\Trix\Trix.exe" --background"#));
+        assert_eq!(programs.sender(), Some(exe));
     }
 }

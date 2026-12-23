@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use gpui::{TestAppContext, VisualTestContext, point, px};
+use gpui::{Context, TestAppContext, VisualTestContext, point, px};
 use serde_json::{Value, json};
 
 use super::super::shell::Tab;
@@ -13,6 +13,15 @@ use crate::memory::Memory;
 use crate::model::settings::{ROWS, Section};
 use crate::model::updates;
 use crate::stand_in::FOLDER;
+
+impl Settings {
+    /// For a picture of it while Discord is asked about an address.
+    pub fn pretend_to_connect(&self, cx: &mut Context<Self>) {
+        self.discord.update(cx, |discord, cx| {
+            discord.change(|sharing| drop(sharing.connect("an address")), cx);
+        });
+    }
+}
 
 impl Opened<'_> {
     pub(super) fn settings<R>(&mut self, read: impl FnOnce(&Settings) -> R) -> R {

@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use trix_client::daemon::Notice;
 use trix_client::peer::Peer;
 use trix_client::update::{Release, UpdateState};
+use trix_proto::share::{Channel, Job, Part, ShareState, Shared, Stage, limit_bytes};
 use trix_proto::{ClipMeta, Event, Game, ShotMeta};
 
 use crate::clock::Clock;
@@ -21,8 +22,9 @@ use crate::link::Link;
 use crate::memory::Memory;
 use crate::model::hotkey::Down;
 use crate::model::settings::Config;
-use crate::model::text::sample;
+use crate::model::text::{sample, shared};
 use crate::model::time::{Hours, Now};
+use crate::model::trim::Cut;
 use crate::model::{preferences, shots};
 use crate::programs::Programs;
 use crate::updater::Updater;
@@ -30,6 +32,9 @@ use crate::video::{How, Said, Spot, Video, Videos};
 use crate::world::World;
 
 pub const FOLDER: &str = r"C:\clips";
+
+/// Of every video that is on Discord.
+pub const LINK: &str = "https://cdn.discordapp.com/attachments/3/5/clip.mp4?ex=6947d5a0&is=1&hm=2";
 
 /// A clock that stands still on 20 December 2026 at 13:52, in Turkey.
 pub fn noon() -> Clock {
@@ -164,6 +169,7 @@ pub struct Recorder {
     pub state: &'static str,
     pub config: Config,
     pub games: Vec<Game>,
+    pub share: ShareState,
     /// There is a `config.toml`.
     pub set_up: bool,
     /// Whether Windows gave it the clip hotkey.
@@ -189,6 +195,14 @@ impl Recorder {
             state: "ready",
             config: preferences::sample(),
             games: Vec::new(),
+            share: ShareState {
+                revision: 0,
+                available: true,
+                channel: None,
+                boost_level: 0,
+                limit_bytes: limit_bytes(0),
+                jobs: Vec::new(),
+            },
             set_up: true,
             bound: true,
             refuses: None,
@@ -233,6 +247,7 @@ impl Recorder {
             "audio.inputs",
             "audio.input_level",
             "games.list",
+            "share.get",
         ];
         if !only_asks.contains(&command) {
             self.told.push((command.to_string(), json!(args)));
@@ -266,7 +281,41 @@ impl Recorder {
                 Ok(json!({ "accepted": values, "requires_rearm": [] }))
             }
             "games.list" => Ok(json!({ "games": self.games })),
+            "share.get" => Ok(json!(self.share)),
             "games.set" | "games.remove" if let Some(why) = self.refuses => Err(why.to_string()),
+            _ if let (Some(why), true) = (self.refuses, command.starts_with("share.")) => {
+                Err(why.to_string())
+            }
+            "share.link" => Ok(json!({
+                "clip_id": id,
+                "url": LINK,
+                "until": "2026-12-21T13:52:00+03:00",
+            })),
+            "share.delete" => self.edit(id, |clip| clip.shared = None),
+            _ if let Some(what) = command.strip_prefix("share.") => {
+                match what {
+                    "connect" => {
+                        self.share.channel = Some(Channel { name: "Trix clips".to_string() });
+                    }
+                    "disconnect" => self.share.channel = None,
+                    "set" => {
+                        self.share.boost_level = number("boost_level") as u8;
+                        self.share.limit_bytes = limit_bytes(self.share.boost_level);
+                    }
+                    _ => self.share.jobs.retain(|job| job.clip_id != id),
+                }
+                if what == "send" {
+                    self.share.jobs.push(Job {
+                        clip_id: id.to_string(),
+                        shrink: args.get("shrink").and_then(Value::as_bool).unwrap_or_default(),
+                        part: serde_json::from_value::<Part>(json!(args)).ok(),
+                        stage: Stage::Waiting,
+                        news: false,
+                    });
+                }
+                self.share.revision += 1;
+                Ok(json!(self.share))
+            }
             "games.set" => {
                 let game: Game = serde_json::from_value(json!(args)["game"].take()).unwrap();
                 match self.games.iter_mut().find(|other| other.is(&game.exe)) {
@@ -333,9 +382,13 @@ impl Recorder {
                 Ok(json!({}))
             }
             "library.keyframes" => {
-                let clip = self.clips.iter().find(|clip| clip.id == id).ok_or("no such clip")?;
-                let each_second = (0..clip.duration_ms).step_by(1000);
-                Ok(json!({ "keyframes": each_second.collect::<Vec<_>>() }))
+                let place = self.clips.iter().position(|clip| clip.id == id);
+                let cuts = self.cuts(place.ok_or("no such clip")?);
+                Ok(json!({
+                    "clip_id": id,
+                    "keyframes": cuts.iter().map(|cut| cut.at).collect::<Vec<_>>(),
+                    "bytes": cuts.iter().map(|cut| cut.before).collect::<Vec<_>>(),
+                }))
             }
             "library.export" => {
                 let clip = self.clips.iter().find(|clip| clip.id == id).ok_or("no such clip")?;
@@ -349,6 +402,13 @@ impl Recorder {
             }
             _ => Err(format!("unknown command: {command}")),
         }
+    }
+
+    /// Where it cuts this clip, if somebody asks.
+    pub fn cuts(&self, place: usize) -> Vec<Cut> {
+        let clip = &self.clips[place];
+        let each_second = (0..clip.duration_ms).step_by(1000);
+        each_second.map(|at| Cut { at, before: clip.bytes * at / clip.duration_ms }).collect()
     }
 
     fn edit(&mut self, id: &str, how: impl FnOnce(&mut ClipMeta)) -> Result<Value, String> {
@@ -411,6 +471,29 @@ impl StandIn {
         self.tell("shot_saved", json!(shot));
     }
 
+    /// A clip that is to be sent has come this far.
+    pub fn gets_to(&self, id: &str, stage: Stage) {
+        let mut recorder = self.recorder();
+        let job = recorder.share.jobs.iter_mut().find(|job| job.clip_id == id);
+        job.expect("it was told to send this clip").stage = stage;
+        recorder.share.revision += 1;
+        let state = json!(recorder.share);
+        drop(recorder);
+        self.tell("share_changed", state);
+    }
+
+    /// And now it is on Discord.
+    pub fn arrives(&self, id: &str) {
+        let mut recorder = self.recorder();
+        let clip = recorder.edit(id, |clip| clip.shared = Some(shared())).unwrap();
+        recorder.share.jobs.retain(|job| job.clip_id != id);
+        recorder.share.revision += 1;
+        let state = json!(recorder.share);
+        drop(recorder);
+        self.tell("clip_changed", clip);
+        self.tell("share_changed", state);
+    }
+
     pub fn use_folder(&self, folder: &Path, clips: Vec<ClipMeta>) {
         let mut recorder = self.recorder();
         recorder.folder = folder.to_path_buf();
@@ -429,7 +512,17 @@ impl Link for StandIn {
         if !self.is_connected() {
             return Err("not connected".to_string());
         }
+        let before = self.recorder().share.revision;
         let answer = self.recorder().answer(command, &args);
+        let state = self.recorder().share.clone();
+        if state.revision != before {
+            self.tell("share_changed", json!(state));
+        }
+        if command == "share.delete"
+            && let Ok(clip) = &answer
+        {
+            self.tell("clip_changed", clip.clone());
+        }
         if command == "library.export"
             && let Ok(trim) = &answer
         {
@@ -515,6 +608,8 @@ pub struct Desk {
     pub open: Mutex<Vec<Game>>,
     /// Whose pictures somebody wanted to see, and how large.
     pub seen: Mutex<Vec<(PathBuf, u32)>>,
+    /// What somebody was shown on Discord.
+    pub posts: Mutex<Vec<Shared>>,
 }
 
 impl Programs for Desk {
@@ -527,6 +622,11 @@ impl Programs for Desk {
             (path.file_name()?.to_string_lossy(), path.file_stem()?.to_string_lossy());
         let path = path.to_string_lossy().into_owned();
         Some(Game { path, ..program(&exe, &name) })
+    }
+
+    fn show_post(&self, post: &Shared) -> Result<(), String> {
+        self.posts.lock().unwrap().push(post.clone());
+        Ok(())
     }
 
     /// A disc in a colour of its own, for every other one.

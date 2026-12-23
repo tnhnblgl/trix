@@ -578,6 +578,7 @@ fn save_clip(
         has_audio: snapshot.settings.with_audio,
         favorite: false,
         game,
+        shared: None,
     };
     // A clip with no sidecar is still a clip — the next scan adopts it — so a
     // sidecar failure is logged, not propagated over the freshly written MP4.

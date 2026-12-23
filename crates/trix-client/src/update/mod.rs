@@ -195,24 +195,11 @@ pub fn open_releases_page(url: &str) -> Result<(), String> {
     if !is_releases_page(url) {
         return Err(format!("{url} is not a Trix releases page, so nothing was opened"));
     }
-    // `ShellExecuteW` reports failure as a value <= 32, which is the whole of
-    // its error contract -- it is a HINSTANCE for historical reasons and never
-    // a handle worth keeping.
-    let url = windows::core::HSTRING::from(url);
-    let result = unsafe {
-        windows::Win32::UI::Shell::ShellExecuteW(
-            None,
-            windows::core::w!("open"),
-            &url,
-            None,
-            None,
-            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-        )
-    };
-    if result.0 as isize <= 32 {
-        return Err("Windows could not open your browser".to_string());
+    if crate::shell::open(url) {
+        Ok(())
+    } else {
+        Err("Windows could not open your browser".to_string())
     }
-    Ok(())
 }
 
 /// Asks GitHub for a newer Trix.

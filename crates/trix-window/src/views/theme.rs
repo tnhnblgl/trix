@@ -66,6 +66,9 @@ pub const WARNING_TEXT: Color = Color::solid(0xFFB585);
 
 pub const FAVOURITE: Color = Color::solid(0xF5C451);
 
+/// It fits, or it is connected.
+pub const GOOD: Color = Color::solid(0x9FE3B4);
+
 /// What cannot be undone.
 pub const DANGER: Color = Color::solid(0xFF6B6B);
 pub const DANGER_TEXT: Color = Color::solid(0xFF7B7B);

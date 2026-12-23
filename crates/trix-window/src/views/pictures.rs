@@ -11,20 +11,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    DevicePixels, HeadlessAppContext, Keystroke, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PlatformAtlas, PlatformHeadlessRenderer, PlatformInput, Scene,
-    Size, WindowBackgroundAppearance, WindowHandle, get_gamma_correction_ratios, point, px, size,
+    ClipboardItem, DevicePixels, HeadlessAppContext, KeyUpEvent, Keystroke, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformAtlas, PlatformHeadlessRenderer,
+    PlatformInput, Scene, Size, WindowBackgroundAppearance, WindowHandle,
+    get_gamma_correction_ratios, point, px, size,
 };
 use gpui_renderer_d3d11::{D3D11Renderer, D3D11Session, FontRenderingParams};
 use image::RgbaImage;
 use trix_client::update::UpdateState;
 use trix_proto::ClipMeta;
+use trix_proto::share::{Channel, Stage as Far};
 use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP};
 use windows::core::w;
 
 use super::icons::Icons;
 use super::shell::{Shell, bind_keys};
-use crate::model::text::sample;
+use crate::model::text::{sample, shared};
 use crate::model::updates;
 use crate::stand_in::{Props, StandIn, program, sample_games, sample_library, sample_shots};
 use crate::video::Said;
@@ -167,13 +169,16 @@ impl Studio {
 
     fn keys(&mut self, keys: &'static str) {
         for key in keys.split(' ') {
-            let key = Keystroke::parse(key).unwrap();
+            let keystroke = Keystroke::parse(key).unwrap();
+            let pressed = keystroke.clone();
             self.cx
                 .update_window(self.window.into(), |_, window, cx| {
-                    window.dispatch_keystroke(key, cx)
+                    window.dispatch_keystroke(pressed, cx)
                 })
                 .unwrap();
             self.cx.run_until_parked();
+            // A button waits for this.
+            self.send(PlatformInput::KeyUp(KeyUpEvent { keystroke }));
         }
     }
 
@@ -256,7 +261,7 @@ fn pictures() {
     clips.click(x, y, MouseButton::Right);
     clips.click(x, y, MouseButton::Right);
     clips.save("menu", 125);
-    clips.keys("down down enter");
+    clips.keys("down down down enter");
     clips.save("rename", 125);
     clips.keys("escape delete");
     clips.save("question", 125);
@@ -282,7 +287,7 @@ fn pictures() {
 
     let mut small = Studio::open(880.0, 560.0, sample_library());
     small.save("small", 100);
-    small.keys("right menu down enter");
+    small.keys("right menu down down enter");
     small.save("small-rename", 100);
     small.keys("escape shift-right");
     small.save("small-select", 100);
@@ -342,6 +347,135 @@ fn pictures_of_the_page() {
     full.cx.advance_clock(Duration::from_secs(3));
     full.cx.run_until_parked();
     full.save("full-alone", 125);
+}
+
+/// One clip that Discord takes as it is, one that is too large for it, and one that is
+/// there already.
+fn to_share() -> Vec<ClipMeta> {
+    let mut clips = sample_library();
+    clips[0].bytes = 14_889_779;
+    clips[1] = ClipMeta { bytes: 37_958_452, duration_ms: 20_900, ..clips[1].clone() };
+    clips[2].shared = Some(shared());
+    clips
+}
+
+fn with_a_channel(recorder: &StandIn, _: &Props) {
+    recorder.recorder().share.channel = Some(Channel { name: "Trix clips".to_string() });
+}
+
+impl Studio {
+    /// Presses Share on the page that is open.
+    fn share(&mut self) {
+        let update = |shell: &mut Shell, window: &mut gpui::Window, cx: &mut gpui::Context<_>| {
+            shell.clips().clone().update(cx, |clips, cx| clips.press_share(window, cx));
+        };
+        self.window.update(&mut self.cx, update).unwrap();
+        self.cx.run_until_parked();
+    }
+
+    /// Somebody stays on the page. Then the film begins, and it is known where the clip
+    /// can be cut.
+    fn stay(&mut self) {
+        self.cx.advance_clock(Duration::from_secs(1));
+        self.cx.run_until_parked();
+    }
+
+    /// The clip that was shared last has come this far.
+    fn gets_to(&mut self, far: Far) {
+        let id = self.recorder.recorder().share.jobs[0].clip_id.clone();
+        self.recorder.gets_to(&id, far);
+        self.cx.run_until_parked();
+    }
+}
+
+#[test]
+#[ignore = "writes pictures to look at"]
+fn pictures_of_sharing() {
+    let mut page = Studio::open_after(1180.0, 760.0, to_share(), with_a_channel);
+    page.keys("right enter");
+    page.save("share", 125);
+    page.share();
+    page.save("share-fits", 125);
+    page.keys("tab enter");
+    page.gets_to(Far::Sending { sent: 12_687_770, total: 20_237_517 });
+    page.save("share-sending", 125);
+    page.gets_to(Far::Shrinking { percent: 42 });
+    page.save("share-shrinking", 125);
+    let why = "Discord can’t be reached from this connection.".to_string();
+    page.gets_to(Far::Failed { why });
+    page.save("share-failed", 125);
+    page.keys("right");
+    page.stay();
+    page.share();
+    for percent in [100, 150, 125] {
+        page.save("share-too-large", percent);
+    }
+    page.keys("tab tab enter");
+    page.save("share-trim", 125);
+    let (_, seek) = *page.props.cinema.last().seeks.last().unwrap();
+    page.say(Said::At { at: 4_000, seek });
+    page.keys("i");
+    page.save("share-trim-too-large", 125);
+    page.keys("escape right");
+    page.stay();
+    for percent in [100, 150, 125] {
+        page.save("share-sent", percent);
+    }
+    page.keys("delete");
+    page.save("share-sent-question", 125);
+}
+
+#[test]
+#[ignore = "writes pictures to look at"]
+fn pictures_of_sharing_in_a_small_window() {
+    let mut small = Studio::open_after(880.0, 560.0, to_share(), with_a_channel);
+    small.keys("right right enter");
+    small.share();
+    small.save("share-small-too-large", 100);
+    small.keys("tab tab enter");
+    small.save("share-small-trim", 100);
+    small.keys("escape right");
+    small.stay();
+    small.save("share-small-sent", 100);
+    small.keys("escape menu");
+    small.save("share-small-menu", 100);
+
+    let mut small = Studio::open_after(880.0, 560.0, to_share(), with_a_channel);
+    small.click(SETTINGS.0, SETTINGS.1, MouseButton::Left);
+    small.click(80.0, 330.0, MouseButton::Left);
+    small.save("share-settings-small", 100);
+}
+
+/// From the first clip to the channel.
+#[test]
+#[ignore = "writes pictures to look at"]
+fn pictures_of_setting_sharing_up() {
+    let mut first = Studio::open(1180.0, 760.0, to_share());
+    first.window.update(&mut first.cx, |_, window, _| window.activate_window()).unwrap();
+    first.keys("right enter");
+    first.share();
+    first.save("share-no-channel", 125);
+    first.keys("tab enter");
+    first.save("share-settings-empty", 125);
+    let address = "https://discord.com/api/webhooks/1234567890123456789/a-made-up-token";
+    first.cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(address.to_string())));
+    first.keys("ctrl-v");
+    first.save("share-settings-typed", 125);
+    first.recorder.recorder().refuses =
+        Some("Discord doesn’t know this webhook. Copy its URL again.");
+    first.keys("enter");
+    first.save("share-settings-refused", 125);
+    first.recorder.recorder().refuses = None;
+    first.keys("enter ctrl-v enter");
+    first.save("share-settings", 125);
+    first.keys("enter");
+    first.save("share-settings-change", 125);
+    first.keys("escape");
+    let update = |shell: &mut Shell, _: &mut gpui::Window, cx: &mut gpui::Context<_>| {
+        shell.settings().clone().update(cx, |page, cx| page.pretend_to_connect(cx));
+    };
+    first.window.update(&mut first.cx, update).unwrap();
+    first.save("share-settings-checking", 125);
 }
 
 /// Screenshots, with their pictures in the folder.

@@ -118,6 +118,7 @@ enum Kind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Size {
     Small,
+    Snug,
     Normal,
     Large,
 }
@@ -196,6 +197,12 @@ impl Button {
         self
     }
 
+    /// For the panel beside a video, which is narrow.
+    pub fn snug(mut self) -> Self {
+        self.size = Size::Snug;
+        self
+    }
+
     /// For the latest clip.
     pub fn large(mut self) -> Self {
         self.size = Size::Large;
@@ -246,8 +253,15 @@ impl RenderOnce for Button {
         let (height, padding, radius) = match self.size {
             Size::Small if quiet => (30.0, 10.0, RADIUS_CONTROL),
             Size::Small => (28.0, S3, RADIUS_CONTROL),
+            Size::Snug => (36.0, 14.0, RADIUS_CONTROL),
             Size::Normal => (36.0, S4, RADIUS_CONTROL),
             Size::Large => (38.0, S4, RADIUS_PICTURE),
+        };
+        let snug = self.size == Size::Snug;
+        let (gap, sign) = match self.size {
+            _ if quiet => (6.0, 16.0),
+            Size::Snug => (7.0, 15.0),
+            _ => (S2, 16.0),
         };
         let name = self.name.unwrap_or_else(|| self.label.clone());
         let base = match self.on_click {
@@ -259,10 +273,11 @@ impl RenderOnce for Button {
         base.flex_none()
             .h(px(height))
             .px(px(padding))
+            .when(snug && self.icon.is_some(), |button| button.pl(px(11.0)).pr(px(13.0)))
             .rounded(px(radius))
             .flex()
             .items_center()
-            .gap(px(if quiet { 6.0 } else { S2 }))
+            .gap(px(gap))
             .whitespace_nowrap()
             .text_color(color)
             .when_some(self.focus, |button, focus| button.track_focus(&focus))
@@ -276,7 +291,7 @@ impl RenderOnce for Button {
                 Kind::Quiet if pressed => button.bg(WASH),
                 Kind::Quiet => button,
             })
-            .children(self.icon.map(|(path, lit)| icon(path, 16.0, lit.unwrap_or(color))))
+            .children(self.icon.map(|(path, lit)| icon(path, sign, lit.unwrap_or(color))))
             .child(self.label)
             .when_some(self.menu.flatten(), |button, menu| {
                 button.relative().child(under_button(&menu))

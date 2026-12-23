@@ -35,20 +35,8 @@ impl Settings {
         let known = !config.is_empty();
         let control = known.then(|| self.control(row, config, rest, window, cx));
         let problem = self.prefs.read(cx).hotkey_problem(row);
-        let problem = problem.or_else(|| self.trouble_with(row, cx)).map(|problem| {
-            div()
-                .id("problem")
-                .role(Role::Status)
-                .aria_label(problem.clone())
-                .mt(px(S1))
-                .flex()
-                .gap(px(6.0))
-                .text_size(px(12.5))
-                .text_color(WARNING_TEXT)
-                .child(div().pt(px(1.0)).child(icon(icons::ALERT, 14.0, WARNING)))
-                .child(div().flex_1().min_w_0().child(problem))
-        });
-        let words = about(row.name, row.help).children(problem);
+        let problem = problem.or_else(|| self.trouble_with(row, cx));
+        let words = about(row.name, row.help).children(problem.map(trouble));
         self.frame(row.key, words, column(control.unwrap_or_default()))
     }
 
@@ -338,6 +326,22 @@ pub(super) fn about(name: &'static str, help: impl Into<SharedString>) -> Div {
         .min_w_0()
         .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(name))
         .child(div().mt(px(2.0)).text_size(px(12.5)).text_color(FAINT).child(help.into()))
+}
+
+/// What is wrong with it. Stands below that.
+pub(super) fn trouble(problem: String) -> Stateful<Div> {
+    div()
+        .id("problem")
+        .debug_selector(|| "problem".to_string())
+        .role(Role::Status)
+        .aria_label(problem.clone())
+        .mt(px(S1))
+        .flex()
+        .gap(px(6.0))
+        .text_size(px(12.5))
+        .text_color(WARNING_TEXT)
+        .child(div().pt(px(1.0)).child(icon(icons::ALERT, 14.0, WARNING)))
+        .child(div().flex_1().min_w_0().child(problem))
 }
 
 pub(super) fn column(control: Vec<AnyElement>) -> Div {

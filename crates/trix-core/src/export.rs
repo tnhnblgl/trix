@@ -67,7 +67,7 @@ const MAX_CONSECUTIVE_EMPTY_READS: u32 = 64;
 /// Advances the consecutive-empty-read counter, bailing with `source` and
 /// `label` named once [`MAX_CONSECUTIVE_EMPTY_READS`] is exceeded. `label`
 /// names which stream was being read ("video" or "audio"), since both
-/// `keyframes_ms`'s video-only pass and `copy_stream`'s pass over either
+/// `keyframes`' video-only pass and `copy_stream`'s pass over either
 /// track call this same function.
 ///
 /// Pulled out of the read loop so this bound can be unit-tested without
@@ -86,12 +86,35 @@ fn count_empty_read(empty_reads: u32, source: &Path, label: &str) -> Result<u32>
     Ok(empty_reads)
 }
 
-fn video_stream() -> u32 {
+pub(crate) fn video_stream() -> u32 {
     MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32
 }
 
-fn audio_stream() -> u32 {
+pub(crate) fn audio_stream() -> u32 {
     MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32
+}
+
+/// The next sample of a stream, or `None` at its end. `label` is for the message.
+pub(crate) fn next_sample(
+    reader: &IMFSourceReader,
+    stream: u32,
+    source: &Path,
+    label: &str,
+) -> Result<Option<IMFSample>> {
+    let mut empty_reads = 0u32;
+    loop {
+        let mut flags = 0u32;
+        let mut sample: Option<IMFSample> = None;
+        unsafe { reader.ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample)) }
+            .with_context(|| format!("reading {label} from {} failed", source.display()))?;
+        if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+            return Ok(None);
+        }
+        if sample.is_some() {
+            return Ok(sample);
+        }
+        empty_reads = count_empty_read(empty_reads, source, label)?;
+    }
 }
 
 /// Opens `source` for **compressed** reading.
@@ -100,7 +123,7 @@ fn audio_stream() -> u32 {
 /// `SetCurrentMediaType`. Ask a source reader for a decoded type and it inserts
 /// a decoder; leave the type alone and it hands over the file's own H.264 and
 /// AAC samples untouched. That is the whole stream copy.
-fn open_compressed(source: &Path, with_audio: bool) -> Result<IMFSourceReader> {
+pub(crate) fn open_compressed(source: &Path, with_audio: bool) -> Result<IMFSourceReader> {
     if !source.is_file() {
         anyhow::bail!("{} is not a file", source.display());
     }
@@ -125,11 +148,6 @@ fn open_compressed(source: &Path, with_audio: bool) -> Result<IMFSourceReader> {
 /// One compressed sample's timing, without the payload.
 struct SampleTiming {
     pts_100ns: i64,
-    // `keyframes_ms` only needs the position, not the length. Task 2's remux
-    // reads this same field to reproduce each sample's duration in the copy,
-    // so it stays on the struct rather than being trimmed to what this file
-    // alone uses.
-    #[allow(dead_code)]
     duration_100ns: i64,
     keyframe: bool,
 }
@@ -146,9 +164,17 @@ fn timing(sample: &IMFSample) -> SampleTiming {
     }
 }
 
-/// Every keyframe position in `source`, in milliseconds, ascending.
+/// Where a clip can be cut, and what that costs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keyframe {
+    pub at_ms: u64,
+    /// How large a file would be that ends here.
+    pub bytes_before: u64,
+}
+
+/// Every keyframe of `source`, ascending.
 ///
-/// Always starts with 0: the first sample of a Trix clip is a keyframe by
+/// Always starts with one at 0: the first sample of a Trix clip is a keyframe by
 /// construction (`replay.rs` refuses to mux a snapshot whose first packet is
 /// not one), and a UI that draws ticks needs a tick at the start regardless.
 ///
@@ -156,33 +182,37 @@ fn timing(sample: &IMFSample) -> SampleTiming {
 /// clip is tens of milliseconds. It is not cached: the UI asks once per clip
 /// opened, and a cache would have to be invalidated on delete and on a clip_dir
 /// move for no measurable gain.
-pub fn keyframes_ms(source: &Path) -> Result<Vec<u64>> {
+pub fn keyframes(source: &Path) -> Result<Vec<Keyframe>> {
+    let file = std::fs::metadata(source).map(|file| file.len()).unwrap_or(0);
     let reader = open_compressed(source, false)?;
     let stream = video_stream();
     let mut keys = Vec::new();
-    let mut empty_reads = 0u32;
-    loop {
-        let mut flags = 0u32;
-        let mut sample: Option<IMFSample> = None;
-        unsafe { reader.ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample)) }
-            .with_context(|| format!("reading video from {} failed", source.display()))?;
-        if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
-            break;
-        }
-        let Some(sample) = sample else {
-            empty_reads = count_empty_read(empty_reads, source, "video")?;
-            continue;
-        };
-        empty_reads = 0;
+    let (mut video, mut length_ms) = (0u64, 0u64);
+    while let Some(sample) = next_sample(&reader, stream, source, "video")? {
         let t = timing(&sample);
         if t.keyframe {
-            keys.push((t.pts_100ns.max(0) / 10_000) as u64);
+            keys.push(Keyframe { at_ms: to_ms(t.pts_100ns), bytes_before: video });
         }
+        video += u64::from(unsafe { sample.GetTotalLength() }.unwrap_or(0));
+        length_ms = length_ms.max(to_ms(t.pts_100ns + t.duration_100ns));
     }
-    if keys.first() != Some(&0) {
-        keys.insert(0, 0);
+    if keys.first().is_none_or(|first| first.at_ms != 0) {
+        keys.insert(0, Keyframe { at_ms: 0, bytes_before: 0 });
     }
+    spread(&mut keys, file.saturating_sub(video), length_ms);
     Ok(keys)
+}
+
+fn to_ms(time_100ns: i64) -> u64 {
+    (time_100ns.max(0) / 10_000) as u64
+}
+
+/// The sound and what holds the file together take the same everywhere, unlike
+/// the picture. Each keyframe gets what lies before it of that.
+fn spread(keys: &mut [Keyframe], rest: u64, length_ms: u64) {
+    for key in keys {
+        key.bytes_before += (rest * key.at_ms).checked_div(length_ms).unwrap_or(0);
+    }
 }
 
 /// What to export, and to where.
@@ -267,7 +297,7 @@ pub fn export_fast(request: FastExport<'_>) -> Result<ExportOutcome> {
     // Deliberately before any attempt: a source that cannot even be indexed
     // must fail with `dest` untouched, rather than after a sink writer has
     // already truncated it.
-    let keys = keyframes_ms(request.source)?;
+    let keys: Vec<u64> = keyframes(request.source)?.iter().map(|key| key.at_ms).collect();
     let start_ms = snap_start(&keys, request.start_ms);
     let start_100ns = (start_ms as i64) * 10_000;
     let end_100ns = (request.end_ms as i64) * 10_000;
@@ -527,7 +557,7 @@ fn run_export(
 /// refusal is as likely to land in `copy_stream` or at `Finalize` as in this
 /// function. [`with_video_only_retry`] is what turns any of them into a silent
 /// export rather than a failed one.
-fn open_sink(
+pub(crate) fn open_sink(
     dest: &Path,
     video_type: &IMFMediaType,
     audio_type: Option<&IMFMediaType>,
@@ -563,16 +593,16 @@ fn open_sink(
     }
 }
 
-struct CopiedStream {
+pub(crate) struct CopiedStream {
     packets: usize,
     written_100ns: i64,
 }
 
 /// Reads one stream start-to-finish, writing only the samples inside the range
 /// and rebasing their timestamps so the output starts at zero. `label`
-/// ("video" or "audio") is only for `count_empty_read`'s error message.
+/// ("video" or "audio") is only for the message if that fails.
 #[allow(clippy::too_many_arguments)]
-fn copy_stream(
+pub(crate) fn copy_stream(
     reader: &IMFSourceReader,
     writer: &IMFSinkWriter,
     in_stream: u32,
@@ -584,20 +614,7 @@ fn copy_stream(
 ) -> Result<CopiedStream> {
     let mut packets = 0usize;
     let mut written_100ns = 0i64;
-    let mut empty_reads = 0u32;
-    loop {
-        let mut flags = 0u32;
-        let mut sample: Option<IMFSample> = None;
-        unsafe { reader.ReadSample(in_stream, 0, None, Some(&mut flags), None, Some(&mut sample)) }
-            .with_context(|| format!("reading {} failed", source.display()))?;
-        if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
-            break;
-        }
-        let Some(sample) = sample else {
-            empty_reads = count_empty_read(empty_reads, source, label)?;
-            continue;
-        };
-        empty_reads = 0;
+    while let Some(sample) = next_sample(reader, in_stream, source, label)? {
         let t = timing(&sample);
         if t.pts_100ns < start_100ns {
             continue;
@@ -627,6 +644,18 @@ mod tests {
         assert_eq!(snap_start(&keys, 0), 0);
     }
 
+    /// Sound and index take the same everywhere, so the middle has half of them.
+    #[test]
+    fn what_is_no_picture_is_spread_over_the_time() {
+        let key = |at_ms, bytes_before| Keyframe { at_ms, bytes_before };
+        let mut keys = [key(0, 0), key(1000, 500), key(2000, 5000)];
+        spread(&mut keys, 400, 4000);
+        assert_eq!(keys, [key(0, 0), key(1000, 600), key(2000, 5200)]);
+        // A file with nothing in it. There is nothing to divide by.
+        spread(&mut keys[..1], 400, 0);
+        assert_eq!(keys[0], key(0, 0));
+    }
+
     /// A clip whose index somehow arrives without a leading 0 must still export
     /// from the top rather than refuse.
     #[test]
@@ -651,7 +680,7 @@ mod tests {
     /// The bound from `MAX_CONSECUTIVE_EMPTY_READS`: a long run of legitimate
     /// gaps must not trip it (a real file can have a few), but it must still
     /// end the loop eventually so a source that only ever returns nothing
-    /// cannot hang `keyframes_ms` forever. This calls the exact function the
+    /// cannot hang `keyframes` forever. This calls the exact function the
     /// read loop calls, so it exercises the real guard without needing Media
     /// Foundation -- same shape as `sound/decode.rs`'s equivalent test. Uses
     /// the "audio" label (rather than "video", as every other test here
@@ -901,7 +930,7 @@ mod tests {
     }
 
     /// The pre-creation window, end to end through the public function: the
-    /// source does not exist, so `keyframes_ms` fails before any sink writer
+    /// source does not exist, so `keyframes` fails before any sink writer
     /// is created, and the file already sitting at `dest` must be left exactly
     /// as it was. (No Media Foundation involved -- `open_compressed` refuses a
     /// path that is not a file before it starts MF.)
@@ -938,10 +967,36 @@ mod tests {
         let Ok(path) = std::env::var("TRIX_TEST_CLIP") else {
             panic!("set TRIX_TEST_CLIP to an .mp4 path");
         };
-        let keys = keyframes_ms(Path::new(&path)).expect("indexing a real clip");
-        assert_eq!(keys.first(), Some(&0), "a clip always has a keyframe at 0");
+        let keys = keyframes(Path::new(&path)).expect("indexing a real clip");
+        assert_eq!(keys.first(), Some(&Keyframe { at_ms: 0, bytes_before: 0 }));
         assert!(keys.len() > 1, "a GOP-pinned clip has one keyframe per second: {keys:?}");
-        assert!(keys.windows(2).all(|w| w[0] < w[1]), "ascending and unique: {keys:?}");
+        assert!(keys.windows(2).all(|w| w[0].at_ms < w[1].at_ms), "ascending and unique: {keys:?}");
+    }
+
+    /// What is said about the size of a part before it is cut, against the file
+    /// that comes out. A part that is said to fit is cut and sent.
+    #[test]
+    #[ignore = "needs a real clip; set TRIX_TEST_CLIP"]
+    fn a_part_is_as_large_as_its_keyframes_say() {
+        let source = std::path::PathBuf::from(std::env::var_os("TRIX_TEST_CLIP").unwrap());
+        let dir = scratch_dir("part-size");
+        let dest = dir.join("part.mp4");
+        let whole = std::fs::metadata(&source).unwrap().len();
+        let keys = keyframes(&source).expect("indexing a real clip");
+        let last = keys.len() - 1;
+        let mut ends: Vec<(u64, u64)> =
+            keys.iter().map(|key| (key.at_ms, key.bytes_before)).collect();
+        ends.push((u64::MAX / 10_000_000, whole));
+        for (from, to) in [(0, last + 1), (0, last), (last / 2, last + 1), (1, last / 2 + 1)] {
+            let ((start_ms, before), (end_ms, until)) = (ends[from], ends[to]);
+            export_fast(FastExport { source: &source, dest: &dest, start_ms, end_ms }).unwrap();
+            let real = std::fs::metadata(&dest).unwrap().len();
+            let said = until - before;
+            let off = (said as f64 / real as f64 - 1.0) * 100.0;
+            println!("{from}..{to}: said {said}, is {real}, {off:+.2} %");
+            assert!(off.abs() < 1.0, "{off:+.2} %");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The other half of the by-hand gate. Exports the middle of a real clip
@@ -979,8 +1034,8 @@ mod tests {
             "a 2 s trim of a longer clip must be smaller than the source"
         );
         // The proof it is a valid MP4 and not just bytes: re-index it.
-        let keys = keyframes_ms(&dest).expect("the export must itself be readable");
-        assert_eq!(keys.first(), Some(&0), "the export must start on a keyframe");
+        let keys = keyframes(&dest).expect("the export must itself be readable");
+        assert_eq!(keys.first().map(|key| key.at_ms), Some(0), "it must start on a keyframe");
 
         // Guarded on the source, because TRIX_TEST_CLIP may legitimately point
         // at a clip recorded with the microphone and system audio both off.

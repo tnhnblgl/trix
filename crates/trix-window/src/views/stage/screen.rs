@@ -8,8 +8,11 @@ use gpui::{
     Pixels, Render, Role, Stateful, StyledText, Window, canvas, div, img, prelude::*, px,
 };
 
+use trix_proto::share::{Part, part_fits};
+
 use super::fullscreen::BAR;
-use super::{Showing, Stage, StageEvent, Trouble};
+use super::{Stage, StageEvent, Trouble};
+use crate::model::text;
 use crate::model::trim::{Trim, clock};
 use crate::video::Spot;
 use crate::views::controls::{Button, leave_keyboard, read_out, silent_button};
@@ -198,42 +201,61 @@ impl Stage {
         Some(div().whitespace_nowrap().text_color(DIM).child(text))
     }
 
-    /// What the trim is, and the button that saves it.
+    /// What the trim is, and the button that saves it, or sends it.
     fn trimming(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let Showing { trim: Some(trim), .. } = self.showing.as_ref()? else { return None };
-        let (words, numbers, problem) = words_of(trim);
+        let showing = self.showing.as_ref()?;
+        let trim = showing.trim.as_ref()?;
+        let limit = showing.choosing.as_ref().map(|choosing| choosing.limit);
+        let Words { text, numbers, verdict } = words_of(trim, limit);
         let bright = HighlightStyle {
             color: Some(TEXT.into()),
             font_weight: Some(FontWeight::SEMIBOLD),
             ..Default::default()
         };
-        let red = HighlightStyle { color: Some(DANGER_TEXT.into()), ..Default::default() };
+        let problem = verdict.as_ref().is_some_and(|(_, good)| !good);
+        let color = if problem { DANGER_TEXT } else { GOOD };
+        let lit = HighlightStyle { color: Some(color.into()), ..Default::default() };
         let highlights = numbers.into_iter().map(|number| (number, bright));
-        let highlights = highlights.chain(problem.clone().map(|problem| (problem, red)));
-        let text = StyledText::new(words.clone()).with_highlights(highlights);
+        let highlights = highlights.chain(verdict.map(|(part, _)| (part, lit)));
+        let drawn = StyledText::new(text.clone()).with_highlights(highlights);
 
-        let label = if self.exporting { "Exporting…" } else { "Export trimmed" };
-        let button = Button::new("export", label).icon(icons::TRIM).primary().large();
-        let button = if self.exporting || problem.is_some() {
-            button
+        let buttons = if limit.is_some() {
+            let part = Part { start_ms: trim.from(), end_ms: trim.to() };
+            let send = Button::new("send-part", "Send this part").icon(icons::SEND).primary();
+            let send = if problem {
+                send
+            } else {
+                send.on_click(cx.listener(move |_, _, _, cx| cx.emit(StageEvent::Send(part))))
+            };
+            let cancel = Button::new("keep-part", "Cancel").named("Cancel sending a part");
+            let cancel =
+                cancel.on_click(cx.listener(|_, _, _, cx| cx.emit(StageEvent::KeepToOneself)));
+            vec![cancel, send.large()]
         } else {
-            button.on_click(cx.listener(|stage, _, _, cx| stage.export(cx)))
+            let label = if self.exporting { "Exporting…" } else { "Export trimmed" };
+            let export = Button::new("export", label).icon(icons::TRIM).primary().large();
+            let rests = self.exporting || problem;
+            vec![if rests {
+                export
+            } else {
+                export.on_click(cx.listener(|stage, _, _, cx| stage.export(cx)))
+            }]
         };
-        let words = if problem.is_some() {
-            div().id("selected").role(Role::Status).aria_label(words)
+        let words = if problem {
+            div().id("selected").role(Role::Status).aria_label(text)
         } else {
-            read_out("selected", words)
+            read_out("selected", text)
         };
-        let words = words.flex_1().min_w_0().text_color(DIM).child(text);
+        let words = words.flex_1().min_w_0().text_color(DIM).child(drawn);
         Some(
             div()
                 .flex_none()
                 .h(px(38.0))
                 .flex()
                 .items_center()
-                .gap(px(S3))
-                .child(words)
-                .child(button),
+                .gap(px(S2))
+                .child(words.mr(px(S1)))
+                .children(buttons),
         )
     }
 }
@@ -245,34 +267,46 @@ fn why(trouble: Trouble) -> &'static str {
     }
 }
 
-/// "In 0:02.0 · Out 0:10.4 · 0:08.4 selected". If that cannot be saved, the end of
-/// it says why. Also which parts are numbers, and which one is the problem.
-fn words_of(trim: &Trim) -> (String, Vec<Range<usize>>, Option<Range<usize>>) {
-    let mut words = String::new();
+/// What a trim is, in words.
+struct Words {
+    text: String,
+    numbers: Vec<Range<usize>>,
+    /// The end of the text, if that says whether it will do.
+    verdict: Option<(Range<usize>, bool)>,
+}
+
+/// "In 0:02.0 · Out 0:10.4 · 0:08.4 selected". If that cannot be saved, the end of it
+/// says why. If it is to be sent, and no more than `limit` can be, the end says how large
+/// it is.
+fn words_of(trim: &Trim, limit: Option<u64>) -> Words {
+    let mut text = String::new();
     let mut numbers = Vec::new();
-    let mut number = |words: &mut String, at: u64| {
-        let start = words.len();
-        words.push_str(&clock(at));
-        numbers.push(start..words.len());
+    let mut number = |text: &mut String, at: u64| {
+        let start = text.len();
+        text.push_str(&clock(at));
+        numbers.push(start..text.len());
     };
-    words.push_str("In ");
-    number(&mut words, trim.from());
-    words.push_str(" · Out ");
-    number(&mut words, trim.to());
-    words.push_str(" · ");
-    let problem = match trim.wrong() {
-        Some(why) => {
-            let start = words.len();
-            words.push_str(why);
-            Some(start..words.len())
-        }
-        None => {
-            number(&mut words, trim.selected());
-            words.push_str(" selected");
-            None
-        }
-    };
-    (words, numbers, problem)
+    text.push_str("In ");
+    number(&mut text, trim.from());
+    text.push_str(" · Out ");
+    number(&mut text, trim.to());
+    text.push_str(" · ");
+    let wrong = trim.wrong().map(|why| (why.to_string(), false));
+    if wrong.is_none() {
+        number(&mut text, trim.selected());
+        text.push_str(" selected");
+    }
+    let verdict = wrong.or_else(|| {
+        let (size, fits) = (trim.size(), part_fits(trim.size(), limit?));
+        text.push_str(" · ");
+        Some((format!("{}, {}", text::size(size), if fits { "fits" } else { "too large" }), fits))
+    });
+    let verdict = verdict.map(|(says, good)| {
+        let start = text.len();
+        text.push_str(&says);
+        (start..text.len(), good)
+    });
+    Words { text, numbers, verdict }
 }
 
 #[cfg(test)]
@@ -281,19 +315,38 @@ mod tests {
 
     #[test]
     fn the_words_name_the_points_or_the_problem() {
-        let mut trim = Trim::new(12_000).unwrap();
+        let mut trim = Trim::new(12_000, 0).unwrap();
         trim.set_from(2_000);
         trim.set_to(10_400);
-        let (words, numbers, problem) = words_of(&trim);
-        assert_eq!(words, "In 0:02.0 · Out 0:10.4 · 0:08.4 selected");
-        let numbers: Vec<_> = numbers.into_iter().map(|number| &words[number]).collect();
+        let Words { text, numbers, verdict } = words_of(&trim, None);
+        assert_eq!(text, "In 0:02.0 · Out 0:10.4 · 0:08.4 selected");
+        let numbers: Vec<_> = numbers.into_iter().map(|number| &text[number]).collect();
         assert_eq!(numbers, ["0:02.0", "0:10.4", "0:08.4"]);
-        assert_eq!(problem, None);
+        assert_eq!(verdict, None);
 
         trim.set_to(1_000);
-        let (words, numbers, problem) = words_of(&trim);
-        assert_eq!(words, "In 0:02.0 · Out 0:01.0 · Set the out point after the in point.");
-        assert_eq!(numbers.len(), 2);
-        assert_eq!(&words[problem.unwrap()], "Set the out point after the in point.");
+        for limit in [None, Some(5)] {
+            let Words { text, numbers, verdict } = words_of(&trim, limit);
+            assert_eq!(text, "In 0:02.0 · Out 0:01.0 · Set the out point after the in point.");
+            assert_eq!(numbers.len(), 2);
+            let (part, good) = verdict.unwrap();
+            assert_eq!((&text[part], good), ("Set the out point after the in point.", false));
+        }
+    }
+
+    #[test]
+    fn a_part_to_send_says_whether_it_fits() {
+        const MB: u64 = 1024 * 1024;
+        let mut trim = Trim::new(10_000, 40 * MB).unwrap();
+        let verdict = |trim: &Trim| {
+            let Words { text, numbers, verdict } = words_of(trim, Some(20 * MB));
+            assert_eq!(numbers.len(), 3);
+            let (part, good) = verdict.unwrap();
+            assert!(text.starts_with("In ") && text.contains(" selected · "), "{text}");
+            (text[part].to_string(), good)
+        };
+        assert_eq!(verdict(&trim), ("40.0\u{a0}MB, too large".to_string(), false));
+        trim.set_from(5_100);
+        assert_eq!(verdict(&trim), ("19.6\u{a0}MB, fits".to_string(), true));
     }
 }

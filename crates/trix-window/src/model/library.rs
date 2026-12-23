@@ -17,6 +17,7 @@ use trix_proto::{ClipMeta, Event};
 use super::text;
 use super::time::Made;
 use super::toasts::Toast;
+use super::trim::Cut;
 
 /// How many clips are asked for at a time.
 const PAGE: usize = 200;
@@ -142,6 +143,8 @@ pub struct Question {
     ids: Vec<String>,
     /// Of the only clip, if it is one.
     pub title: Option<String>,
+    /// Some of it was posted on Discord, and stays there.
+    pub posted: bool,
 }
 
 impl Question {
@@ -177,6 +180,13 @@ struct Deletion {
     removed: usize,
     failed: usize,
     why: Option<String>,
+}
+
+/// Where a clip can be cut, and how much of its file comes before each of these places.
+#[derive(Debug, Deserialize)]
+struct Keyframes {
+    keyframes: Vec<u64>,
+    bytes: Vec<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -226,7 +236,7 @@ pub struct Library {
     deletion: Option<Deletion>,
     reload_after_deletion: bool,
     /// Of the clip that was asked about last, once the recorder has answered.
-    keyframes: Option<(String, Vec<u64>)>,
+    cuts: Option<(String, Vec<Cut>)>,
     exporting: bool,
     revision: u64,
 }
@@ -258,7 +268,7 @@ impl Library {
             question: None,
             deletion: None,
             reload_after_deletion: false,
-            keyframes: None,
+            cuts: None,
             exporting: false,
             revision: 0,
         }
@@ -329,6 +339,11 @@ impl Library {
         }
     }
 
+    /// Whether a clip that is not listed does not exist.
+    pub fn is_complete(&self) -> bool {
+        self.loaded && self.load.is_none()
+    }
+
     /// Why some or all clips are missing.
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
@@ -367,6 +382,10 @@ impl Library {
     pub fn event(&mut self, event: &Event, now: Instant) -> Vec<Order> {
         match event.event.as_str() {
             "clip_saved" => self.saved(&event.data, now),
+            "clip_changed" => {
+                self.changed(&event.data);
+                Vec::new()
+            }
             "config_changed" => {
                 self.configured(&event.data);
                 match text_of(&event.data, "clip_dir_resolved").map(Path::new) {
@@ -412,12 +431,7 @@ impl Library {
             Ask::Page { load, .. } => self.page(load, answer),
             Ask::Rename { .. } | Ask::Favourite { .. } => match told(answer) {
                 Ok(clip) => {
-                    if let Ok(clip) = serde_json::from_value::<ClipMeta>(clip) {
-                        self.changes += 1;
-                        self.change(|library| {
-                            library.replace(clip);
-                        });
-                    }
+                    self.changed(&clip);
                     Vec::new()
                 }
                 Err(why) => vec![Order::Say(Toast::problem(why))],
@@ -430,10 +444,11 @@ impl Library {
             Ask::Keyframes { id } => {
                 // Without them the clip plays and is trimmed all the same.
                 let found = answer.and_then(Result::ok);
-                let found = found.and_then(|mut found| {
-                    serde_json::from_value(found.get_mut("keyframes")?.take()).ok()
+                let found = found.and_then(|found| serde_json::from_value::<Keyframes>(found).ok());
+                self.cuts = found.map(|Keyframes { keyframes, bytes }| {
+                    let cuts = keyframes.into_iter().zip(bytes);
+                    (id, cuts.map(|(at, before)| Cut { at, before }).collect())
                 });
-                self.keyframes = found.map(|keyframes| (id, keyframes));
                 Vec::new()
             }
             Ask::Export { sound, .. } => {
@@ -487,6 +502,16 @@ impl Library {
             library.clips.retain(|clip| !removed.contains(clip.meta.id.as_str()));
         });
         if known { Vec::new() } else { vec![Order::Say(Toast::info(announcement))] }
+    }
+
+    /// A clip has another title, a star, or is on Discord now.
+    fn changed(&mut self, clip: &Value) {
+        if let Ok(clip) = serde_json::from_value::<ClipMeta>(clip.clone()) {
+            self.changes += 1;
+            self.change(|library| {
+                library.replace(clip);
+            });
+        }
     }
 
     /// Puts a clip in the place of its older self, or gives it back if there is
@@ -815,14 +840,14 @@ impl Library {
     // Trimming.
 
     pub fn find_keyframes(&mut self, id: &str) -> Vec<Order> {
-        self.keyframes = None;
+        self.cuts = None;
         vec![Order::Ask(Ask::Keyframes { id: id.to_string() })]
     }
 
     /// Where a trim of this clip can begin. Empty until the recorder has said so.
-    pub fn keyframes(&self, id: &str) -> &[u64] {
-        match &self.keyframes {
-            Some((of, keyframes)) if of == id => keyframes,
+    pub fn cuts(&self, id: &str) -> &[Cut] {
+        match &self.cuts {
+            Some((of, cuts)) if of == id => cuts,
             _ => &[],
         }
     }
@@ -867,11 +892,11 @@ impl Library {
         if self.deletion.is_some() || ids.is_empty() {
             return;
         }
-        let title = match &ids[..] {
-            [only] => self.clips.iter().find(|clip| clip.meta.id == *only),
-            _ => None,
-        };
-        self.question = Some(Question { title: title.map(|clip| clip.meta.title.clone()), ids });
+        let mut these = self.clips.iter().filter(|clip| ids.contains(&clip.meta.id));
+        let posted = these.clone().any(|clip| clip.meta.shared.is_some());
+        let only = these.next().filter(|_| ids.len() == 1);
+        let title = only.map(|clip| clip.meta.title.clone());
+        self.question = Some(Question { title, posted, ids });
     }
 
     /// The answer is no.
@@ -956,7 +981,8 @@ impl Library {
     }
 }
 
-fn told(answer: Answer) -> Result<Value, String> {
+/// The same with words for a recorder that is gone.
+pub(super) fn told(answer: Answer) -> Result<Value, String> {
     answer.unwrap_or_else(|| Err(GONE.to_string()))
 }
 
@@ -1072,7 +1098,7 @@ mod tests {
         let answer = reply(&mut recorder, &first);
         let orders = library.answered(first, answer);
         assert_eq!(library.len(), 200);
-        assert_eq!(library.summary(), "1205 clips · 22.2 GB");
+        assert_eq!(library.summary(), "1205 clips · 22.2\u{a0}GB");
         assert!(!library.can_tick(), "select all would miss the others");
         assert_eq!(page(&orders).request().1["offset"], 200);
 
@@ -1171,7 +1197,7 @@ mod tests {
         let first = page(&library.connected(&status(FOLDER), Instant::now()));
         let answer = Some(Ok(json!({ "clips": [sample("b"), sample("a")], "total": 2 })));
         library.answered(first, answer);
-        assert_eq!(library.summary(), "2 clips · 37.8 MB");
+        assert_eq!(library.summary(), "2 clips · 37.8\u{a0}MB");
     }
 
     #[test]
@@ -1245,7 +1271,7 @@ mod tests {
         let orders = library.event(&saved(&sample("c"), json!({})), Instant::now());
         assert_eq!(orders, [Order::Say(Toast::info("Saved clip_c"))]);
         assert_eq!(ids(&library), ["c", "b", "a"]);
-        assert_eq!(library.summary(), "3 clips · 56.7 MB");
+        assert_eq!(library.summary(), "3 clips · 56.7\u{a0}MB");
         assert_eq!(marked(&library), Some("a"));
     }
 
@@ -1269,7 +1295,7 @@ mod tests {
         assert_eq!(library.event(&saved(&renamed, json!({})), Instant::now()), []);
         assert_eq!(ids(&library), ["b", "a"]);
         assert_eq!(library.clip(1).map(|clip| clip.meta.title.as_str()), Some("renamed elsewhere"));
-        assert_eq!(library.summary(), "2 clips · 37.8 MB");
+        assert_eq!(library.summary(), "2 clips · 37.8\u{a0}MB");
     }
 
     #[test]
@@ -1281,10 +1307,10 @@ mod tests {
         library.event(&saved(&sample("c"), totals), Instant::now());
         assert_eq!(ids(&library), ["c", "b"]);
         assert_eq!(marked(&library), Some("b"));
-        assert_eq!(library.summary(), "2 clips · 37.8 MB");
+        assert_eq!(library.summary(), "2 clips · 37.8\u{a0}MB");
         // A recorder that does not count them.
         library.event(&saved(&sample("d"), json!({ "removed_ids": ["b"] })), Instant::now());
-        assert_eq!(library.summary(), "2 clips · 37.8 MB");
+        assert_eq!(library.summary(), "2 clips · 37.8\u{a0}MB");
     }
 
     #[test]
@@ -1356,6 +1382,38 @@ mod tests {
         assert_eq!(library.rename("a", "Ace on Ascent"), []);
         assert_eq!(library.rename("a", "   "), []);
         assert_eq!(library.rename("z", "new"), []);
+    }
+
+    /// The recorder says so by itself. Whoever has the clip selected keeps it.
+    #[test]
+    fn a_clip_that_was_sent_knows_where_it_is() {
+        let (mut library, _) = opened(vec![sample("b"), sample("a")]);
+        library.select(1);
+        let shared = Some(text::shared());
+        let sent = ClipMeta { shared: shared.clone(), ..sample("a") };
+        let changed = |clip: &ClipMeta| Event::new("clip_changed", json!(clip));
+        assert_eq!(library.event(&changed(&sent), Instant::now()), []);
+        assert_eq!(library.clip(1).unwrap().meta.shared, shared);
+        assert_eq!((ids(&library), marked(&library)), (vec!["b", "a"], Some("a")));
+        // One of another folder.
+        library.event(&changed(&sample("z")), Instant::now());
+        assert_eq!(ids(&library), ["b", "a"]);
+    }
+
+    #[test]
+    fn who_deletes_a_clip_hears_that_its_post_stays() {
+        let posted = ClipMeta { shared: Some(text::shared()), ..sample("a") };
+        let (mut library, _) = opened(vec![sample("c"), sample("b"), posted]);
+        let mut asked = |places: &[usize]| {
+            library.untick_all();
+            places.iter().for_each(|place| library.tick(*place, false));
+            library.ask_to_delete_ticked();
+            library.question().map(|question| (question.count(), question.posted))
+        };
+        assert_eq!(asked(&[2]), Some((1, true)));
+        assert_eq!(asked(&[0]), Some((1, false)));
+        assert_eq!(asked(&[0, 1]), Some((2, false)));
+        assert_eq!(asked(&[0, 1, 2]), Some((3, true)));
     }
 
     #[test]
@@ -1557,7 +1615,7 @@ mod tests {
             let said = settle(&mut library, &mut recorder, orders);
             assert_eq!(said, [Toast::info("Deleted 1 clip.")]);
             assert_eq!(marked(&library), then, "{deleted} of {selected}");
-            assert_eq!(library.summary(), "2 clips · 37.8 MB");
+            assert_eq!(library.summary(), "2 clips · 37.8\u{a0}MB");
             assert_eq!(library.question(), None);
         }
     }
@@ -1586,7 +1644,7 @@ mod tests {
         assert_eq!(said, [Toast::info("Deleted 3 clips.")]);
         assert!(library.is_empty());
         assert_eq!(library.nothing(Instant::now()), Nothing::NoClips);
-        assert_eq!(library.summary(), "0 clips · 0 B");
+        assert_eq!(library.summary(), "0 clips · 0\u{a0}B");
         assert_eq!((library.is_selecting(), library.deletion()), (false, None));
         assert_eq!(library.selected(), 0);
     }
@@ -1603,7 +1661,7 @@ mod tests {
         assert_eq!(ids(&library), ["b"]);
         assert_eq!(ticked(&library), ["b"]);
         assert!(library.is_selecting());
-        assert_eq!(library.summary(), "1 clip · 18.9 MB");
+        assert_eq!(library.summary(), "1 clip · 18.9\u{a0}MB");
     }
 
     #[test]
@@ -1641,7 +1699,7 @@ mod tests {
         assert_eq!(said[0].tone, Tone::Problem);
         assert_eq!(recorder.clips.len(), 2, "clips of the same name are other clips");
         assert_eq!(ids(&library), ["c", "b"]);
-        assert_eq!(library.summary(), "2 clips · 37.8 MB");
+        assert_eq!(library.summary(), "2 clips · 37.8\u{a0}MB");
         assert_eq!(library.question(), None);
     }
 
@@ -1713,7 +1771,7 @@ mod tests {
         let orders = library.time_passed(start + SETTLE);
         settle(&mut library, &mut recorder, orders);
         assert_eq!(ids(&library), ["c", "b"]);
-        assert_eq!(library.summary(), "2 clips · 37.8 MB");
+        assert_eq!(library.summary(), "2 clips · 37.8\u{a0}MB");
     }
 
     /// The rows are laid out again when this number has changed, and only then.
@@ -1777,18 +1835,20 @@ mod tests {
         };
         assert_eq!(of_b.request(), ("library.keyframes", clip_id("b")));
         let of_a = library.find_keyframes("a");
-        assert!(library.keyframes("a").is_empty());
-        library.answered(of_b, Some(Ok(json!({ "keyframes": [0, 1000] }))));
-        assert!(library.keyframes("a").is_empty(), "those are b's");
+        assert!(library.cuts("a").is_empty());
+        library.answered(of_b, Some(Ok(json!({ "keyframes": [0, 1000], "bytes": [40, 900] }))));
+        assert!(library.cuts("a").is_empty(), "those are b's");
 
         let Some(Order::Ask(of_a)) = of_a.into_iter().next() else { panic!("it asks") };
-        library.answered(of_a.clone(), Some(Ok(json!({ "keyframes": [0, 900, 1800] }))));
-        assert_eq!(library.keyframes("a"), [0, 900, 1800]);
-        assert!(library.keyframes("b").is_empty());
+        let found = json!({ "keyframes": [0, 900, 1800], "bytes": [40, 700, 1500] });
+        library.answered(of_a.clone(), Some(Ok(found)));
+        let cuts = [(0, 40), (900, 700), (1800, 1500)].map(|(at, before)| Cut { at, before });
+        assert_eq!(library.cuts("a"), cuts);
+        assert!(library.cuts("b").is_empty());
         // A clip that cannot be read is no reason to complain.
         for answer in [None, Some(Err("broken".to_string())), Some(Ok(json!({})))] {
             assert_eq!(library.answered(of_a.clone(), answer), []);
-            assert!(library.keyframes("a").is_empty());
+            assert!(library.cuts("a").is_empty());
         }
     }
 

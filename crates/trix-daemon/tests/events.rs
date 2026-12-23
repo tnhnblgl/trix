@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use trix_daemon::clients::{Clients, OUTBOUND_QUEUE_DEPTH};
-use trix_daemon::pipe::{self, ClientHandler};
+use trix_daemon::pipe::{self, ClientHandler, Lane};
 use trix_proto::{Event, Request, Response};
 
 /// Registers connections in a real [`Clients`] registry — the production
@@ -39,8 +39,8 @@ impl ClientHandler for EventHandler {
         Response::ok(request.id, Value::Null)
     }
 
-    fn takes_long(&self, _request: &Request) -> bool {
-        false
+    fn takes_long(&self, _request: &Request) -> Option<Lane> {
+        None
     }
 
     /// Forwarded to the registry, exactly as the production handler

@@ -23,7 +23,7 @@ use crate::programs::Programs;
 use crate::state::Daemon;
 use crate::stats::{STATS_POLL, spawn_stats_thread};
 use crate::watch::{WATCH_POLL, spawn_watch_thread};
-use crate::{presence, window};
+use crate::{presence, share, window};
 
 /// Sends the log to the terminal this program was started from, if there is one.
 pub fn init_logging() {
@@ -108,6 +108,7 @@ pub fn run(programs: Programs) -> anyhow::Result<()> {
     // After the daemon exists and before the socket opens: a hand-edited
     // config or a deleted cache is repaired before the first clip can need it.
     daemon.repair_sound_cache();
+    share::begin(&daemon);
     // `set` can only fail if something already filled the slot, and nothing
     // else ever writes to it.
     let _ = slot.set(Arc::clone(&daemon));
@@ -284,7 +285,7 @@ fn spawn_shutdown_watcher(
                         daemon
                             .clients
                             .broadcast(&Event::new("quitting", Value::Object(Map::new())));
-                        disarm_within_budget(Arc::clone(daemon));
+                        finish_within_budget(Arc::clone(daemon));
                         if daemon.clients.any() {
                             std::thread::sleep(FAREWELL.saturating_sub(said.elapsed()));
                         }
@@ -311,10 +312,14 @@ fn spawn_shutdown_watcher(
 /// [`SHUTDOWN_DISARM_BUDGET`] for it. Returns either way — the caller exits the
 /// process next, and an exit that loses a clip is still better than one that
 /// never happens.
-fn disarm_within_budget(daemon: Arc<Daemon>) {
+///
+/// Before that, a clip on its way to Discord is given up, which is over in a
+/// moment. "Quit and stop sending" is what the menu has said.
+fn finish_within_budget(daemon: Arc<Daemon>) {
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let spawned =
         std::thread::Builder::new().name("trix-shutdown-disarm".into()).spawn(move || {
+            daemon.sharing.stop();
             if let Err(e) = daemon.disarm() {
                 tracing::warn!(error = %format!("{e:#}"), "disarm on shutdown failed");
             }

@@ -83,6 +83,10 @@ impl TextField {
         self.edit.text()
     }
 
+    pub fn focus(&self) -> &FocusHandle {
+        &self.focus
+    }
+
     /// Keys belong to it. Its menu counts as well.
     pub fn has_keyboard(&self, window: &Window) -> bool {
         self.menu.is_some() || self.focus.is_focused(window)

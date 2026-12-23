@@ -4,10 +4,15 @@
 //! keyframe. The In point is shown where the cut will really be, and not where
 //! it was put.
 
+use trix_proto::share::part_fits;
+
 use super::keys::OnHandle;
 
 /// The recorder refuses anything shorter.
 const SHORTEST: u64 = 200;
+
+/// Nobody wants to show less of a clip to others.
+const SHOWN: u64 = 1000;
 
 /// How far a step of the In point goes as long as no keyframe is known.
 const WITHOUT_KEYFRAMES: u64 = 1000;
@@ -15,22 +20,59 @@ const WITHOUT_KEYFRAMES: u64 = 1000;
 /// How close two ticks may stand, in pixels.
 const APART: f32 = 5.0;
 
+/// A keyframe: a place where a clip can be cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cut {
+    pub at: u64,
+    /// How much of the clip's file comes before it.
+    pub before: u64,
+}
+
 /// All times are milliseconds from the beginning of the clip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trim {
     length: u64,
+    /// How large the clip is.
+    bytes: u64,
     from: u64,
     to: u64,
     /// In order. Empty until the recorder has answered, and also if it cannot
     /// tell.
-    keyframes: Vec<u64>,
+    cuts: Vec<Cut>,
 }
 
 impl Trim {
     /// The whole clip. `None` if the library does not know how long it is: the
     /// recorder does not trim such a clip.
-    pub fn new(length: u64) -> Option<Self> {
-        (length > 0).then(|| Self { length, from: 0, to: length, keyframes: Vec::new() })
+    pub fn new(length: u64, bytes: u64) -> Option<Self> {
+        (length > 0).then(|| Self { length, bytes, from: 0, to: length, cuts: Vec::new() })
+    }
+
+    /// The last part of a clip that is no larger than `limit`: whoever saves a clip does
+    /// so after the moment it is about. `None` if not even a second of it is.
+    pub fn last(length: u64, bytes: u64, cuts: &[Cut], limit: u64) -> Option<Self> {
+        let mut trim = Self::new(length, bytes)?;
+        trim.set_cuts(cuts.to_vec());
+        trim.last_part(limit)
+    }
+
+    /// The same of a clip that somebody has begun to trim already.
+    pub fn last_part(&self, limit: u64) -> Option<Self> {
+        let from = if self.cuts.is_empty() {
+            // The recorder will begin at the keyframe before this, wherever that is.
+            let fits = (0..=self.length).step_by(100).find(|at| self.fits_from(*at, limit))?;
+            if fits == 0 { 0 } else { fits + WITHOUT_KEYFRAMES }
+        } else {
+            let mut places = self.cuts.iter().map(|cut| cut.at);
+            places.find(|at| self.fits_from(*at, limit))?
+        };
+        let mut part = Self { to: self.length, ..self.clone() };
+        part.set_from(from);
+        (part.selected() >= SHOWN).then_some(part)
+    }
+
+    fn fits_from(&self, at: u64, limit: u64) -> bool {
+        part_fits(self.bytes.saturating_sub(self.bytes_before(at)), limit)
     }
 
     pub fn from(&self) -> u64 {
@@ -43,23 +85,23 @@ impl Trim {
 
     /// The In point may have been set before they were known. Then it goes where
     /// the cut will be.
-    pub fn knows_keyframes(&self) -> bool {
-        !self.keyframes.is_empty()
+    pub fn knows_cuts(&self) -> bool {
+        !self.cuts.is_empty()
     }
 
-    pub fn set_keyframes(&mut self, mut keyframes: Vec<u64>) {
-        keyframes.retain(|at| *at <= self.length);
-        keyframes.sort_unstable();
-        self.keyframes = keyframes;
+    pub fn set_cuts(&mut self, mut cuts: Vec<Cut>) {
+        cuts.retain(|cut| cut.at <= self.length);
+        cuts.sort_unstable_by_key(|cut| cut.at);
+        self.cuts = cuts;
         self.set_from(self.from);
     }
 
     pub fn set_from(&mut self, at: u64) {
         let at = at.min(self.length);
-        self.from = if self.keyframes.is_empty() {
+        self.from = if self.cuts.is_empty() {
             at
         } else {
-            self.keyframes.iter().rev().find(|key| **key <= at).copied().unwrap_or(0)
+            self.cuts.iter().rev().find(|cut| cut.at <= at).map_or(0, |cut| cut.at)
         };
     }
 
@@ -69,14 +111,14 @@ impl Trim {
 
     pub fn move_from(&mut self, how: OnHandle) {
         let from = self.from;
-        let keyframes = &self.keyframes;
+        let mut cuts = self.cuts.iter().map(|cut| cut.at);
         self.set_from(match how {
             OnHandle::Start => 0,
             OnHandle::End => self.length,
-            OnHandle::Back if keyframes.is_empty() => from.saturating_sub(WITHOUT_KEYFRAMES),
-            OnHandle::Forth if keyframes.is_empty() => from + WITHOUT_KEYFRAMES,
-            OnHandle::Back => keyframes.iter().rev().find(|key| **key < from).map_or(from, |k| *k),
-            OnHandle::Forth => keyframes.iter().find(|key| **key > from).map_or(from, |k| *k),
+            OnHandle::Back if self.cuts.is_empty() => from.saturating_sub(WITHOUT_KEYFRAMES),
+            OnHandle::Forth if self.cuts.is_empty() => from + WITHOUT_KEYFRAMES,
+            OnHandle::Back => cuts.rfind(|at| *at < from).unwrap_or(from),
+            OnHandle::Forth => cuts.find(|at| *at > from).unwrap_or(from),
         });
     }
 
@@ -88,6 +130,23 @@ impl Trim {
 
     pub fn selected(&self) -> u64 {
         self.to.saturating_sub(self.from)
+    }
+
+    /// How large the file with this part will be.
+    pub fn size(&self) -> u64 {
+        self.bytes_before(self.to).saturating_sub(self.bytes_before(self.from))
+    }
+
+    /// How much of the file comes before a moment. Known where a keyframe is. Between two
+    /// of them it grows evenly, more or less.
+    fn bytes_before(&self, at: u64) -> u64 {
+        let next = self.cuts.partition_point(|cut| cut.at <= at);
+        let start = next.checked_sub(1).and_then(|last| self.cuts.get(last)).copied();
+        let start = start.unwrap_or(Cut { at: 0, before: 0 });
+        let end = Cut { at: self.length, before: self.bytes };
+        let end = self.cuts.get(next).copied().unwrap_or(end);
+        let part = part_of(at.saturating_sub(start.at), end.at.saturating_sub(start.at));
+        start.before + (end.before.saturating_sub(start.before) as f64 * f64::from(part)) as u64
     }
 
     /// Why this cannot be exported. The points are never moved to make it fit:
@@ -106,8 +165,8 @@ impl Trim {
     /// is for them: of a long clip only as many are shown as can be told apart.
     pub fn ticks(&self, width: f32) -> Vec<f32> {
         let mut ticks: Vec<f32> = Vec::new();
-        for key in &self.keyframes {
-            let tick = part_of(*key, self.length);
+        for cut in &self.cuts {
+            let tick = part_of(cut.at, self.length);
             if ticks.last().is_none_or(|last| (tick - last) * width >= APART) {
                 ticks.push(tick);
             }
@@ -136,9 +195,16 @@ pub fn clock(at: u64) -> String {
 mod tests {
     use super::*;
 
-    fn trim(length: u64, keyframes: &[u64]) -> Trim {
-        let mut trim = Trim::new(length).unwrap();
-        trim.set_keyframes(keyframes.to_vec());
+    const MB: u64 = 1024 * 1024;
+
+    /// A second of each clip here has a megabyte.
+    fn cuts(places: &[u64]) -> Vec<Cut> {
+        places.iter().map(|at| Cut { at: *at, before: at * MB / 1000 }).collect()
+    }
+
+    fn trim(length: u64, places: &[u64]) -> Trim {
+        let mut trim = Trim::new(length, length * MB / 1000).unwrap();
+        trim.set_cuts(cuts(places));
         trim
     }
 
@@ -151,7 +217,7 @@ mod tests {
         let trim = every_second(15_000);
         assert_eq!((trim.from(), trim.to(), trim.selected()), (0, 15_000, 15_000));
         assert_eq!(trim.wrong(), None);
-        assert_eq!(Trim::new(0), None, "a clip whose length nobody knows");
+        assert_eq!(Trim::new(0, 5), None, "a clip whose length nobody knows");
     }
 
     #[test]
@@ -169,11 +235,11 @@ mod tests {
 
     #[test]
     fn without_keyframes_it_stays_where_it_was_put() {
-        let mut trim = Trim::new(15_000).unwrap();
+        let mut trim = Trim::new(15_000, 1).unwrap();
         trim.set_from(2500);
         assert_eq!(trim.from(), 2500);
         // And follows as soon as they are known.
-        trim.set_keyframes(vec![0, 1000, 2000, 3000]);
+        trim.set_cuts(cuts(&[0, 1000, 2000, 3000]));
         assert_eq!(trim.from(), 2000);
         assert_eq!(trim.to(), 15_000);
     }
@@ -205,7 +271,7 @@ mod tests {
 
     #[test]
     fn without_keyframes_it_steps_by_a_second() {
-        let mut trim = Trim::new(15_000).unwrap();
+        let mut trim = Trim::new(15_000, 1).unwrap();
         trim.set_from(4000);
         trim.move_from(OnHandle::Forth);
         assert_eq!(trim.from(), 5000);
@@ -258,7 +324,61 @@ mod tests {
         let long = every_second(3_600_000).ticks(700.0);
         assert!((100..=140).contains(&long.len()), "{}", long.len());
         assert!(long.windows(2).all(|two| (two[1] - two[0]) * 700.0 >= APART));
-        assert!(Trim::new(10_000).unwrap().ticks(700.0).is_empty());
+        assert!(Trim::new(10_000, 1).unwrap().ticks(700.0).is_empty());
+    }
+
+    #[test]
+    fn a_part_is_as_large_as_what_lies_between_its_ends() {
+        // A calm second, a wild one, and one that is half as long.
+        let places = [(0, 1000), (1000, 2 * MB), (2000, 7 * MB)];
+        let mut trim = Trim::new(2500, 8 * MB).unwrap();
+        trim.set_cuts(places.map(|(at, before)| Cut { at, before }).to_vec());
+        assert_eq!(trim.size(), 8 * MB - 1000);
+        trim.set_from(1000);
+        assert_eq!(trim.size(), 6 * MB);
+        // The Out point may stand anywhere.
+        trim.set_to(1500);
+        assert_eq!(trim.size(), 5 * MB / 2);
+        trim.set_to(2250);
+        assert_eq!(trim.size(), 11 * MB / 2);
+        trim.set_to(500);
+        assert_eq!(trim.size(), 0, "the wrong way round");
+
+        // As long as nobody knows more, each second counts the same.
+        let mut even = Trim::new(10_000, 10 * MB).unwrap();
+        even.set_from(7500);
+        assert_eq!(even.size(), 5 * MB / 2);
+    }
+
+    #[test]
+    fn the_last_part_that_fits_is_found() {
+        let all: Vec<u64> = (0..30_000).step_by(1000).collect();
+        let last = |limit| Trim::last(30_000, 30 * MB, &cuts(&all), limit);
+        let ends = |limit| last(limit).map(|trim| (trim.from(), trim.to()));
+        // One second is a megabyte, and twenty would be a little too much.
+        assert_eq!(ends(20 * MB), Some((11_000, 30_000)));
+        assert_eq!(ends(100 * MB), Some((0, 30_000)));
+        assert!(part_fits(last(20 * MB).unwrap().size(), 20 * MB));
+        assert_eq!(ends(MB), None, "not even the last second");
+        assert_eq!(Trim::last(0, 30 * MB, &[], 20 * MB), None);
+    }
+
+    /// Where the cut will be is not known yet. It may be a second earlier.
+    #[test]
+    fn without_keyframes_the_last_part_is_a_little_shorter() {
+        let last = Trim::last(30_000, 30 * MB, &[], 20 * MB).unwrap();
+        assert_eq!((last.from(), last.to()), (11_100, 30_000));
+        let all = Trim::last(10_000, 10 * MB, &[], 20 * MB).unwrap();
+        assert_eq!(all.from(), 0);
+        assert_eq!(Trim::last(30_000, 30 * MB, &[], MB), None);
+    }
+
+    /// What lies after its last keyframe can be too short to be worth it.
+    #[test]
+    fn less_than_a_second_is_no_part() {
+        let two = [Cut { at: 0, before: 0 }, Cut { at: 1900, before: 25 * MB }];
+        assert_eq!(Trim::last(2899, 26 * MB, &two, 20 * MB), None);
+        assert!(Trim::last(2900, 26 * MB, &two, 20 * MB).is_some());
     }
 
     #[test]

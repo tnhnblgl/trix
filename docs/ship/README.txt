@@ -23,6 +23,11 @@ NEW IN 2.0.0
 
   * A setting counts as soon as you change it.
 
+  * A game can have settings of its own. See GAMES below.
+
+  * Send a clip to your Discord server with one button. If it is too large
+    for that, Trix makes it fit. See SHARING TO DISCORD below.
+
 
 COMING FROM 1.x
 ---------------
@@ -61,7 +66,8 @@ WHAT IS IN THIS FOLDER
 
   Trix.exe         Trix. While its window is open, Task Manager shows it
                    twice: the window, and the recorder that stays when the
-                   window is closed.
+                   window is closed. While a clip is being sent there is a
+                   third one, which goes by itself.
   README.txt       This file.
 
 
@@ -102,6 +108,7 @@ WHERE THINGS LIVE
   Clips     %USERPROFILE%\Videos\Trix   (changeable in Settings)
   Settings  %APPDATA%\trix\config.toml
   Games     %APPDATA%\trix\games.toml
+  Sharing   %APPDATA%\trix\share.toml
 
 
 UPDATES
@@ -151,6 +158,34 @@ program.
 
 Trix only asks Windows which program is in front. It reads nothing from the
 game and puts nothing into it.
+
+
+SHARING TO DISCORD
+------------------
+
+Share, on the page of a clip or in its menu, sends the clip to a Discord
+channel of yours. Trix has to be told once which one:
+
+  1. In Discord, open the settings of your server, then Integrations,
+     Webhooks, New webhook. Choose the channel and copy the webhook's URL.
+     This needs the permission to manage webhooks on that server.
+  2. In Trix, open Settings -> Sharing -> Discord channel and paste it.
+  3. If your server has boost level 2 or 3, choose that below it. Discord
+     then takes files of up to 50 or 100 MB. Otherwise it takes 20 MB.
+
+If a clip is too large, you can choose: Trix sends a smaller copy, or only
+the part you select. The clip on your disk stays as it is.
+
+Afterwards the page of the clip can open the post, delete it, or copy the
+link of the video. Anyone can open that link, even without Discord, but only
+for about a day. Press Copy link again for a new one.
+
+You can close the window while a clip is on its way. If you play online,
+better wait until the round is over: sending uses your internet connection.
+
+Whoever has the webhook's URL can post to that channel, so treat it like a
+password. Windows encrypts it for your account, and Trix never shows it
+again. Nothing is sent unless you press Send.
 
 
 SCREENSHOTS

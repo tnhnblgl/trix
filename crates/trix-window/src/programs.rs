@@ -1,5 +1,6 @@
 //! The programs that run right now, for the list a game is picked from, and what the
-//! file of a program tells about it: its name and its picture.
+//! file of a program tells about it: its name and its picture. And Discord, to show a
+//! post there.
 //!
 //! The recorder has no part in this. All it hears is which program was picked.
 
@@ -9,7 +10,7 @@ use std::sync::Arc;
 use gpui::RenderImage;
 use image::RgbaImage;
 use image::imageops::FilterType;
-use trix_proto::{Game, same_program};
+use trix_proto::{Game, Shared, same_program};
 use windows::Win32::Foundation::{CloseHandle, FreeLibrary, HMODULE, HRSRC, HWND, LPARAM, TRUE};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
@@ -48,6 +49,9 @@ pub trait Programs: Send + Sync + 'static {
     /// Its picture. `size` is how large it is drawn, in pixels of the screen. `None` if
     /// it has none, or is not there any more.
     fn picture(&self, path: &Path, size: u32) -> Option<Arc<RenderImage>>;
+
+    /// Opens Discord where this was posted. An error says why that is not possible.
+    fn show_post(&self, post: &Shared) -> Result<(), String>;
 }
 
 pub struct OfWindows;
@@ -81,6 +85,10 @@ impl Programs for OfWindows {
         }
         let picture = Library::open(path)?.icon(size)?;
         Some(Arc::new(RenderImage::new(vec![image::Frame::new(shrunk(picture, size))])))
+    }
+
+    fn show_post(&self, post: &Shared) -> Result<(), String> {
+        trix_client::post::open(post)
     }
 }
 

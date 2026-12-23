@@ -9,7 +9,7 @@
 [![Version](https://img.shields.io/badge/version-1.6.1-2b7fff)](https://github.com/tnhnblgl/trix/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)](#requirements)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-CE422B)](https://www.rust-lang.org/)
-[![Tests](https://img.shields.io/badge/tests-983%20passing-3fb950)](#verification)
+[![Tests](https://img.shields.io/badge/tests-1144%20passing-3fb950)](#verification)
 [![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
 
 </div>
@@ -164,6 +164,10 @@ invisible but a stalled capture thread back-pressures the compositor and stutter
 - **Replay buffer** — the last N seconds are always in memory; one key writes them to disk.
 - **Screenshots** — one key saves a picture off the same live capture and puts it on your clipboard.
 - **Trimming** — stream-copy export, so a trim finishes in under a second and loses no quality.
+- **Share to Discord** — one button sends a clip to the channel you have set up. If your server
+  does not take a file that large, Trix makes a smaller copy on the GPU, or sends the part you
+  choose; your own file stays as it is. Afterwards the page of the clip opens the post, copies the
+  link of the video or deletes the post. Nothing is ever sent by itself.
 - **Per-game settings** — a game can have its own buffer length, frame rate, bitrate, capture
   method and sound levels. They count from when it comes to the front until you have closed it, and
   its clips are named after it. Trix asks Windows which program is in front and never touches the
@@ -229,19 +233,20 @@ The release profile is hardened: `lto = "fat"`, `codegen-units = 1`, `panic = "a
 | [`trix-proto`](crates/trix-proto) | — | Wire types only — `Request`/`Response`/`Event`, `ClipMeta`. serde only, no `windows-rs`, no `unsafe`. |
 | [`trix-pipe`](crates/trix-pipe) | — | The named pipe under the protocol, for both ends: waiting for one side never holds up the other, and costs nothing. |
 | [`trix-daemon`](crates/trix-daemon) | `trix-daemon.exe` | The recorder: control socket, arm/disarm/clip, clip library, config, hotkeys, tray. A program of its own only for the gates below. |
+| [`trix-share`](crates/trix-share) | — | Sends one clip to Discord and ends: makes it fit, uploads it. A process of its own, so that neither the internet nor a graphics driver can ever hold up a recording. |
 | [`trix-client`](crates/trix-client) | — | Everything a window needs besides being one: finding, starting and talking to the recorder, and updating Trix. |
 | [`trix-window`](crates/trix-window) | — | The window, drawn with [gpui](https://crates.io/crates/gpui), on top of `trix-client`. |
-| [`trix-app`](crates/trix-app) | `Trix.exe` | Both as one program: `trix-window`, and behind `--background` the recorder of `trix-daemon`. |
+| [`trix-app`](crates/trix-app) | `Trix.exe` | All of it as one program: `trix-window`, behind `--background` the recorder of `trix-daemon`, and behind `--share` what sends a clip. |
 
 `trix-window` and `trix-client` **deliberately do not depend on `trix-core`.** Every capability
 they have arrives over the control socket, which is the only thing that keeps that socket good
 enough for a third-party UI to use. `scripts/ui-isolation.ps1` enforces it.
 
-Roughly 63,000 lines of Rust, tests included, against 256 crates from crates.io in the program.
+Roughly 73,000 lines of Rust, tests included, against 256 crates from crates.io in the program.
 
 ## Verification
 
-**983 tests pass, none fail.**
+**1144 tests pass, none fail.**
 
 ```bash
 cargo test --workspace
@@ -257,7 +262,7 @@ Beyond unit tests, `scripts/` holds the hardware-in-the-loop gates that unit tes
 | `app-smoke.ps1` | The app with its real window: first run, pill, keyboard, second start, crashes, quitting, everything that can be done with clips, on the page of one and with screenshots, settings and how a recording takes them up, a game with settings of its own, another recorder in the way |
 | `measure-window.ps1` | What the window costs while it is open, against the limits in its spec |
 | `recorder-cost.ps1` | What recording costs: memory, CPU, lost frames |
-| `ui-isolation.ps1` | The window has not grown a dependency on the engine or on the recorder |
+| `ui-isolation.ps1` | The window has not grown a dependency on the engine or on the recorder, and the recorder none on the internet |
 | `update-rehearsal.ps1` | The updates, with the updater that is on users' computers: from 1.x to this build, from one 2.x to the next, and those that fail |
 | `window-gates.ps1` | The four above that open the window, one after the other, for a computer nobody uses meanwhile |
 | `daemon-smoke.ps1` | The daemon starts, arms, clips and shuts down cleanly |
@@ -276,13 +281,21 @@ smuggling — each with a test that asserts the malicious URL is refused.
 
 ## Privacy
 
-Trix has no account, no telemetry and no analytics. The only outbound network requests in the
-entire codebase go to `github.com` and `api.github.com`, to ask whether a newer version exists and
-to fetch it — and the check can be turned off in Settings. Discord presence talks to a named pipe
-owned by the Discord client on the same PC and sends nothing about you or your clips.
+Trix has no account, no telemetry and no analytics. It speaks to the internet for two things only:
 
-Exactly one crate in the workspace has an HTTP client at all, and it is reachable from a single
-file — the updater. Everything else Trix does happens on your machine.
+- **Updates**, with `github.com` and `api.github.com`: to ask whether a newer version exists, and
+  to fetch it. The check can be turned off in Settings.
+- **Sharing**, with `discord.com`, and only once you use it: when you set up a channel, send a
+  clip, copy the link of one or delete its post. What goes out is the clip, its name if you gave it
+  one, and the name of the game. The address of your channel is encrypted by Windows for your
+  account, and Trix never shows it again and never logs it.
+
+Discord presence talks to a named pipe owned by the Discord client on the same PC and sends nothing
+about you or your clips.
+
+Two crates in the workspace have an HTTP client, one for each of these: `trix-client` and
+`trix-share`. The recorder has none, and `scripts/ui-isolation.ps1` keeps it that way. Everything
+else Trix does happens on your machine.
 
 ## Troubleshooting
 

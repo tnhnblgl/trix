@@ -132,20 +132,22 @@ impl Confirm {
             .text_size(px(if self.in_panel { 16.0 } else { T_HEAD }))
             .font_weight(FontWeight::SEMIBOLD)
             .child(self.title.clone());
+        let answer = |id: &'static str, label: SharedString, focus: &FocusHandle| {
+            let button = Button::new(id, label).focus(focus);
+            if self.in_panel { button.snug() } else { button }
+        };
         let answers = div().flex().items_center().gap(px(S2));
         let answers = match self.busy.clone() {
             Some(busy) => answers.child(div().text_color(DIM).child(busy)),
             None => answers
                 .child(div().flex_1())
                 .child(
-                    Button::new("keep", "Keep")
-                        .focus(&self.keep)
+                    answer("keep", "Keep".into(), &self.keep)
                         .on_click(cx.listener(|confirm, _, _, cx| confirm.no(cx))),
                 )
                 .child(
-                    Button::new("go", self.yes.clone())
+                    answer("go", self.yes.clone(), &self.go)
                         .danger()
-                        .focus(&self.go)
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(ConfirmEvent::Yes))),
                 ),
         };

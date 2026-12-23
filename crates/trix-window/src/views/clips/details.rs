@@ -11,6 +11,7 @@ use super::super::theme::*;
 use super::Clips;
 use super::card::big_title;
 use crate::model::library::Clip;
+use crate::model::sharing::What;
 use crate::model::text;
 
 pub(super) const WIDTH: f32 = 300.0;
@@ -46,40 +47,57 @@ impl Clips {
             .font_weight(HEAVY)
             .child(name);
 
+        let share = self.discord.read(cx).is_offered().then(|| {
+            let share = Button::new("share", "Share").snug().named("Share on Discord");
+            share.icon(icons::SEND).on_click(with_one(&id, cx, |clips, id, _, window, cx| {
+                clips.share(id, window, cx);
+            }))
+        });
+        // Only the star says it. A longer word would send the buttons behind it to other
+        // places.
+        let favourite = Button::new("favourite", "Favourite").snug().pressed(clip.meta.favorite);
         let favourite = if clip.meta.favorite {
-            Button::new("favourite", "Favourited").lit_icon(icons::STAR_FILLED, FAVOURITE)
+            favourite.lit_icon(icons::STAR_FILLED, FAVOURITE)
         } else {
-            Button::new("favourite", "Favourite").icon(icons::STAR)
+            favourite.icon(icons::STAR)
         };
-        let favourite = favourite.pressed(clip.meta.favorite);
         let favourite = favourite.on_click(with_one(&id, cx, |clips, id, _, window, cx| {
             let orders = clips.library.toggle_favourite(id);
             clips.after(orders, window, cx);
         }));
-        let rename = Button::new("rename", "Rename").icon(icons::PENCIL);
+        let rename = Button::new("rename", "Rename").snug().icon(icons::PENCIL);
         let rename = rename.on_click(with_one(&id, cx, |clips, id, _, window, cx| {
             clips.begin_rename(id, window, cx);
         }));
-        let show = Button::new("show", "Show in folder").icon(icons::FOLDER);
+        let show = Button::new("show", "Show in folder").snug().icon(icons::FOLDER);
         let show = show.on_click(with_one(&id, cx, |clips, id, _, window, cx| {
             clips.show_in_folder(id, window, cx);
         }));
-        let delete = Button::new("delete", "Delete").named("Delete clip");
+        let delete = Button::new("delete", "Delete").snug().named("Delete clip");
         let delete = delete
             .icon(icons::TRASH)
             .danger()
             .on_click(cx.listener(|clips, _, window, cx| clips.ask_to_delete_this(window, cx)));
-        // In the order of the menu. The question comes in their place.
-        let what_to_do = match &self.confirm {
-            Some(question) => div().child(question.clone()),
-            None => leave_keyboard(div(), &self.page_focus)
-                .flex()
-                .flex_wrap()
-                .gap(px(S2))
-                .child(favourite)
-                .child(rename)
-                .child(show)
-                .child(delete),
+        // In the order of the menu. A question comes in their place, and so does a clip that
+        // is on its way.
+        let buttons = leave_keyboard(div(), &self.page_focus)
+            .flex()
+            .flex_wrap()
+            .gap(px(S2))
+            .children(share)
+            .child(favourite)
+            .child(rename)
+            .child(show)
+            .child(delete);
+        let what_to_do = div().flex().flex_col().gap(px(S3));
+        let what_to_do = match (&self.confirm, &self.asking, &self.card) {
+            (Some(question), ..) => what_to_do.child(question.clone()),
+            (None, Some(question), _) => what_to_do.child(question.clone()),
+            (None, None, Some(card)) => {
+                let done = matches!(card.what, What::Posted { .. });
+                what_to_do.children(self.sharing(clip, cx)).children(done.then_some(buttons))
+            }
+            (None, None, None) => what_to_do.child(buttons),
         };
 
         // If the window is too low for all of it, this part scrolls, and what can be

@@ -19,17 +19,20 @@ pub enum Section {
     /// Those that are recorded in their own way. It has none of the [`ROWS`].
     Games,
     Clips,
+    /// Which channel clips go to. It is not in the recorder's settings either.
+    Sharing,
     Trix,
     Updates,
 }
 
 impl Section {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Capture,
         Self::Audio,
         Self::Quality,
         Self::Games,
         Self::Clips,
+        Self::Sharing,
         Self::Trix,
         Self::Updates,
     ];
@@ -41,6 +44,7 @@ impl Section {
             Self::Quality => "Quality",
             Self::Games => "Games",
             Self::Clips => "Clips",
+            Self::Sharing => "Sharing",
             Self::Trix => "Trix",
             Self::Updates => "Updates",
         }
@@ -60,7 +64,7 @@ pub struct Choice {
     pub note: Option<&'static str>,
 }
 
-const fn choice(value: &'static str, label: &'static str) -> Choice {
+pub const fn choice(value: &'static str, label: &'static str) -> Choice {
     Choice { value, label, note: None }
 }
 
@@ -376,7 +380,7 @@ pub fn memory(config: &Config) -> String {
         let tenths = tenths(kilobytes, if gigabytes { 100_000 } else { 100 });
         let decimal =
             if tenths.is_multiple_of(10) { String::new() } else { format!(".{}", tenths % 10) };
-        format!("{}{decimal} {}", tenths / 10, if gigabytes { "GB" } else { "MB" })
+        format!("{}{decimal}\u{a0}{}", tenths / 10, if gigabytes { "GB" } else { "MB" })
     };
     let nearest = |value: u64, unit: u64| (value + unit / 2) / unit;
     let about = format!("≈ {} of RAM", write(seconds * target / 8, nearest));
@@ -587,6 +591,7 @@ mod tests {
         assert_eq!(keys(Section::Quality), ["bitrate_kbps", "max_bitrate_kbps", "rate_control"]);
         assert!(keys(Section::Games).is_empty(), "there the games are");
         assert_eq!(keys(Section::Clips), ["clip_dir", "max_library_gb"]);
+        assert!(keys(Section::Sharing).is_empty(), "none of that is in config.toml");
         assert_eq!(
             keys(Section::Trix),
             [
@@ -702,14 +707,18 @@ mod tests {
                 "rate_control": rate,
             })))
         };
-        assert_eq!(of(15, 8000, 0, "vbr"), "≈ 15 MB of RAM · at most 22.5 MB");
-        assert_eq!(of(15, 8000, 10_000, "vbr"), "≈ 15 MB of RAM · at most 18.8 MB");
-        assert_eq!(of(15, 8000, 0, "cbr"), "≈ 15 MB of RAM");
-        assert_eq!(of(15, 8000, 4000, "vbr"), "≈ 15 MB of RAM", "a peak below the target is none");
-        assert_eq!(of(600, 20_000, 0, "vbr"), "≈ 1.5 GB of RAM · at most 2.3 GB");
-        assert_eq!(of(600, 200_000, 200_000, "vbr"), "≈ 15 GB of RAM");
-        assert_eq!(of(1, 1000, 0, "cbr"), "≈ 0.1 MB of RAM");
-        assert_eq!(memory(&Config::new()), "≈ 0 MB of RAM");
+        assert_eq!(of(15, 8000, 0, "vbr"), "≈ 15\u{a0}MB of RAM · at most 22.5\u{a0}MB");
+        assert_eq!(of(15, 8000, 10_000, "vbr"), "≈ 15\u{a0}MB of RAM · at most 18.8\u{a0}MB");
+        assert_eq!(of(15, 8000, 0, "cbr"), "≈ 15\u{a0}MB of RAM");
+        assert_eq!(
+            of(15, 8000, 4000, "vbr"),
+            "≈ 15\u{a0}MB of RAM",
+            "a peak below the target is none"
+        );
+        assert_eq!(of(600, 20_000, 0, "vbr"), "≈ 1.5\u{a0}GB of RAM · at most 2.3\u{a0}GB");
+        assert_eq!(of(600, 200_000, 200_000, "vbr"), "≈ 15\u{a0}GB of RAM");
+        assert_eq!(of(1, 1000, 0, "cbr"), "≈ 0.1\u{a0}MB of RAM");
+        assert_eq!(memory(&Config::new()), "≈ 0\u{a0}MB of RAM");
     }
 
     #[test]

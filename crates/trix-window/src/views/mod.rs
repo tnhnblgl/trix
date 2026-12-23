@@ -8,6 +8,7 @@ mod clips;
 mod confirm;
 mod controls;
 mod diagnostics;
+mod discord;
 mod face;
 mod first_run;
 mod fitted;

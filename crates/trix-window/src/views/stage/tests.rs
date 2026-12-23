@@ -28,7 +28,7 @@ impl Opened<'_> {
     }
 
     /// In and Out.
-    fn trim(&mut self) -> (u64, u64) {
+    pub(in crate::views) fn trim(&mut self) -> (u64, u64) {
         self.stage(|stage| {
             let trim = stage.showing.as_ref().unwrap().trim.as_ref().unwrap();
             (trim.from(), trim.to())

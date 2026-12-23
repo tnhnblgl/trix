@@ -16,8 +16,9 @@ use gpui::{
 use serde_json::{Map, Value};
 use trix_client::daemon::Notice;
 
-use super::clips::Clips;
+use super::clips::{Clips, SetUpSharing};
 use super::diagnostics;
+use super::discord::Discord;
 use super::first_run::{SetUp, SetUpEvent};
 use super::prefs::Prefs;
 use super::problem_bar::problem_bar;
@@ -81,6 +82,7 @@ pub struct Shell {
     screen: Screen,
     prefs: Entity<Prefs>,
     updating: Entity<Updating>,
+    discord: Entity<Discord>,
     clips: Entity<Clips>,
     shots: Entity<Screenshots>,
     settings: Entity<Settings>,
@@ -130,11 +132,15 @@ impl Shell {
 
         let prefs = cx.new(|_| Prefs::new(&world));
         let updating = cx.new(|_| Updating::new(Arc::clone(&world.updater)));
-        let clips = cx.new(|cx| Clips::new(world.clone(), window, cx));
+        let discord = cx.new(|_| Discord::new(&world));
+        let clips = cx.new(|cx| Clips::new(world.clone(), discord.clone(), window, cx));
         let shots = cx.new(|cx| Screenshots::new(world.clone(), prefs.clone(), cx));
-        let settings =
-            cx.new(|cx| Settings::new(world.clone(), prefs.clone(), updating.clone(), window, cx));
+        let settings = cx.new(|cx| {
+            let (world, prefs) = (world.clone(), prefs.clone());
+            Settings::new(world, prefs, updating.clone(), discord.clone(), window, cx)
+        });
         say_what_it_says(&prefs, cx);
+        say_what_it_says(&discord, cx);
         say_what_it_says(&clips, cx);
         say_what_it_says(&shots, cx);
         // Whether to look for a newer Trix is a setting.
@@ -157,6 +163,12 @@ impl Shell {
         })
         .detach();
 
+        cx.subscribe_in(&clips, window, |shell, _, _: &SetUpSharing, window, cx| {
+            shell.show(Tab::Settings, window, cx);
+            shell.settings.update(cx, |page, cx| page.show_sharing(window, cx));
+        })
+        .detach();
+
         let recorder_running = world.link.is_there();
         let mut shell = Self {
             recorder: Recorder::new(me, cx.background_executor().now()),
@@ -165,6 +177,7 @@ impl Shell {
             screen: Screen::Tab(Tab::Clips),
             prefs,
             updating,
+            discord,
             clips,
             shots,
             settings,
@@ -262,6 +275,7 @@ impl Shell {
         let input = match notice {
             Notice::Connected { status, peer } => {
                 self.prefs.update(cx, |prefs, cx| prefs.connected(&status, cx));
+                self.discord.update(cx, |discord, cx| discord.connected(cx));
                 self.clips.update(cx, |clips, cx| clips.connected(&status, window, cx));
                 self.shots.update(cx, |shots, cx| shots.connected(&status, window, cx));
                 if self.screen == Screen::Tab(Tab::Settings) {
@@ -274,12 +288,14 @@ impl Shell {
             }
             Notice::Disconnected => {
                 self.prefs.update(cx, |prefs, cx| prefs.disconnected(cx));
+                self.discord.update(cx, |discord, cx| discord.disconnected(cx));
                 self.clips.update(cx, |clips, cx| clips.disconnected(window, cx));
                 self.shots.update(cx, |shots, cx| shots.disconnected(window, cx));
                 Input::Disconnected
             }
             Notice::Event(event) => {
                 self.prefs.update(cx, |prefs, cx| prefs.event(&event, cx));
+                self.discord.update(cx, |discord, cx| discord.event(&event, cx));
                 self.clips.update(cx, |clips, cx| clips.event(&event, window, cx));
                 self.shots.update(cx, |shots, cx| shots.event(&event, window, cx));
                 self.settings.update(cx, |page, cx| page.event(&event, cx));

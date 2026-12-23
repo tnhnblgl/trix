@@ -3,6 +3,7 @@
 //! Hardware-accelerated screen capture, H.264/AAC encode, an in-RAM replay
 //! ring, and MP4 muxing — with no opinion about what drives it.
 
+pub mod beside;
 pub mod blocked;
 pub mod capture;
 pub mod clipboard;
@@ -15,7 +16,9 @@ pub mod games;
 pub mod library;
 pub mod probe;
 pub mod replay;
+pub mod share;
 pub mod shot;
+pub mod shrink;
 pub mod sound;
 pub mod stats;
 pub mod thumb;
