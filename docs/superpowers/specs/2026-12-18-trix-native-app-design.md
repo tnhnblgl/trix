@@ -290,23 +290,32 @@ Measured on this machine with a release build and the spike's scripts, which bec
 
 The window's rows come from `scripts/measure-window.ps1`, the last two from `scripts/recorder-cost.ps1` (1.6.1, 60 s per phase, 1920x1200 at 60 fps). Compare only runs on the same graphics card: most of that memory belongs to the graphics driver.
 
-**Time it the way users open it.** Windows 11 runs an app that nobody can see on the small cores, slowly, and everything it starts as well: the same work takes 90 ms there instead of 14. A Trix opened by a double click is such an app as soon as its window is closed. The window that a click on the tray icon starts therefore took 1.05 s, twice the limit, and the user noticed it, not the scripts below: what a script starts always runs at full speed. Now the recorder starts the window at full speed, the window asks for it too, for all other ways to open it, and gives it back 5 s after it has opened (`trix-daemon/src/speed.rs`). Timed on the user's own Trix on 2026-12-22: 0.18–0.21 s, nine times out of nine, 0.13 s of it for NVIDIA's driver to load. The recorder stays on the small cores, where it takes nothing from the game: 1.75 % of one of them, against 0.78 % of a big one. So the recorder's CPU time and lost frames have to be measured once more before the release, with a Trix that Explorer has opened and whose window is closed.
+**What is counted is time.** Windows counts 2.4 G cycles a second for a thread that works, however fast the processor runs at that moment. The same work needs a third more of them on a small core, and about a tenth more on a day on which the processor is slower: the build that had needed 326 M for a clip on its page on 2026-12-22 needed 336 and 361 M the day after. So `measure-window.ps1` holds a row that is over its limit against what the parts that are not Trix need at the same moment. That is one thread of the graphics driver for each Direct3D device, which runs in every such program (1.1–2.9 M), or Windows' decoder while a clip plays: 4.3 times that in the list, 5.8–6.1 times on the page. Only if this is as usual does the row pass, and the script names it. The limits themselves stay as they are.
+
+**Time it the way users open it.** Windows 11 runs an app that nobody can see on the small cores, slowly, and everything it starts as well: the same work takes 90 ms there instead of 14. A Trix opened by a double click is such an app as soon as its window is closed. The window that a click on the tray icon starts therefore took 1.05 s, twice the limit, and the user noticed it, not the scripts below: what a script starts always runs at full speed. Now the recorder starts the window at full speed, the window asks for it too, for all other ways to open it, and gives it back 5 s after it has opened (`trix-daemon/src/speed.rs`). Timed on the user's own Trix on 2026-12-22: 0.18–0.21 s, nine times out of nine, 0.13 s of it for NVIDIA's driver to load. The recorder stays on the small cores, where it takes nothing from the game: 1.75 % of one of them, against 0.78 % of a big one. So `recorder-cost.ps1` measures its CPU time and lost frames there as well, in its last phase (since 2026-12-23). It puts the recorder on the small cores itself, because Windows never does that to what a script starts, and what Explorer starts would run with the user's own settings. While the screen changed all the time, no frame was lost there:
+
+| 2026-12-23, 15 s each | NVIDIA | Intel |
+|---|---|---|
+| Work for one frame, full speed | p50 ≤ 0.5 ms, p99 ≤ 1 ms, at most 1.6 ms | p50 ≤ 1 ms, p99 ≤ 2 ms, at most 4.8 ms |
+| Work for one frame, small cores | p50 ≤ 1 ms, p99 ≤ 2 ms, at most 2.8 ms | p50 ≤ 2 ms, p99 ≤ 4 ms, at most 8.7 ms |
+| Processor, small cores | 168 M cycles/s, 7 % of one of them | 263 M cycles/s, 11 % of one of them |
+| Lost frames, small cores | 0 of 846 | 0 of 797 |
 
 **After step 3** (empty window, NVIDIA): content after 0.2 s, 57 MB; visible 2.8–3.4 M and minimised 2.0–3.3 M cycles/s, which sometimes was just over the first limit of 3 M. 1.8–2.5 M of that is a thread of NVIDIA's driver that runs in every program with a Direct3D device; Trix itself needs about 0.5 M, and nothing Trix can ask Direct3D for removes the rest. So the user raised both idle limits to 4 M.
 
 **After step 4** (200 clips, NVIDIA): clips and pictures after 0.24 s; 67 MB just opened, 73 MB after scrolling through all of them, 90 MB after a preview; visible 1.7 M, minimised 1.6 M cycles/s; a clip playing in the list 238 M. Memory means the working set, here and in the table. While a clip plays it is 135 MB, and the graphics driver gives that back only some seconds after its end.
 
-**After step 8** (200 clips and 60 screenshots, `scripts/window-gates.ps1` on 2026-12-22): every limit is kept.
+**After step 8** (200 clips and 60 screenshots, `scripts/window-gates.ps1` on 2026-12-22) every limit was kept. **With everything in it** (per-game settings and sharing, 2026-12-23) they are as well, but for a clip that plays on its page: 2 M over its limit, for the reason above. Measured in turns with the build of the day before, both cost the same.
 
-| | 2.0 | 1.6.1 |
-|---|---|---|
-| Window idle, visible | 2.3 M cycles/s | 7.7 |
-| Window minimised | 2.4 M cycles/s, with a clip open 1.9 | 4.9 |
-| Window memory | 68 MB just opened, 75 MB after scrolling through all clips, 90–98 MB after videos, all screenshots and the settings | 372–388 MB |
-| Start to content, warm | 0.26 s | 0.5–0.8 s |
-| Playing a clip | 231 M cycles/s in the list, 326 M on its page | not measured |
-| Recorder memory, recording | 88.2 MB on NVIDIA, 176.8–177.6 MB on Intel | 88.8 MB, 174.7–177.3 MB |
-| Dropped capture frames, window open | 0 of 1,682 on NVIDIA, 0 of 1,662 on Intel | 0 |
+| | 2.0, step 8 | 2.0, everything | 1.6.1 |
+|---|---|---|---|
+| Window idle, visible | 2.3 M cycles/s | 2.6 | 7.7 |
+| Window minimised | 2.4 M cycles/s, with a clip open 1.9 | 2.8, with a clip open 3.6 | 4.9 |
+| Window memory | 68 MB just opened, 75 MB after scrolling through all clips, 90–98 MB after videos, all screenshots and the settings | 68 MB, 74 MB, 93–98 MB | 372–388 MB |
+| Start to content, warm | 0.26 s | 0.22 s | 0.5–0.8 s |
+| Playing a clip | 231 M cycles/s in the list, 326 M on its page | 269 and 352 | not measured |
+| Recorder memory, recording | 88.2 MB on NVIDIA, 176.8–177.6 MB on Intel | 88.9 MB, 174.6 MB | 88.8 MB, 174.7–177.3 MB |
+| Dropped capture frames, window open | 0 of 1,682 on NVIDIA, 0 of 1,662 on Intel | 0 of 1,725, 0 of 1,610 | 0 |
 
 - While something large is shown, memory is above that: 142 MB with a clip playing, 106 MB with a screenshot open. The graphics driver gives it back within about 15 s of its end.
 - **A clip that is paused on its page has a limit of its own, 6.5 M cycles/s.** It costs 4.1–4.9 M: an open video is a second Direct3D device, and NVIDIA's driver runs a thread for each. Measured thread by thread, 3.6 of 4.1 M are those two, and 0.5 M is Trix.

@@ -3,8 +3,11 @@
     Measures what the recorder costs: memory, CPU and lost frames.
 
 .DESCRIPTION
-    Three phases against one freshly started recorder: not recording, recording
-    with no window open, and (with -UiPath) recording with Trix's window open.
+    Against one freshly started recorder: not recording, recording with no window
+    open, (with -UiPath) recording with Trix's window open, and recording on the
+    small cores of the processor. That last one is how it runs for its users: Windows
+    does that to a program that was opened like any other and has no window, and never
+    to what a script starts.
 
     The limits in docs/superpowers/specs/2026-12-18-trix-native-app-design.md §10
     compare a new build with what this script gave for 1.6.1. Compare only runs
@@ -35,7 +38,7 @@
 #>
 param(
     [string]$DaemonPath,
-    [string[]]$DaemonArgs = @(),
+    [string[]]$DaemonArgs,
     [string]$UiPath,
     [ValidateSet('default', 'power-saving', 'high-performance')][string]$Gpu = 'default',
     [int]$Seconds = 60,
@@ -47,7 +50,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-if (-not $DaemonPath) { $DaemonPath = Join-Path $RepoRoot 'target\release\trix-daemon.exe' }
+if (-not $DaemonPath) { $DaemonPath = Join-Path $RepoRoot 'target\app\Trix.exe' }
+# The recorder of 1.x is a program of its own.
+if ($null -eq $DaemonArgs) { $DaemonArgs = @(if ((Split-Path -Leaf $DaemonPath) -eq 'Trix.exe') { '--background' }) }
 if (-not (Test-Path -LiteralPath $DaemonPath)) { throw "no recorder at $DaemonPath" }
 if ($UiPath -and -not (Test-Path -LiteralPath $UiPath)) { throw "no window program at $UiPath" }
 $isOneProgram = $UiPath -and (Resolve-Path -LiteralPath $UiPath).ProviderPath -eq (Resolve-Path -LiteralPath $DaemonPath).ProviderPath
@@ -59,6 +64,7 @@ if ($running.Count -gt 0) {
     throw ("Trix is running (" + (($running | ForEach-Object { "$($_.Name) $($_.Id)" }) -join ', ') + '). Close it first.')
 }
 
+. (Join-Path $PSScriptRoot 'moving-window.ps1')
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System;
@@ -67,13 +73,24 @@ public static class RecorderCost {
   [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
   [DllImport("kernel32.dll")] static extern bool QueryProcessCycleTime(IntPtr h, out ulong cycles);
-  // Cycles rather than CPU time: Windows moves background programs to slow
-  // efficiency cores, which makes the same work look like more CPU time.
+  // Finer than CPU time, and just that: the same work needs a third more of these on a
+  // small core. See measure-window.ps1.
   public static ulong Cycles(int pid) {
     IntPtr h = OpenProcess(0x1000, false, pid);
     if (h == IntPtr.Zero) return 0;
     ulong c; bool ok = QueryProcessCycleTime(h, out c); CloseHandle(h);
     return ok ? c : 0;
+  }
+
+  [StructLayout(LayoutKind.Sequential)] struct THROTTLING { public uint Version, Control, State; }
+  [DllImport("kernel32.dll")] static extern bool SetProcessInformation(IntPtr h, int what, ref THROTTLING info, int size);
+  // As slowly as Windows can run it, and always on the small cores.
+  public static bool Slow(int pid) {
+    IntPtr h = OpenProcess(0x0200, false, pid);
+    if (h == IntPtr.Zero) return false;
+    var slow = new THROTTLING { Version = 1, Control = 1, State = 1 };
+    bool ok = SetProcessInformation(h, 4, ref slow, 12); CloseHandle(h);
+    return ok;
   }
 }
 "@
@@ -210,6 +227,7 @@ function Measure-Phase {
     # phase. They are read and dropped, or the phase would count those frames.
     if ($Recording) { while ($null -ne (Read-Message 300)) { } }
     $script:Stats.Clear()
+    $moved = Get-Moves $moving
     $cycles = [RecorderCost]::Cycles($daemon.Id)
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while ($clock.Elapsed.TotalSeconds -lt $ForSeconds) {
@@ -224,6 +242,7 @@ function Measure-Phase {
         $handles = $p.HandleCount; $threads = $p.Threads.Count
     }
     $perSecond = ([RecorderCost]::Cycles($daemon.Id) - $cycles) / $clock.Elapsed.TotalSeconds / 1e6
+    $moved = ((Get-Moves $moving) - $moved) / $clock.Elapsed.TotalSeconds
     # Not from Get-Counter: those names are translated on a non-English Windows.
     # A process that has not touched the graphics card has no entry at all.
     $dedicated = 0.0; $shared = 0.0
@@ -245,14 +264,22 @@ function Measure-Phase {
         $result.paced = $last.paced - $first.paced
         $result.fps = [math]::Round($result.frames / [math]::Max(1, ($lastAt - $firstAt).TotalSeconds), 1)
         if ($result.fps -lt 50) {
-            throw ("$Name`: only $($result.fps) frames per second reached the recorder, so this run " +
-                'compares with nothing. The small moving window must stay visible at the top left.')
+            throw ("$Name`: only $($result.fps) frames per second reached the recorder, so this run compares with " +
+                "nothing. $($result.paced) more came too early to be used, and the small window at the top left " +
+                "changed $([int]$moved) times a second where it could be seen.")
         }
     }
     $row = [PSCustomObject]$result
     $script:Results.Add($row)
     Write-Host ("  {0,-26} working {1,6} MB  private {2,6} MB  cpu {3,6} M cycles/s  frames {4} lost {5}" -f `
             $Name, $row.working_mb, $row.private_mb, $row.mcycles_per_s, $row.frames, $row.dropped)
+}
+
+# What it has said last about its work for one frame, without its colours.
+function Show-FrameWork {
+    $said = Get-Content -LiteralPath (Join-Path $scratch 'out.log') |
+        ForEach-Object { $_ -replace '\x1B\[[0-9;]*m' } | Where-Object { $_ -match 'latency=' } | Select-Object -Last 1
+    if ($said -match 'latency=(n=\d+ p50\S+ p99\S+ max\S+)') { Write-Host "    its work for one frame   $($Matches[1])" }
 }
 
 # Starts the recorder and connects to it.
@@ -275,7 +302,7 @@ function Open-Recorder {
 # --- Run ----------------------------------------------------------------------
 
 $script:Results = New-Object System.Collections.Generic.List[object]
-$daemon = $null; $ui = $null; $activity = $null; $pipe = $null
+$daemon = $null; $ui = $null; $moving = $null; $pipe = $null
 $realAppData = $env:APPDATA
 try {
     $env:APPDATA = $scratch
@@ -300,32 +327,7 @@ try {
 
     $null = Send-Command 'stats.subscribe' @{ enabled = $true }
     $null = Send-Command 'arm'
-    $activityScript = Join-Path $scratch 'activity.ps1'
-    @'
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-$form = New-Object System.Windows.Forms.Form
-$form.FormBorderStyle = 'None'; $form.StartPosition = 'Manual'; $form.TopMost = $true; $form.ShowInTaskbar = $false
-$form.Size = New-Object System.Drawing.Size(420, 54); $form.Location = New-Object System.Drawing.Point(60, 60)
-$form.BackColor = [System.Drawing.Color]::FromArgb(20, 22, 26)
-$label = New-Object System.Windows.Forms.Label
-$label.Dock = 'Fill'; $label.ForeColor = [System.Drawing.Color]::Gainsboro; $label.TextAlign = 'MiddleCenter'
-$label.Font = New-Object System.Drawing.Font('Consolas', 11); $form.Controls.Add($label)
-# This process is started hidden so that no console shows, and Windows applies
-# that to the first window the process opens as well. So it is shown again.
-Add-Type -Namespace Cost -Name Win -MemberDefinition @"
-[System.Runtime.InteropServices.DllImport("user32.dll")]
-public static extern bool ShowWindow(System.IntPtr hWnd, int nCmdShow);
-"@
-$form.Add_Shown({ $null = [Cost.Win]::ShowWindow($form.Handle, 4) })
-$script:tick = 0
-$timer = New-Object System.Windows.Forms.Timer; $timer.Interval = 10
-$timer.Add_Tick({ $script:tick++; $at = $script:tick % 24
-    $label.Text = 'measuring Trix  [' + (' ' * $at) + '<##>' + (' ' * (24 - $at)) + ']'; $label.Refresh() })
-$timer.Start()
-[System.Windows.Forms.Application]::Run($form)
-'@ | Out-File -FilePath $activityScript -Encoding utf8
-    $activity = Start-Process powershell -PassThru -WindowStyle Hidden `
-        -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$activityScript`""
+    $moving = Start-MovingWindow $scratch
 
     # The buffer has to be full and the driver settled: both read low before.
     Start-Sleep -Seconds 25
@@ -336,8 +338,19 @@ $timer.Start()
         Start-Sleep -Seconds 12
         if ($ui.HasExited) { throw "the window program ended by itself (exit code $($ui.ExitCode))" }
         Measure-Phase 'recording, window open' $Seconds -Recording
+        $null = $ui.CloseMainWindow()
+        if (-not $ui.WaitForExit(5000)) { throw 'the window does not close' }
     }
     $null = Send-Command 'disarm'
+    Show-FrameWork
+
+    # A recording of its own, so that its frames are counted from the beginning.
+    if (-not [RecorderCost]::Slow($daemon.Id)) { throw 'the recorder cannot be put on the small cores' }
+    $null = Send-Command 'arm'
+    Start-Sleep -Seconds 5
+    Measure-Phase 'recording, small cores' $Seconds -Recording
+    $null = Send-Command 'disarm'
+    Show-FrameWork
     $null = Send-Command 'shutdown'
     $null = $daemon.WaitForExit(10000)
 }
@@ -347,15 +360,16 @@ finally {
         $null = $ui.CloseMainWindow()
         if (-not $ui.WaitForExit(5000)) { $ui.Kill() }
     }
-    if ($activity -and -not $activity.HasExited) { $activity.Kill() }
+    Stop-MovingWindow $moving
     if ($pipe) { $pipe.Dispose() }
     if ($daemon -and -not $daemon.HasExited) { $daemon.Kill(); $null = $daemon.WaitForExit(5000) }
     if ($prefName) { Remove-ItemProperty -Path $prefKey -Name $prefName -ErrorAction SilentlyContinue }
     Remove-Item -Recurse -Force $scratch -ErrorAction SilentlyContinue
 }
 
-$script:Results | Select-Object phase, encoder, working_mb, private_mb, gpu_dedicated_mb, gpu_shared_mb, `
-    mcycles_per_s, frames, dropped, paced, fps | Format-Table -AutoSize | Out-String -Width 220
+# Named here: of what is only piped to it, Format-Table shows ten columns.
+$script:Results | Format-Table phase, encoder, working_mb, private_mb, gpu_dedicated_mb, gpu_shared_mb, `
+    mcycles_per_s, frames, dropped, paced, fps -AutoSize | Out-String -Width 220
 if ($OutFile) {
     $script:Results | ForEach-Object { $_ | ConvertTo-Json -Compress } | Out-File -FilePath $OutFile -Append -Encoding utf8
     Write-Host "written to $OutFile"
