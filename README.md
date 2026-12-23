@@ -107,7 +107,7 @@ to 165. Measured: p99 ≤ 4 ms of a 16.7 ms frame on the slower of the two cards
 frames across 10,056.
 
 **Nothing to sign up for, nothing phoning home.** No account, no telemetry, no analytics, no feed.
-Unzip 6.6 MB, open `Trix.exe`, press `Alt+F10`. The clip is already on your disk.
+Unzip 6.5 MB, open `Trix.exe`, press `Alt+F10`. The clip is already on your disk.
 
 > *Medal figures are typical values for a current Windows desktop install; Trix figures are measured
 > by the methodology above.*

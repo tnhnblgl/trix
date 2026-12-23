@@ -357,7 +357,7 @@ Then per-game settings and uploads, each with its own spec. The Tauri UI with it
 - No trial of the workflow (the user, 2026-12-23): the real run only drafts a release as well, and the user looks at the draft before publishing it. Right after that, the user's own 1.6.1 updates first (§9).
 - `docs/ship/README.txt` is written for 2.0 (2026-12-22). Its "about a quarter of the memory" holds: 68–98 MB against 372–388 MB (§10). Per-game settings and sharing are in it.
 - Decide about code signing before 2.0. Not part of this design; it is the user's decision and may cost money.
-- README: written for 2.0 on 2026-12-23, with its size (14.3 MB for the one program, 6.6 MB as a zip; the three of 1.6.1 are 8.7 MB), the measurements of §10 and the threads the code really has.
+- README: written for 2.0 on 2026-12-23, with its size (14.3 MB for the one program, 6.5 MB as a zip; the three of 1.6.1 are 8.7 MB), the measurements of §10 and the threads the code really has.
 - Both zips, `SHA256SUMS.txt` covering both, version info and icon in the exe.
 - The new logo everywhere the old one is: exe icon, title bar, README, and the Discord application that the profile card takes its picture from (the user uploads it there). Done on 2026-12-23.
 
