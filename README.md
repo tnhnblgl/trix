@@ -21,7 +21,7 @@ file when you press a key. Capture, colour conversion and H.264 encoding all hap
 while Trix records, no raw frame crosses the bus into system RAM.
 
 The measured work for one frame is **p99 ≤ 2 ms on an NVIDIA card and ≤ 4 ms on Intel graphics, of
-the 16.7 ms a frame lasts at 60 fps**. It takes a single **14.3 MB** program and **89 MB** of memory
+the 16.7 ms a frame lasts at 60 fps**. It takes a single **15.4 MB** program and **89 MB** of memory
 while recording — 174 MB on Intel graphics, which have no memory of their own — needs no runtime,
 and has no account to create.
 
@@ -61,7 +61,7 @@ Windows 11 puts a program nobody can see; on the large ones a frame takes half a
 | The window, while it is open | **68 MB** · 0.1% of one core | while nothing moves; 142 MB with a clip playing. The window of 1.6.1 took 372–388 MB |
 | From opening Trix to its content | **0.22 s** | warm start, 200 clips in the library |
 | Frame pacing on a 165 Hz panel | **59.9 fps at `fps = 60`** | uncapped capture would encode at 165; measured on 2026-07-24 |
-| Size | **14.3 MB** | one program, no runtime to install |
+| Size | **15.4 MB** | one program, no runtime to install; this is 2.1.0 |
 
 > **On the memory numbers, honestly.** Intel graphics have no memory of their own. What Trix keeps
 > on the GPU — the captured picture, the textures for the encoder, the encoder's working space —
@@ -84,14 +84,14 @@ Same job — the last few seconds of your game, saved on a keypress — at a fra
 | | Trix | Medal.tv |
 | --- | --- | --- |
 | Memory while recording | **89 MB** · 174 MB on Intel graphics | 400–500 MB |
-| Install size | **14.3 MB** | 300–600 MB |
+| Install size | **15.4 MB** | 300–600 MB |
 | A 15-second clip on disk | **15–20 MB** | ~100 MB |
 | Cost to your game | **p99 ≤ 4 ms** of a 16.7 ms frame, at a lower GPU priority than your game | Encoder runs at parity with your game |
 | Account | **Not required — none exists** | Required for cloud and sharing |
 | Your clips | **Plain `.mp4`, on your disk** | Local, plus a cloud library |
 | Source | **MIT, all of it** | Closed |
 
-That 14.3 MB does the same hardware-accelerated H.264 encode a 300 MB install does. The difference
+That 15.4 MB does the same hardware-accelerated H.264 encode a 300 MB install does. The difference
 is that Trix refuses to copy a frame into system RAM to get there — capture, colour conversion and
 encode all stay on the GPU, and only compressed packets ever reach memory.
 
@@ -107,7 +107,7 @@ to 165. Measured: p99 ≤ 4 ms of a 16.7 ms frame on the slower of the two cards
 frames across 10,056.
 
 **Nothing to sign up for, nothing phoning home.** No account, no telemetry, no analytics, no feed.
-Unzip 6.5 MB, open `Trix.exe`, press `Alt+F10`. The clip is already on your disk.
+Unzip 7.0 MB, open `Trix.exe`, press `Alt+F10`. The clip is already on your disk.
 
 > *Medal figures are typical values for a current Windows desktop install; Trix figures are measured
 > by the methodology above.*
@@ -146,7 +146,7 @@ frames across ten back-to-back clips.
 **2 — Media Foundation, never FFmpeg.** MF's hardware MFTs are thin OS wrappers around the same
 NVENC / AMF / QuickSync silicon FFmpeg would drive, and its SinkWriter writes the MP4 and turns the
 sound into AAC. Zero external DLLs, and vendor fallback is automatic. An FFmpeg build would have
-added 15–70 MB of DLLs to a 14 MB product.
+added 15–70 MB of DLLs to a 15 MB product.
 
 **3 — Native threads, no async runtime.** The engine is a handful of long-lived threads that block
 on OS events. Tokio would have bought nothing and added scheduler jitter, binary size and RAM.
