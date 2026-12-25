@@ -1,4 +1,4 @@
-Trix 2.0.0
+Trix 2.1.0
 ==========
 
 A clip recorder for Windows, for people whose PC cannot spare the frames.
@@ -8,25 +8,15 @@ cost to your game is close to nothing, and the app itself stays out of the
 way while you play.
 
 
-NEW IN 2.0.0
+NEW IN 2.1.0
 ------------
 
-  * One program instead of three. Trix.exe is all there is.
+  * Your Discord profile names the game you play: "Clipping
+    Counter-Strike 2 with Trix", with the logo of the game beside it. YOUR
+    DISCORD PROFILE below says more, and how to turn it off.
 
-  * A new window. Trix draws it itself now, without a browser inside, so it
-    opens faster and needs about a quarter of the memory.
-
-  * Ready as soon as it is open. There is no Start button any more. The top
-    right corner says whether Trix is recording; click it to pause.
-
-  * If recording ever stops, Trix says why, and goes back to it by itself.
-
-  * A setting counts as soon as you change it.
-
-  * A game can have settings of its own. See GAMES below.
-
-  * Send a clip to your Discord server with one button. If it is too large
-    for that, Trix makes it fit. See SHARING TO DISCORD below.
+  * One icon on the taskbar. If Trix was pinned there, a second one appeared
+    beside it while it was open.
 
 
 COMING FROM 1.x
@@ -156,8 +146,9 @@ seconds before that are gone. And Trix knows a game by its program, so
 Minecraft Java Edition (javaw.exe) looks the same to it as any other Java
 program.
 
-Trix only asks Windows which program is in front. It reads nothing from the
-game and puts nothing into it.
+Trix only asks Windows which program is in front, and what its window is
+called if that program runs many games, as Java does. It reads nothing from
+the game and puts nothing into it.
 
 
 SHARING TO DISCORD
@@ -186,6 +177,22 @@ better wait until the round is over: sending uses your internet connection.
 Whoever has the webhook's URL can post to that channel, so treat it like a
 password. Windows encrypts it for your account, and Trix never shows it
 again. Nothing is sent unless you press Send.
+
+
+YOUR DISCORD PROFILE
+--------------------
+
+While Trix is running, a card on your Discord profile says "Clipping with
+Trix". While you play, it names the game and shows its logo. It stays until
+you close the game, and can take 15 seconds to change.
+
+Trix knows almost 10,000 games by itself, and leaves out those for adults.
+If yours is missing, add it under Settings -> Games, and the card has the
+name you give it there.
+
+Trix only tells the Discord app on this PC, and Discord shows it to the
+people who can see your activity. To turn the card off:  Settings -> Trix ->
+Discord presence.
 
 
 SCREENSHOTS
