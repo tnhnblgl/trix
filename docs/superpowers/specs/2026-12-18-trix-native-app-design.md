@@ -64,7 +64,7 @@ Rules:
 - If a recorder from another folder or another version owns the pipe, the window asks it to `shutdown` and starts its own.
 - Tray menu: Open Trix, Pause/Resume, Open clips folder, Change clips folder…, Quit. Quit ends the recorder and closes the window: the recorder sends a `quitting` event first, and the window closes on it. A pipe that breaks without that event is a crash.
 - `trix-cli` (`trix.exe` today: probe, record, replay) goes, from the download and since 2026-12-22 from the repo too. Its place in bug reports is taken by **Settings → Trix → "Copy diagnostic info"**: version, Windows build, monitors, encoders, settings and current state, gathered over the pipe with existing commands — without folder paths, user name or webhook addresses.
-- The window sets an explicit AppUserModelID, so taskbar pins stay with `Trix.exe`.
+- The window sets an explicit AppUserModelID, so taskbar pins stay with `Trix.exe`. *(Wrong, and gone since 2026-12-25: a pin made of the file, or of the window of 1.x, has its path as identity, so Trix got a second button beside it. The window now takes the identity of the pin there is: `crates/trix-window/src/taskbar.rs`.)*
 - The version resource of `Trix.exe` carries `FileDescription` "Trix". Windows puts that name above every notification of the tray icon, and the file name when it is missing: seen in step 1 as "trix-daemon.exe".
 - The libraries of Windows that only the window needs are loaded when it first calls them (`trix-app/build.rs`). The recorder is the same program and would hold them all in memory for nothing: 2 MB.
 

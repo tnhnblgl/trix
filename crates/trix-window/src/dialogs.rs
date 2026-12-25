@@ -54,10 +54,10 @@ pub fn of_windows() -> Dialogs {
 }
 
 /// COM on this thread, until it is dropped.
-struct Apartment;
+pub struct Apartment;
 
 impl Apartment {
-    fn enter() -> Result<Self> {
+    pub fn enter() -> Result<Self> {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().map(|()| Self)
     }
 }

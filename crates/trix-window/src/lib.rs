@@ -16,6 +16,7 @@ mod pointer;
 mod programs;
 #[cfg(test)]
 mod stand_in;
+mod taskbar;
 mod updater;
 mod video;
 mod views;
@@ -35,6 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{SW_MAXIMIZE, SW_RESTORE, ShowWindo
 
 use instance::Instance;
 use memory::Memory;
+use taskbar::Pin;
 use updater::GitHub;
 use views::{Icons, Shell, bind_keys};
 use world::World;
@@ -52,12 +54,10 @@ pub fn run(
     let Some(instance) = Instance::claim() else {
         return Ok(());
     };
+    let pin = Pin::look_for();
     let trouble = Rc::new(RefCell::new(None));
     let to_tell = Rc::clone(&trouble);
     gpui_platform::application().with_assets(Icons).run(move |cx: &mut App| {
-        // Whoever pinned Trix to the taskbar keeps the pin, whatever the program
-        // is called and wherever it lives.
-        cx.set_app_identity("dev.trix.desktop", "Trix");
         bind_keys(cx);
 
         let options = WindowOptions {
@@ -106,6 +106,7 @@ pub fn run(
                     return;
                 }
             };
+            pin.take();
             opening::show(window);
             instance.show_on_request(window);
             cx.update(|cx| cx.on_window_closed(move |_, _| instance.window_closed()).detach());
