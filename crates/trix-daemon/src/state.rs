@@ -37,6 +37,8 @@ use trix_proto::{ClipMeta, Event, Game, Problem, Reason, RecorderState, ShotMeta
 use crate::clients::Clients;
 use crate::games::{Front, Games};
 use crate::helper::Sender;
+use crate::known;
+use crate::presence::Named;
 use crate::programs::{Programs, SHARE_ARG};
 use crate::recorder::{Recorder, Session, outdated};
 use crate::share::Sharing;
@@ -1375,6 +1377,25 @@ impl Daemon {
         self.lock_config().discord_presence
     }
 
+    /// The program in front, for the card on Discord.
+    pub(crate) fn in_front(&self) -> Option<Front> {
+        (self.front)()
+    }
+
+    /// The game that `front` is, as the card on Discord names it. `None` if it is
+    /// no game that anybody knows, or one the card keeps to itself.
+    ///
+    /// A game on the user's own list has the name they gave it, as on its clips.
+    pub(crate) fn named(&self, front: &Front) -> Option<Named> {
+        let known = known::find(&front.path, &front.title);
+        if known.is_some_and(|game| game.name.is_empty()) {
+            return None;
+        }
+        let own = self.lock_games().called(&front.exe).map(str::to_string);
+        let name = own.or_else(|| known.map(|game| game.name.to_string()))?;
+        Some(Named { name, logo: known.and_then(|game| game.logo()) })
+    }
+
     /// The converted sound cache to play, if there is one.
     ///
     /// `None` covers two different situations a caller does not need to tell
@@ -2436,6 +2457,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
+    use crate::games::fake::{Program, game};
 
     fn meta(id: &str) -> ClipMeta {
         ClipMeta {
@@ -2513,6 +2535,30 @@ mod tests {
             ..Config::default()
         };
         (Daemon::new_at(config, Some(dir.join("config.toml"))), dir)
+    }
+
+    /// The card on Discord has the name the user gave a game, as its clips do, and for
+    /// all others the one that Discord has.
+    #[test]
+    fn a_game_has_the_same_name_on_the_card_as_on_its_clips() {
+        let (daemon, dir) = writable("named");
+        let named = |folder, exe| {
+            let front = Program::within(folder, exe).in_front().unwrap();
+            daemon.named(&front).map(|game| (game.name, game.logo.is_some()))
+        };
+        let cs2 = || named(r"D:\cs\game\bin\win64", "cs2.exe");
+        assert_eq!(cs2(), Some(("Counter-Strike 2".to_string(), true)));
+        assert_eq!(named(r"C:\Work", "own.exe"), None);
+        // One for adults. The card keeps it to itself, also with a name of the user's.
+        assert_eq!(named(r"C:\Games", "huniepop.exe"), None);
+
+        for (exe, name) in [("cs2.exe", "CS"), ("own.exe", "My game"), ("huniepop.exe", "Hm")] {
+            daemon.set_game(game(exe, name, Value::Null)).unwrap();
+        }
+        assert_eq!(cs2(), Some(("CS".to_string(), true)));
+        assert_eq!(named(r"C:\Work", "own.exe"), Some(("My game".to_string(), false)));
+        assert_eq!(named(r"C:\Games", "huniepop.exe"), None);
+        cleanup(&dir);
     }
 
     /// Removes a `writable` scratch directory. Best-effort: a leaked temp

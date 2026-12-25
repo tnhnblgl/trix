@@ -7,6 +7,13 @@ against. What changed is at the top and the bottom: [Decided](#decided) states
 the calls, and [What was built](#what-was-built) states what exists and what
 still has to be done by hand in Discord's developer portal.
 
+> **2026-12-25: two things below are no longer true.** The card names the game,
+> with its logo, and Discord does take a `name` from the pipe; until 2025 it
+> ignored it. "The bold line cannot be set from code" is therefore history. What
+> was tried out and what was built stands in
+> `docs/superpowers/specs/2026-12-25-trix-discord-game-card-design.md`. The
+> protocol, the application and the rest of this note still hold.
+
 ## Decided
 
 Both open decisions at the bottom of this note were settled by the project

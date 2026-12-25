@@ -182,7 +182,7 @@ pub struct Config {
     ///
     /// On whenever the daemon is up rather than only while armed: the card
     /// says Trix is what the user clips with, and that is true from the moment
-    /// Trix is running.
+    /// Trix is running. While a game is played it names the game, since 2.1.
     ///
     /// Defaulted `true`, unlike `max_library_gb`, and the asymmetry is
     /// deliberate. A presence is visible the instant it happens — it is a card
@@ -192,8 +192,9 @@ pub struct Config {
     ///
     /// Not telemetry, and it does not become telemetry by being on: presence is
     /// local IPC to the user's own Discord client (see
-    /// `trix-daemon/src/presence.rs`), so nothing about them leaves the
-    /// machine, and with Discord shut it does nothing at all.
+    /// `trix-daemon/src/presence.rs`), which shows it to the people who see
+    /// their profile. Trix itself tells nobody, and with Discord shut it does
+    /// nothing at all.
     #[serde(default = "default_true")]
     pub discord_presence: bool,
     /// Hotkey for a screenshot, same grammar as [`Self::clip_hotkey`].

@@ -1,11 +1,13 @@
 //! Which program the window in front belongs to.
 //!
-//! Asked once a second while there are games on the list, so it has to cost
-//! next to nothing. And it has to be harmless to games that watch who touches
-//! them: Windows is asked for the window and the number of its process, and
-//! only when that number is another one, for the name of the process's file.
-//! That and whether it still runs take one right, the least there is. Nothing
-//! is read from the program, and nothing is put into it.
+//! Asked once a second while there are games on the list or a card on Discord,
+//! so it has to cost next to nothing. And it has to be harmless to games that
+//! watch who touches them: Windows is asked for the window and the number of
+//! its process, and only when that number is another one, for the name of the
+//! process's file. That and whether it still runs take one right, the least
+//! there is. Nothing is read from the program, and nothing is put into it.
+//! Windows also says what stands on the window, but it is asked for that only
+//! if the program is one that runs any game, like Java.
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
@@ -17,11 +19,12 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetForegroundWindow, GetWindowThreadProcessId,
+    FindWindowExW, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
 use crate::games::Front;
+use crate::known;
 
 /// Answers who is in front. `None` if nobody is, as on the lock screen, or if
 /// Windows will not say whose window it is.
@@ -36,8 +39,18 @@ pub(crate) fn finder() -> impl Fn() -> Option<Front> + Send + Sync + 'static {
         if last.as_ref().is_none_or(|(known, _)| *known != pid) {
             *last = program(pid).map(|front| (pid, front));
         }
-        last.as_ref().map(|(_, front)| front.clone())
+        let (_, front) = last.as_ref()?;
+        // Not kept with the rest: a program can write something else on it.
+        let title = known::takes_the_title(&front.exe).then(|| title_of(window));
+        Some(Front { title: title.unwrap_or_default(), ..front.clone() })
     }
+}
+
+/// What stands on it. Windows knows that, so the program is not disturbed.
+fn title_of(window: HWND) -> String {
+    let mut title = [0; 256];
+    let length = unsafe { GetWindowTextW(window, &mut title) }.max(0) as usize;
+    String::from_utf16_lossy(title.get(..length).unwrap_or_default())
 }
 
 /// The process a window belongs to.
@@ -81,7 +94,7 @@ fn program(pid: u32) -> Option<Front> {
         let asked = unsafe { GetExitCodeProcess(handle(&process), &mut code) };
         asked.is_ok() && code == STILL_ACTIVE.0 as u32
     };
-    Some(Front { exe, runs: Arc::new(runs) })
+    Some(Front { exe, path, title: String::new(), runs: Arc::new(runs) })
 }
 
 #[cfg(test)]
@@ -97,6 +110,7 @@ mod tests {
         let front = program(std::process::id()).expect("Windows knows this one");
         let own = std::env::current_exe().unwrap();
         assert_eq!(Some(front.exe.as_str()), own.file_name().and_then(|name| name.to_str()));
+        assert!(front.path.ends_with(&front.exe) && front.path.len() > front.exe.len());
         assert!((front.runs)());
         assert!(program(u32::MAX).is_none(), "there is no such process");
     }

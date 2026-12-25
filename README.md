@@ -311,8 +311,8 @@ Trix has no account, no telemetry and no analytics. It speaks to the internet fo
   account, and Trix never shows it again and never logs it.
 
 Discord presence talks to a named pipe owned by the Discord client on the same PC. The card says that
-Trix is running and since when, and nothing about you, your clips or your game. It can be turned off
-in Settings.
+Trix is running, which game you are playing and since when, and nothing else about you or your clips.
+Discord loads the logo of the game itself. The card can be turned off in Settings.
 
 Two crates in the workspace have an HTTP client, one for each of these: `trix-client` and
 `trix-share`. The recorder has none, and `scripts/ui-isolation.ps1` keeps it that way. Everything

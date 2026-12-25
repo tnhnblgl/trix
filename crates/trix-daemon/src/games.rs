@@ -27,6 +27,11 @@ const LONGEST_PATH: usize = 1000;
 pub(crate) struct Front {
     /// The name of its file.
     pub(crate) exe: String,
+    /// The same with all the folders it lies in.
+    pub(crate) path: String,
+    /// What stands on the window, for a program that runs more than one game.
+    /// Empty for all others.
+    pub(crate) title: String,
     /// Whether it still runs, however much later that is asked.
     pub(crate) runs: Arc<dyn Fn() -> bool + Send + Sync>,
 }
@@ -70,6 +75,11 @@ impl Games {
 
     pub(crate) fn list(&self) -> &[Game] {
         &self.list
+    }
+
+    /// What the user calls the game with this program, if it is on the list.
+    pub(crate) fn called(&self, exe: &str) -> Option<&str> {
+        self.list.iter().find(|game| game.is(exe)).map(|game| game.name.as_str())
     }
 
     /// Puts `game` on the list, in place of the one with the same program, and
@@ -250,12 +260,17 @@ pub(crate) mod fake {
     #[derive(Clone)]
     pub(crate) struct Program {
         exe: &'static str,
+        folder: &'static str,
         runs: Arc<AtomicBool>,
     }
 
     impl Program {
         pub(crate) fn new(exe: &'static str) -> Self {
-            Self { exe, runs: Arc::new(AtomicBool::new(true)) }
+            Self::within(r"C:\Games", exe)
+        }
+
+        pub(crate) fn within(folder: &'static str, exe: &'static str) -> Self {
+            Self { exe, folder, runs: Arc::new(AtomicBool::new(true)) }
         }
 
         pub(crate) fn end(&self) {
@@ -266,6 +281,8 @@ pub(crate) mod fake {
             let runs = Arc::clone(&self.runs);
             Some(Front {
                 exe: self.exe.to_string(),
+                path: format!(r"{}\{}", self.folder, self.exe),
+                title: String::new(),
                 runs: Arc::new(move || runs.load(Ordering::Relaxed)),
             })
         }

@@ -319,9 +319,9 @@ pub const ROWS: [Row; 23] = [
         "discord_presence",
         "Discord presence",
         Control::Switch,
-        "Shows “Clipping with Trix” on your Discord profile, with a button your friends can use \
-         to get it, for as long as Trix is running. Talks only to the Discord app on this PC and \
-         sends nothing about you.",
+        "Shows on your Discord profile which game you clip with Trix, with the game’s logo and a \
+         button your friends can use to get Trix. Between games it only says “Clipping with \
+         Trix”. Talks only to the Discord app on this PC.",
     ),
     row(
         Section::Updates,

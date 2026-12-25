@@ -11,6 +11,7 @@ mod foreground;
 mod games;
 mod helper;
 pub mod hook;
+mod known;
 pub mod pipe;
 pub mod presence;
 pub mod programs;

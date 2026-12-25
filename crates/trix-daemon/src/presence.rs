@@ -1,11 +1,11 @@
-//! Discord Rich Presence: the card on the user's Discord profile that says
-//! Trix is running, with a button their friends can click to get it.
+//! Discord Rich Presence: the card on the user's Discord profile that says which
+//! game they are clipping with Trix, with a button their friends can click to get
+//! it.
 //!
 //! Local IPC, not a network API. Everything here talks to a named pipe that
 //! Discord's own desktop client owns (`\\.\pipe\discord-ipc-0` through `-9`);
-//! Trix opens no outbound connection and sends nothing about the user
-//! anywhere. That matters for this project's posture — a feature that phoned a
-//! server would be the first one in the tree, and this is not it.
+//! Trix opens no outbound connection for it. What the card says about the user is
+//! the game they play, to the people who see their profile, and nothing else.
 //!
 //! **Hand-rolled rather than `discord-rich-presence`.** The framing is eight
 //! bytes — a little-endian opcode and a little-endian length — and the whole
@@ -13,40 +13,43 @@
 //! add a dependency tree to a daemon whose entire selling point is that it does
 //! not have one.
 //!
-//! ## What the card says, and which half of it we control
+//! ## What the card says
 //!
 //! ```text
-//! Playing                            <- Discord's own label
-//! Clipping with Trix                 <- the *application's* name in Discord's portal
-//! Without thinking FPS and Memory    <- `details`, sent from here
-//! [logo] 3:48                        <- `assets.large_image` + `timestamps.start`
-//! [ Get Trix ]                       <- `buttons[0]`
+//! Playing                              <- Discord's own label
+//! Clipping Counter-Strike 2 with Trix  <- `name`
+//! Without thinking FPS and Memory      <- `details`
+//! [logo] 3:48                          <- `assets` + `timestamps.start`
+//! [ Get Trix ]                         <- `buttons[0]`
 //! ```
 //!
-//! The bold line is not ours to send. Discord renders the registered
-//! application's name there and ignores any `name` we put in the activity, so
-//! "Clipping with Trix" is achieved by naming the application that — see
-//! `docs/notes/2026-08-22-discord-rich-presence.md`. Sending a `name` field
-//! anyway was considered and rejected: it would be dead weight in the payload
-//! at best, and a rejected `SET_ACTIVITY` at worst.
+//! The logo is the game's, with Trix's own small in its corner. It is an address
+//! on Discord's picture server, and Discord goes there, not Trix.
+//!
+//! Without a game no `name` is sent. Discord then puts the name of the registered
+//! application there, which is "Clipping with Trix", and the logo is Trix's. Until
+//! 2025 Discord ignored a `name` altogether; that it takes one from the pipe was
+//! tried out on 2026-12-25, see `docs/notes/2026-08-22-discord-rich-presence.md`.
+//!
+//! Which game it is comes from [`crate::known`] and from the user's own list.
 //!
 //! ## Why this is a poll and not an event hook
 //!
 //! Presence follows "is Trix running", not "is Trix armed", so there is no
 //! transition to hang it off — the daemon starting *is* the transition, and it
 //! has already happened by the time this thread exists. What is left to watch
-//! for is a user flipping the setting and Discord starting or quitting
-//! underneath us, neither of which announces itself. A quarter-second peek at
-//! one bool covers both, and matches [`crate::stats`], which is the same shape
-//! for the same reason.
+//! for is a user flipping the setting, Discord starting or quitting underneath
+//! us, and a game coming to the front, none of which announces itself. A
+//! quarter-second peek at one bool covers the first two, and matches
+//! [`crate::stats`], which is the same shape for the same reason. The game is
+//! looked for once a second, and only while Discord is there to be told.
 //!
-//! Discord throttles `SET_ACTIVITY` to roughly one update per fifteen seconds.
-//! Nothing here comes near that: the activity is static, so it is sent once per
-//! connection and never updated. The only traffic after that is a PING every
-//! [`Cadence::heartbeat`], which is not rate limited and is the only way to
-//! notice that Discord has quit — a write that is never attempted cannot fail,
-//! and a presence nobody re-establishes is a feature that silently stops
-//! working the first time the user restarts Discord.
+//! Discord throttles `SET_ACTIVITY` to roughly one update per fifteen seconds, so
+//! a change waits until [`Cadence::update`] has passed since the last one. The
+//! only traffic besides is a PING every [`Cadence::heartbeat`], which is not rate
+//! limited and is the only way to notice that Discord has quit — a write that is
+//! never attempted cannot fail, and a presence nobody re-establishes is a feature
+//! that silently stops working the first time the user restarts Discord.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -56,16 +59,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 
+use crate::games::Front;
 use crate::state::Daemon;
 
 /// The Discord application this presence belongs to.
 ///
-/// **This id is also where the card's bold line comes from.** Discord renders
-/// the registered application's *name* there and ignores any `name` in the
-/// activity, so "Clipping with Trix" is a property of the application behind
-/// this id, not of anything sent from here. Renaming that application renames
-/// every shipped copy's card at once — and nothing in this repository would
-/// change, or could stop it.
+/// **Its name is the card's bold line while no game is played**, and also what
+/// Discord shows if it ever stops taking a `name` from here: "Clipping with Trix"
+/// is what the application behind this id is called. Renaming it renames every
+/// shipped copy's card at once — and nothing in this repository would change, or
+/// could stop it.
 ///
 /// Public by design, not a secret — every shipped copy of Trix carries the same
 /// id, and Discord's own documentation treats it as public. The consequence to
@@ -79,19 +82,22 @@ use crate::state::Daemon;
 /// seconds to a handshake Discord will always refuse.
 pub const CLIENT_ID: &str = "1542159704090746921";
 
-/// The line under the application name. The user-facing promise of the product,
-/// not a status — there is deliberately nothing dynamic in this card.
+/// The line under the name. The user-facing promise of the product, not a status.
 pub const DETAILS: &str = "Without thinking FPS and Memory";
 
-/// Key of the art uploaded to the application's Rich Presence assets.
+/// Key of the art uploaded to the application's Rich Presence assets: Trix's logo.
 ///
 /// A key, not a path or a URL: Discord serves the image from its own CDN and
 /// only ever sees the name. `assets/logo.png` in this repository is the file to
 /// upload under this name.
-pub const LARGE_IMAGE: &str = "logo";
+pub const OWN_LOGO: &str = "logo";
 
-/// Hover text on the art.
-pub const LARGE_TEXT: &str = "Trix";
+/// Hover text on it.
+pub const OWN_LOGO_TEXT: &str = "Trix";
+
+/// The longest name Discord takes, and the longest text on a picture. It counts in
+/// UTF-16, and refuses the whole card if one is longer.
+const LONGEST: usize = 128;
 
 /// The button's label. Discord caps these at 32 characters.
 pub const BUTTON_LABEL: &str = "Get Trix";
@@ -139,6 +145,10 @@ pub struct Cadence {
     pub reconnect: Duration,
     /// How often to PING a live connection to find out it is still there.
     pub heartbeat: Duration,
+    /// How often to look which game is being played.
+    pub look: Duration,
+    /// How long after a card Discord is not told another one.
+    pub update: Duration,
 }
 
 impl Default for Cadence {
@@ -147,7 +157,39 @@ impl Default for Cadence {
             poll: Duration::from_millis(250),
             reconnect: Duration::from_secs(15),
             heartbeat: Duration::from_secs(15),
+            look: Duration::from_secs(1),
+            update: Duration::from_secs(15),
         }
+    }
+}
+
+/// A game as the card names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Named {
+    pub(crate) name: String,
+    /// The address of its logo, if anybody knows one.
+    pub(crate) logo: Option<String>,
+}
+
+/// The game that is being played: the one in front, and after that for as long as
+/// it runs. Nobody stops playing because they look something up on the desktop.
+#[derive(Default)]
+struct Played(Option<(Front, Named)>);
+
+impl Played {
+    /// Takes in who is in front. `name` says which game that is, if it is one.
+    fn look(
+        &mut self,
+        front: Option<Front>,
+        name: impl FnOnce(&Front) -> Option<Named>,
+    ) -> Option<Named> {
+        let seen = front.and_then(|front| name(&front).map(|game| (front, game)));
+        if seen.is_some() {
+            self.0 = seen;
+        } else if self.0.as_ref().is_some_and(|(front, _)| !(front.runs)()) {
+            self.0 = None;
+        }
+        self.0.as_ref().map(|(_, game)| game.clone())
     }
 }
 
@@ -165,20 +207,58 @@ pub trait Session: Send {
     fn ping(&mut self) -> Result<()>;
 }
 
-/// The activity payload: everything the card shows except the application name.
-///
-/// `start` is a Unix timestamp in **seconds**, which is what Discord's IPC
-/// expects, and it is the only thing in here that is not a constant. Discord
-/// renders it as a running clock, so this value is what decides whether the
-/// timer means "since Trix started" or "since this connection did" — see
-/// [`spawn_with`], which keeps it stable across reconnects on purpose.
-pub fn activity(start: u64) -> Value {
-    json!({
-        "details": DETAILS,
-        "timestamps": { "start": start },
-        "assets": { "large_image": LARGE_IMAGE, "large_text": LARGE_TEXT },
-        "buttons": [ { "label": BUTTON_LABEL, "url": BUTTON_URL } ],
-    })
+/// What the card says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Card {
+    game: Option<Named>,
+    /// A Unix timestamp in **seconds**, which is what Discord's IPC expects, and
+    /// which it renders as a running clock: since this game was first seen, or
+    /// without one since Trix is there. It is no time of a connection — see
+    /// [`spawn_with`], which keeps it stable across reconnects on purpose.
+    start: u64,
+}
+
+impl Card {
+    /// The activity payload.
+    fn activity(&self) -> Value {
+        let mut activity = json!({
+            "details": DETAILS,
+            "timestamps": { "start": self.start },
+            "assets": { "large_image": OWN_LOGO, "large_text": OWN_LOGO_TEXT },
+            "buttons": [ { "label": BUTTON_LABEL, "url": BUTTON_URL } ],
+        });
+        let Some(game) = &self.game else { return activity };
+        let around = "Clipping  with Trix".len();
+        activity["name"] =
+            json!(format!("Clipping {} with Trix", cut(&game.name, LONGEST - around)));
+        if let Some(logo) = &game.logo {
+            activity["assets"] = json!({
+                "large_image": logo,
+                "small_image": OWN_LOGO,
+                "small_text": OWN_LOGO_TEXT,
+            });
+            // One letter alone is too short a text, and that, too, costs the whole card.
+            if game.name.encode_utf16().count() > 1 {
+                activity["assets"]["large_text"] = json!(cut(&game.name, LONGEST));
+            }
+        }
+        activity
+    }
+}
+
+/// `text` if there is room for it, or else the beginning of it.
+fn cut(text: &str, room: usize) -> String {
+    if text.encode_utf16().count() <= room {
+        return text.to_string();
+    }
+    let mut left = room - 1;
+    let fits = |letter: &char| {
+        let fits = letter.len_utf16() <= left;
+        left = left.saturating_sub(letter.len_utf16());
+        fits
+    };
+    let kept: String = text.chars().take_while(fits).collect();
+    format!("{}…", kept.trim_end())
 }
 
 /// The `SET_ACTIVITY` command wrapping an [`activity`], or clearing it.
@@ -262,21 +342,22 @@ impl IpcSession {
     /// Exactly one frame is read, and its nonce is deliberately not matched
     /// against the one just sent. Discord can interleave an unsolicited
     /// dispatch, which would put every subsequent reply one frame behind — and
-    /// that is harmless here, because the only thing read off a reply is
-    /// whether it was a CLOSE. Correlating them would need the reader thread
-    /// this whole design exists to avoid.
-    fn call(&mut self, op: u32, payload: &Value) -> Result<()> {
+    /// that is harmless here, because all that counts about a reply is whether
+    /// it was a CLOSE; what else it says is only logged. Correlating them would
+    /// need the reader thread this whole design exists to avoid.
+    fn call(&mut self, op: u32, payload: &Value) -> Result<Vec<u8>> {
         self.send(op, payload)?;
         let (op, body) = read_frame(&mut self.pipe)?;
         if op == OP_CLOSE {
             bail!("Discord closed the connection: {}", String::from_utf8_lossy(&body));
         }
-        Ok(())
+        Ok(body)
     }
 
     fn handshake(&mut self, client_id: &str) -> Result<()> {
         self.call(OP_HANDSHAKE, &json!({ "v": 1, "client_id": client_id }))
-            .context("Discord refused the handshake")
+            .context("Discord refused the handshake")?;
+        Ok(())
     }
 }
 
@@ -285,11 +366,19 @@ impl Session for IpcSession {
         self.sent += 1;
         let nonce = format!("{}-{}", self.pid, self.sent);
         let command = set_activity_command(self.pid, &nonce, activity);
-        self.call(OP_FRAME, &command)
+        let answer = self.call(OP_FRAME, &command)?;
+        // Discord goes on showing the card before it then. Sending the same one
+        // again would change nothing, so this is no reason to connect anew.
+        if let Ok(answer) = serde_json::from_slice::<Value>(&answer)
+            && answer["evt"] == "ERROR"
+        {
+            tracing::warn!(says = %answer["data"]["message"], "Discord does not take the card");
+        }
+        Ok(())
     }
 
     fn ping(&mut self) -> Result<()> {
-        self.call(OP_PING, &json!({}))
+        self.call(OP_PING, &json!({})).map(|_| ())
     }
 }
 
@@ -335,8 +424,14 @@ pub fn spawn_presence_thread(daemon: Arc<Daemon>) -> Result<()> {
         return Ok(());
     }
     let daemon: Weak<Daemon> = Arc::downgrade(&daemon);
+    let same = daemon.clone();
+    let mut played = Played::default();
     spawn_with(
         move || daemon.upgrade().map(|daemon| daemon.discord_presence_enabled()),
+        move || {
+            let daemon = same.upgrade()?;
+            played.look(daemon.in_front(), |front| daemon.named(front))
+        },
         Cadence::default(),
         connect_ipc,
     )
@@ -348,9 +443,10 @@ pub fn spawn_presence_thread(daemon: Arc<Daemon>) -> Result<()> {
 /// the daemon is gone and the thread should end — the same `Weak` discipline
 /// [`crate::stats`] uses, expressed as a closure so this loop needs no `Daemon`
 /// at all and its tests need no capture hardware, no clip directory and no
-/// config file.
+/// config file. `playing` answers which game the card is to name.
 fn spawn_with(
     enabled: impl Fn() -> Option<bool> + Send + 'static,
+    mut playing: impl FnMut() -> Option<Named> + Send + 'static,
     cadence: Cadence,
     connect: impl Fn() -> Result<Box<dyn Session>> + Send + 'static,
 ) -> Result<()> {
@@ -363,8 +459,14 @@ fn spawn_with(
             // restarting is Discord's business, and resetting the timer for it
             // would report an uptime the user did not have.
             let mut start: Option<u64> = None;
+            // The game on the card, and since when it is there.
+            let mut game: Option<(Named, u64)> = None;
+            // The card Discord has. `None` until this connection has shown one.
+            let mut shown: Option<Card> = None;
             let mut next_connect = Instant::now();
-            let mut next_beat = Instant::now();
+            let mut next_beat = next_connect;
+            let mut next_look = next_connect;
+            let mut next_update = next_connect;
 
             loop {
                 std::thread::sleep(cadence.poll);
@@ -380,7 +482,7 @@ fn spawn_with(
                     {
                         tracing::debug!(error = %format!("{e:#}"), "could not clear the presence");
                     }
-                    start = None;
+                    (start, game, shown) = (None, None, None);
                     next_connect = now;
                     continue;
                 }
@@ -390,55 +492,62 @@ fn spawn_with(
                 // starts at zero instead of one that claims an hour.
                 let start = *start.get_or_insert_with(unix_now);
 
-                match session.as_mut() {
-                    None => {
-                        if now < next_connect {
-                            continue;
-                        }
-                        next_connect = deadline(now, cadence.reconnect);
-                        match connect() {
-                            Ok(mut live) => match live.set_activity(Some(activity(start))) {
-                                Ok(()) => {
-                                    next_beat = deadline(now, cadence.heartbeat);
-                                    session = Some(live);
-                                    tracing::info!("Discord presence is live");
-                                }
-                                // Connected but refused: dropped rather than
-                                // kept, so the next attempt is a clean
-                                // handshake instead of a session in an unknown
-                                // state.
-                                Err(e) => {
-                                    tracing::debug!(
-                                        error = %format!("{e:#}"),
-                                        "Discord accepted the handshake but refused the activity"
-                                    );
-                                }
-                            },
-                            // At `trace`, not `warn`: "Discord is not running"
-                            // is the expected answer on most machines most of
-                            // the time, and logging it every fifteen seconds
-                            // would bury the daemon's real output.
-                            Err(e) => tracing::trace!(error = %format!("{e:#}"), "no Discord yet"),
-                        }
+                if session.is_none() && now >= next_connect {
+                    next_connect = deadline(now, cadence.reconnect);
+                    // At `trace`, not `warn`: "Discord is not running" is the
+                    // expected answer on most machines most of the time, and
+                    // logging it every fifteen seconds would bury the daemon's
+                    // real output.
+                    session = connect()
+                        .inspect_err(
+                            |e| tracing::trace!(error = %format!("{e:#}"), "no Discord yet"),
+                        )
+                        .ok();
+                }
+                let Some(live) = session.as_mut() else { continue };
+
+                // Before the first card, too, so that it already has the game.
+                if shown.is_none() || now >= next_look {
+                    next_look = deadline(now, cadence.look);
+                    let seen = playing();
+                    // Another game has a clock of its own, and the same one keeps it.
+                    if seen.as_ref() != game.as_ref().map(|(game, _)| game) {
+                        game = seen.map(|seen| (seen, unix_now()));
                     }
-                    Some(live) => {
-                        if now < next_beat {
-                            continue;
+                }
+                let card = match &game {
+                    Some((game, since)) => Card { game: Some(game.clone()), start: *since },
+                    None => Card { game: None, start },
+                };
+
+                let changed = shown.as_ref() != Some(&card);
+                let answer = if shown.is_none() || (changed && now >= next_update) {
+                    next_update = deadline(now, cadence.update);
+                    next_beat = deadline(now, cadence.heartbeat);
+                    live.set_activity(Some(card.activity())).map(|()| {
+                        if shown.replace(card).is_none() {
+                            tracing::info!("Discord presence is live");
                         }
-                        next_beat = deadline(now, cadence.heartbeat);
-                        if let Err(e) = live.ping() {
-                            tracing::debug!(
-                                error = %format!("{e:#}"),
-                                "the Discord connection dropped; reconnecting"
-                            );
-                            session = None;
-                            // Now, not in fifteen seconds. A drop we just
-                            // detected is the one moment reconnecting is most
-                            // likely to work — Discord restarting is the usual
-                            // cause, and it is already back up by the time the
-                            // old pipe reports itself dead.
-                            next_connect = now;
-                        }
+                    })
+                } else if now >= next_beat {
+                    next_beat = deadline(now, cadence.heartbeat);
+                    live.ping()
+                } else {
+                    continue;
+                };
+                if let Err(e) = answer {
+                    tracing::debug!(error = %format!("{e:#}"), "the Discord connection dropped");
+                    // Dropped rather than kept, so the next attempt is a clean
+                    // handshake instead of a session in an unknown state.
+                    session = None;
+                    // Now, not in fifteen seconds, if it has worked before. A
+                    // drop we just detected is the one moment reconnecting is
+                    // most likely to work — Discord restarting is the usual
+                    // cause, and it is already back up by the time the old pipe
+                    // reports itself dead. One that takes the handshake and then
+                    // no card would only be asked again and again.
+                    if shown.take().is_some() {
+                        next_connect = now;
                     }
                 }
             }
@@ -462,11 +571,13 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+    use crate::games::fake::Program;
 
     /// What a [`Session`] was asked to do, in order.
     #[derive(Debug, PartialEq, Eq)]
     enum Call {
-        Publish(u64),
+        /// With the clock and the name on it.
+        Publish(u64, Option<String>),
         Clear,
         Ping,
     }
@@ -482,7 +593,7 @@ mod tests {
             let call = match activity {
                 Some(value) => {
                     let start = value["timestamps"]["start"].as_u64().expect("a start timestamp");
-                    Call::Publish(start)
+                    Call::Publish(start, value["name"].as_str().map(str::to_string))
                 }
                 None => Call::Clear,
             };
@@ -505,7 +616,13 @@ mod tests {
             poll: Duration::from_millis(5),
             reconnect: Duration::from_millis(20),
             heartbeat: Duration::from_millis(20),
+            look: Duration::from_millis(5),
+            update: Duration::from_millis(5),
         }
+    }
+
+    fn named(name: &str) -> Named {
+        Named { name: name.to_string(), logo: Some("https://example.com/logo.png".to_string()) }
     }
 
     /// Waits for `want` to hold, or gives up after a generous budget.
@@ -534,7 +651,7 @@ mod tests {
         log.lock()
             .expect("the call log")
             .iter()
-            .filter(|call| matches!(call, Call::Publish(_)))
+            .filter(|call| matches!(call, Call::Publish(..)))
             .count()
     }
 
@@ -549,6 +666,7 @@ mod tests {
 
         spawn_with(
             || Some(true),
+            || None,
             Cadence { heartbeat: Duration::from_secs(3600), ..brisk() },
             move || {
                 *connects_for_connect.lock().expect("the connect count") += 1;
@@ -563,7 +681,9 @@ mod tests {
         assert!(until(|| calls(&log) >= 1), "an enabled presence must publish an activity");
         let recorded = log.lock().expect("the call log");
         match recorded[0] {
-            Call::Publish(start) => assert!(start > 0, "the card's clock needs a real timestamp"),
+            Call::Publish(start, None) => {
+                assert!(start > 0, "the card's clock needs a real timestamp");
+            }
             ref other => panic!("the first call must be a publish, not {other:?}"),
         }
         // The heartbeat is parked an hour out, so anything past the first call
@@ -586,6 +706,7 @@ mod tests {
 
         spawn_with(
             move || Some(on_for_enabled.load(Ordering::SeqCst)),
+            || None,
             Cadence { heartbeat: Duration::from_secs(3600), ..brisk() },
             move || {
                 *connects_for_connect.lock().expect("the connect count") += 1;
@@ -618,6 +739,7 @@ mod tests {
 
         spawn_with(
             move || Some(on_for_enabled.load(Ordering::SeqCst)),
+            || None,
             Cadence { heartbeat: Duration::from_secs(3600), ..brisk() },
             move || {
                 Ok(Box::new(Fake {
@@ -639,7 +761,8 @@ mod tests {
         assert!(until(|| calls(&log) >= 3), "turning it back on must publish again");
 
         let recorded = log.lock().expect("the call log");
-        let (Call::Publish(first), Call::Publish(second)) = (&recorded[0], &recorded[2]) else {
+        let (Call::Publish(first, _), Call::Publish(second, _)) = (&recorded[0], &recorded[2])
+        else {
             panic!("expected a publish, a clear, and a publish, got {recorded:?}");
         };
         assert!(second > first, "the clock must restart, not resume: {first} then {second}");
@@ -658,6 +781,7 @@ mod tests {
 
         spawn_with(
             || Some(true),
+            || None,
             brisk(),
             move || {
                 Ok(Box::new(Fake {
@@ -686,7 +810,7 @@ mod tests {
         let published: Vec<u64> = recorded
             .iter()
             .filter_map(|call| match call {
-                Call::Publish(start) => Some(*start),
+                Call::Publish(start, _) => Some(*start),
                 _ => None,
             })
             .collect();
@@ -705,6 +829,7 @@ mod tests {
         let connects_for_connect = Arc::clone(&connects);
 
         spawn_with(
+            || None,
             || None,
             brisk(),
             move || {
@@ -746,17 +871,145 @@ mod tests {
     /// The card's contents, asserted where a typo in a shipped string would be
     /// caught before a release rather than by a user reading their own profile.
     #[test]
-    fn the_activity_carries_the_details_art_clock_and_button() {
-        let card = activity(1_700_000_000);
+    fn the_card_without_a_game() {
+        let card = Card { game: None, start: 1_700_000_000 }.activity();
         assert_eq!(card["details"], "Without thinking FPS and Memory");
         assert_eq!(card["timestamps"]["start"], 1_700_000_000u64);
-        assert_eq!(card["assets"]["large_image"], "logo");
+        assert_eq!(card["assets"], json!({ "large_image": "logo", "large_text": "Trix" }));
         assert_eq!(card["buttons"][0]["label"], "Get Trix");
         assert_eq!(card["buttons"][0]["url"], "https://trix.tnhnblgl.tr");
+        assert!(card.get("name").is_none(), "Discord has the application's own name for that");
         assert!(
             BUTTON_LABEL.len() <= 32,
             "Discord caps a button label at 32 characters, and a longer one is refused whole"
         );
+    }
+
+    #[test]
+    fn the_card_with_a_game_has_its_name_and_its_logo() {
+        let of = |game| Card { game: Some(game), start: 1 }.activity();
+        let card = of(named("Hades II"));
+        assert_eq!(card["name"], "Clipping Hades II with Trix");
+        assert_eq!(
+            card["assets"],
+            json!({
+                "large_image": "https://example.com/logo.png",
+                "large_text": "Hades II",
+                "small_image": "logo",
+                "small_text": "Trix",
+            })
+        );
+        let card = of(Named { logo: None, ..named("Hades II") });
+        assert_eq!(card["name"], "Clipping Hades II with Trix");
+        assert_eq!(card["assets"], json!({ "large_image": "logo", "large_text": "Trix" }));
+    }
+
+    /// Discord refuses the whole card for one text that is too long or too short.
+    #[test]
+    fn no_name_is_too_long_or_too_short_for_discord() {
+        let long = |text: &Value| text.as_str().map_or(0, |text| text.encode_utf16().count());
+        for name in ["N", &"x".repeat(100), &"\u{1F600}".repeat(100), &"ab ".repeat(100)] {
+            let card = Card { game: Some(named(name)), start: 1 }.activity();
+            assert!(long(&card["name"]) <= LONGEST, "{name}");
+            assert!(card["name"].as_str().unwrap().ends_with(" with Trix"));
+            let text = &card["assets"]["large_text"];
+            assert!(text.is_null() || (2..=LONGEST).contains(&long(text)), "{name}");
+        }
+        assert_eq!(cut("abc", 3), "abc");
+        assert_eq!(cut("ab cd", 4), "ab…");
+        assert_eq!(cut("a\u{1F600}b", 3), "a…", "no letter is cut in half");
+    }
+
+    #[test]
+    fn the_card_follows_the_game() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let game = Arc::new(Mutex::new(None));
+        let (log_for_connect, game_for_look) = (Arc::clone(&log), Arc::clone(&game));
+        spawn_with(
+            || Some(true),
+            move || game_for_look.lock().expect("the game").clone(),
+            Cadence { heartbeat: Duration::from_secs(3600), ..brisk() },
+            move || {
+                Ok(Box::new(Fake {
+                    log: Arc::clone(&log_for_connect),
+                    ping_fails: Arc::new(AtomicBool::new(false)),
+                }) as Box<dyn Session>)
+            },
+        )
+        .expect("the presence thread");
+
+        assert!(until(|| publishes(&log) == 1));
+        *game.lock().expect("the game") = Some(named("Hades II"));
+        assert!(until(|| publishes(&log) == 2), "a game must get onto the card");
+        // Many looks later it is still the same game, and Discord knows that.
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(calls(&log), 2);
+        *game.lock().expect("the game") = None;
+        assert!(until(|| publishes(&log) == 3), "and off it when it is over");
+
+        let recorded = log.lock().expect("the call log");
+        let names: Vec<_> = recorded
+            .iter()
+            .map(|call| match call {
+                Call::Publish(_, name) => name.as_deref(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(names, [None, Some("Clipping Hades II with Trix"), None]);
+        assert_eq!(recorded[0], recorded[2], "Trix's own clock went on meanwhile");
+    }
+
+    #[test]
+    fn discord_is_not_told_faster_than_it_listens() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let log_for_connect = Arc::clone(&log);
+        let mut looks = 0;
+        spawn_with(
+            || Some(true),
+            move || {
+                looks += 1;
+                Some(named(&format!("Game {looks}")))
+            },
+            Cadence {
+                heartbeat: Duration::from_secs(3600),
+                update: Duration::from_secs(3600),
+                ..brisk()
+            },
+            move || {
+                Ok(Box::new(Fake {
+                    log: Arc::clone(&log_for_connect),
+                    ping_fails: Arc::new(AtomicBool::new(false)),
+                }) as Box<dyn Session>)
+            },
+        )
+        .expect("the presence thread");
+        assert!(until(|| publishes(&log) == 1));
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(calls(&log), 1, "the next one has to wait");
+        let first = &log.lock().expect("the call log")[0];
+        assert!(
+            matches!(first, Call::Publish(_, Some(name)) if name == "Clipping Game 1 with Trix")
+        );
+    }
+
+    #[test]
+    fn a_game_is_played_until_it_ends_whatever_is_in_front() {
+        let mut played = Played::default();
+        let mut look = |front| {
+            let name = |front: &Front| (front.exe != "browser.exe").then(|| named(&front.exe));
+            played.look(front, name).map(|game| game.name)
+        };
+        let [browser, one, two] = ["browser.exe", "one.exe", "two.exe"].map(Program::new);
+        assert_eq!(look(browser.in_front()), None);
+        assert_eq!(look(one.in_front()).as_deref(), Some("one.exe"));
+        assert_eq!(look(browser.in_front()).as_deref(), Some("one.exe"));
+        assert_eq!(look(None).as_deref(), Some("one.exe"));
+        assert_eq!(look(two.in_front()).as_deref(), Some("two.exe"));
+        two.end();
+        assert_eq!(look(browser.in_front()), None);
+        assert_eq!(look(one.in_front()).as_deref(), Some("one.exe"));
+        one.end();
+        assert_eq!(look(None), None);
     }
 
     /// `null` rather than an omitted key: an absent `activity` leaves the old
