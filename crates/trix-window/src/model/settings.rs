@@ -451,8 +451,8 @@ impl Options {
         // Only then does it help to tell them apart.
         let several = monitors.iter().any(|other| other.adapter != monitors[0].adapter);
         let label = |monitor: &Monitor| match several {
-            true => format!("{} · {}", monitor.label(), monitor.adapter),
-            false => monitor.label(),
+            true => format!("{} · {}", monitor.label(monitors), monitor.adapter),
+            false => monitor.label(monitors),
         };
         let mut options =
             Self::new(monitors.iter().map(|one| (Some(Value::from(one.index)), label(one))));
@@ -485,13 +485,62 @@ pub struct Monitor {
     pub width: u32,
     pub height: u32,
     #[serde(default)]
+    pub left: i32,
+    #[serde(default)]
+    pub top: i32,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
     pub adapter: String,
 }
 
 impl Monitor {
-    /// "Display 1 · 1920×1200".
-    pub fn label(&self) -> String {
-        format!("{} · {}×{}", self.short_name(), self.width, self.height)
+    /// "DELL U2720Q · main, right · 1920×1080", or "Display 1 · 1920×1200" for
+    /// the only one there is, of a model that Windows does not know.
+    pub fn label(&self, all: &[Self]) -> String {
+        let place = self.place(all);
+        let mut parts = vec![self.model.clone()];
+        // Two of a model may be in the same place too: mirrored, or both in the
+        // middle of four.
+        let alike = |other: &&Self| other.model == self.model && other.place(all) == place;
+        if self.model.is_empty() || all.iter().filter(alike).count() > 1 {
+            parts.push(self.short_name());
+        }
+        parts.extend([place, format!("{}×{}", self.width, self.height)]);
+        parts.retain(|part| !part.is_empty());
+        parts.join(" · ")
+    }
+
+    /// "main, right": where it stands among the others. Nothing for the only one.
+    fn place(&self, all: &[Self]) -> String {
+        if all.len() < 2 {
+            return String::new();
+        }
+        let across = |one: &Self| (i64::from(one.left), i64::from(one.width));
+        let down = |one: &Self| (i64::from(one.top), i64::from(one.height));
+        let side = |span: &dyn Fn(&Self) -> (i64, i64), first, last| {
+            let (start, length) = span(self);
+            let before = all.iter().map(span).any(|(at, long)| at + long <= start);
+            let after = all.iter().map(span).any(|(at, _)| start + length <= at);
+            match (before, after) {
+                (false, true) => first,
+                (true, false) => last,
+                (true, true) => "middle",
+                (false, false) => "",
+            }
+        };
+        let (row, column) = (side(&down, "top", "bottom"), side(&across, "left", "right"));
+        let spot = match (row, column) {
+            ("", one) | (one, "") => one.to_string(),
+            ("middle", "middle") => "middle".to_string(),
+            _ => format!("{row} {column}"),
+        };
+        // Windows puts the main one at the origin, and the others around it.
+        match (self.left, self.top) {
+            (0, 0) if spot.is_empty() => "main".to_string(),
+            (0, 0) => format!("main, {spot}"),
+            _ => spot,
+        }
     }
 
     /// `\\.\DISPLAY1` is the first display for Windows' own settings too.
@@ -752,7 +801,16 @@ mod tests {
     }
 
     fn monitor(index: u32, name: &str, adapter: &str) -> Monitor {
-        Monitor { index, name: name.into(), width: 1920, height: 1200, adapter: adapter.into() }
+        Monitor {
+            index,
+            name: name.into(),
+            width: 1920,
+            height: 1200,
+            left: 1920 * index as i32,
+            top: 0,
+            model: String::new(),
+            adapter: adapter.into(),
+        }
     }
 
     #[test]
@@ -760,12 +818,59 @@ mod tests {
         let mut screens =
             vec![monitor(0, r"\\.\DISPLAY1", "RTX"), monitor(1, r"\\.\DISPLAY3", "RTX")];
         let options = Options::monitors(&screens, 1);
-        assert_eq!(options.labels, ["Display 1 · 1920×1200", "Display 3 · 1920×1200"]);
+        assert_eq!(
+            options.labels,
+            ["Display 1 · main, left · 1920×1200", "Display 3 · right · 1920×1200"]
+        );
         assert_eq!((options.chosen, &options.values[1]), (Some(1), &Some(json!(1))));
 
         screens[1].adapter = "UHD".into();
-        assert_eq!(Options::monitors(&screens, 0).labels[1], "Display 3 · 1920×1200 · UHD");
-        assert_eq!(monitor(0, "Some name", "").label(), "Some name · 1920×1200");
+        assert_eq!(Options::monitors(&screens, 0).labels[1], "Display 3 · right · 1920×1200 · UHD");
+        assert_eq!(monitor(0, "Some name", "").label(&[]), "Some name · 1920×1200");
+    }
+
+    #[test]
+    fn screens_of_the_same_size_are_told_apart() {
+        let labels = |screens: &[(&str, i32, i32)]| {
+            let screens: Vec<_> = (0..)
+                .zip(screens)
+                .map(|(index, &(model, left, top))| Monitor {
+                    left,
+                    top,
+                    model: model.into(),
+                    ..monitor(index, &format!(r"\\.\DISPLAY{}", index + 1), "RTX")
+                })
+                .collect();
+            let labels = Options::monitors(&screens, 0).labels;
+            labels.iter().map(|label| label.replace(" · 1920×1200", "")).collect::<Vec<_>>()
+        };
+        assert_eq!(labels(&[("DELL", 0, 0)]), ["DELL"], "nothing to tell it apart from");
+        assert_eq!(
+            labels(&[("DELL", 0, 0), ("LG", -1920, 90)]),
+            ["DELL · main, right", "LG · left"]
+        );
+        assert_eq!(
+            labels(&[("DELL", 0, 0), ("DELL", 1920, 0), ("", -1920, 0)]),
+            ["DELL · main, middle", "DELL · right", "Display 3 · left"]
+        );
+        // A laptop below two screens, and four in a square.
+        assert_eq!(
+            labels(&[("", 0, 0), ("LG", -960, -1200), ("LG", 960, -1200)]),
+            ["Display 1 · main, bottom", "LG · top left", "LG · top right"]
+        );
+        assert_eq!(
+            labels(&[("A", 0, 0), ("A", 1920, 0), ("A", 0, 1200), ("A", 1920, 1200)]),
+            ["A · main, top left", "A · top right", "A · bottom left", "A · bottom right"]
+        );
+        // Where the place does not say it, the number does.
+        assert_eq!(
+            labels(&[("A", 0, 0), ("A", 1920, 0), ("A", 3840, 0), ("A", 5760, 0)]),
+            ["A · main, left", "A · Display 2 · middle", "A · Display 3 · middle", "A · right"]
+        );
+        assert_eq!(
+            labels(&[("A", 0, 0), ("A", 0, 0)]),
+            ["A · Display 1 · main", "A · Display 2 · main"]
+        );
     }
 
     /// Unplugged is not the same as another one chosen.

@@ -157,7 +157,7 @@ fn a_list_offers_what_there_is(cx: &mut TestAppContext) {
     let mut window = open_settings(cx);
     window.click("monitor_index");
     assert!(window.settings(|page| page.list.is_some()));
-    window.click("Display 2 · 2560×1440");
+    window.click("Display 2 · right · 2560×1440");
     assert_eq!(window.saved(), [json!({ "monitor_index": 1 })]);
     assert!(window.settings(|page| page.list.is_none()));
 
@@ -420,7 +420,7 @@ fn the_screens_are_listed_as_soon_as_somebody_is_there(cx: &mut TestAppContext) 
     window.recorder.connect();
     window.cx.run_until_parked();
     window.click("monitor_index");
-    assert!(window.is_there("Display 2 · 2560×1440"));
+    assert!(window.is_there("Display 2 · right · 2560×1440"));
 }
 
 // Going about the page.

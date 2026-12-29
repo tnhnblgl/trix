@@ -31,6 +31,9 @@ use crate::encode::mf::mft_name;
 pub struct MonitorInfo {
     pub index: u32,
     pub name: String,
+    /// What the maker calls it, "DELL U2720Q". Empty when Windows does not
+    /// know, as with most laptops' own screens, and in [`monitors`]'s list.
+    pub model: String,
     pub width: i32,
     pub height: i32,
     pub left: i32,
@@ -59,6 +62,7 @@ pub fn monitors() -> Result<Vec<MonitorInfo>> {
                 found.push(MonitorInfo {
                     index: found.len() as u32,
                     name: wide_to_string(&desc.DeviceName),
+                    model: String::new(),
                     width: r.right - r.left,
                     height: r.bottom - r.top,
                     left: r.left,
@@ -74,8 +78,9 @@ pub fn monitors() -> Result<Vec<MonitorInfo>> {
     Ok(found)
 }
 
-/// [`monitors`], with `width`/`height` replaced by each monitor's actual
-/// display mode instead of DXGI's DPI-virtualised desktop rectangle.
+/// [`monitors`], with each monitor's model, and with `width`/`height` replaced
+/// by its actual display mode instead of DXGI's DPI-virtualised desktop
+/// rectangle.
 ///
 /// `DesktopCoordinates` is scaled by the display's DPI setting — a 1920x1200
 /// screen at 125% enumerates as 1536x960 — while the capture path sizes its
@@ -84,9 +89,10 @@ pub fn monitors() -> Result<Vec<MonitorInfo>> {
 /// resolution no clip ever comes out at.
 ///
 /// DXGI still supplies enumeration order, index, device name, adapter, and
-/// position; only the size comes from the display mode. Making the process
-/// DPI-aware would fix this at the source, but that changes the behaviour of
-/// the whole process — so the narrow fix is the correct one here.
+/// position; only the size comes from the display mode, and the model from the
+/// display configuration. Making the process DPI-aware would fix this at the
+/// source, but that changes the behaviour of the whole process — so the narrow
+/// fix is the correct one here.
 ///
 /// A monitor that fails to resolve keeps its DXGI size and is **not** dropped:
 /// a shorter list would silently renumber every `monitor_index` after it, which
@@ -99,7 +105,10 @@ pub fn monitors_true_pixels() -> Result<Vec<MonitorInfo>> {
         let resolved = Monitor::from_index(info.index as usize + 1)
             .map_err(|e| e.to_string())
             .and_then(|m| match (m.width(), m.height()) {
-                (Ok(w), Ok(h)) => Ok((w, h)),
+                (Ok(w), Ok(h)) => {
+                    info.model = m.name().unwrap_or_default().trim().to_string();
+                    Ok((w, h))
+                }
                 _ => Err("no display mode".to_string()),
             });
         match resolved {
@@ -283,7 +292,7 @@ mod tests {
 
         for (r, v) in real.iter().zip(virtualised.iter()) {
             assert_eq!(r.index, v.index, "order and index must be preserved");
-            assert_eq!(r.name, v.name, "only the size may differ");
+            assert_eq!(r.name, v.name, "only the size and the model may differ");
             assert!(
                 r.width >= v.width && r.height >= v.height,
                 "DPI scaling only ever shrinks what DXGI reports: real {}x{} vs dxgi {}x{}",

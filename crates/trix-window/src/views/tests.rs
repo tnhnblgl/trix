@@ -415,7 +415,7 @@ fn the_first_run_asks_three_things_and_then_records(cx: &mut TestAppContext) {
     assert!(!window.is_there("Settings") && !window.is_there("recording"));
     assert!(all_told(&window).is_empty(), "nothing is recorded before the end");
 
-    window.click("Display 2 · 2560×1440");
+    window.click("Display 2 · right · 2560×1440");
     window.click("step-on");
     assert!(window.is_there("clip_hotkey"));
     window.click("step-on");

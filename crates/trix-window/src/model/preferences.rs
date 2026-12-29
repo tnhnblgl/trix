@@ -659,7 +659,7 @@ mod tests {
             "left": 0, "top": 0, "adapter": "RTX",
         });
         settings.answered(&Ask::Monitors, Some(Ok(json!({ "monitors": [monitor] }))));
-        assert_eq!(settings.monitors()[0].label(), "Display 1 · 1920×1200");
+        assert_eq!(settings.monitors()[0].label(settings.monitors()), "Display 1 · 1920×1200");
 
         let microphone = json!({ "id": "{one}", "name": "USB", "is_default": true });
         let found = json!({ "inputs": [microphone] });

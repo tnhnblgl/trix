@@ -1504,7 +1504,7 @@ mod tests {
         assert!(!monitors.is_empty(), "a machine running this test has a desktop attached");
 
         let first = monitors.first().expect("at least one monitor");
-        for key in ["index", "name", "width", "height", "left", "top", "adapter"] {
+        for key in ["index", "name", "model", "width", "height", "left", "top", "adapter"] {
             assert!(first.get(key).is_some(), "a settings dropdown binds {key:?}: {first}");
         }
         assert_eq!(

@@ -441,7 +441,7 @@ fn they_go_through_the_first_run(cx: &mut TestAppContext) {
     running.forget();
     let mut both = Together::open(cx, running);
     both.until("the first question", |both| both.hears("Heading Which screen do you play on?"));
-    both.until("a real monitor", |both| both.hears("RadioButton Display 1 · "));
+    both.until("a real monitor", |both| both.hears("RadioButton "));
     both.window.click("step-on");
     both.until("the second one", |both| both.hears("Heading Press your clip hotkey"));
     both.window.click("clip_hotkey");
