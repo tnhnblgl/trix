@@ -3431,8 +3431,8 @@ foxhimezero.exe	foxhimezero	Fox Hime Zero	1124359099325366413/c1c3c16e975f656dda
 fp-win64-shipping.exe	win64	Fuck Putin	1124351896166076496/ca63b00bf4a3244a9d4b4bb92f70181a
 fp.exe	freedom planet	Freedom Planet	496761999708127232/1e8dcee503f4041768699abdd432e31b
 fph spedv.exe	fph spedv	SpedV	1124354327289548900/12f4b197410b8dd63dc7c7c1644f9a1f
-fpsaimtrainer-win64-shipping.exe	win64	KovaaK's Aim Trainer	1162428887066742904/8cba97422883a49e8621ba5bbaa21efd
-fpsaimtrainer.exe	fpsaimtrainer	KovaaK's Aim Trainer	1162428887066742904/8cba97422883a49e8621ba5bbaa21efd
+fpsaimtrainer-win64-shipping.exe	win64	KovaaK's	1162428887066742904/8cba97422883a49e8621ba5bbaa21efd
+fpsaimtrainer.exe	fpsaimtrainer	KovaaK's	1162428887066742904/8cba97422883a49e8621ba5bbaa21efd
 fpschess-win64-shipping.exe	win64	FPS Chess	1124349963086856273/068c791c7e9b945d07277593a727e646
 fpskit-win64-shipping.exe	win64	TrenchesWIP	1124353363446878239/e9cdba1432e19c230de5bb863df82566
 fpsmultiplayer-win64-shipping.exe	win64	GRANDMA	1124357679234699285/348d01e55dcdd4e10c814c91fac4ac17

@@ -1,4 +1,4 @@
-Trix 2.1.0
+Trix 2.1.1
 ==========
 
 A clip recorder for Windows, for people whose PC cannot spare the frames.
@@ -8,15 +8,17 @@ cost to your game is close to nothing, and the app itself stays out of the
 way while you play.
 
 
-NEW IN 2.1.0
+NEW IN 2.1.1
 ------------
 
-  * Your Discord profile names the game you play: "Clipping
-    Counter-Strike 2 with Trix", with the logo of the game beside it. YOUR
-    DISCORD PROFILE below says more, and how to turn it off.
+  * Two screens of the same size can be told apart. Trix lists each one by
+    its model and by where it stands, left or right, top or bottom, and says
+    which is the main one. The screen of a laptop is called "Built-in
+    screen".
 
-  * One icon on the taskbar. If Trix was pinned there, a second one appeared
-    beside it while it was open.
+  * With more than one screen, Trix records the one you chose. On some PCs
+    it could have been another one. If you picked a different screen to make
+    up for that, pick again:  Settings -> Capture -> Monitor.
 
 
 COMING FROM 1.x

@@ -6,7 +6,7 @@
 
 **A GPU-resident modern game clip recorder for Windows, for people whose PC cannot spare the frames.**
 
-[![Version](https://img.shields.io/badge/version-2.1.0-2b7fff)](https://github.com/tnhnblgl/trix/releases)
+[![Version](https://img.shields.io/badge/version-2.1.1-2b7fff)](https://github.com/tnhnblgl/trix/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)](#requirements)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-CE422B)](https://www.rust-lang.org/)
 [![Tests](https://img.shields.io/badge/tests-1142%20passing-3fb950)](#verification)
@@ -61,7 +61,7 @@ Windows 11 puts a program nobody can see; on the large ones a frame takes half a
 | The window, while it is open | **68 MB** · 0.1% of one core | while nothing moves; 142 MB with a clip playing. The window of 1.6.1 took 372–388 MB |
 | From opening Trix to its content | **0.22 s** | warm start, 200 clips in the library |
 | Frame pacing on a 165 Hz panel | **59.9 fps at `fps = 60`** | uncapped capture would encode at 165; measured on 2026-07-24 |
-| Size | **15.4 MB** | one program, no runtime to install; this is 2.1.0 |
+| Size | **15.4 MB** | one program, no runtime to install; this is 2.1.1 |
 
 > **On the memory numbers, honestly.** Intel graphics have no memory of their own. What Trix keeps
 > on the GPU — the captured picture, the textures for the encoder, the encoder's working space —
