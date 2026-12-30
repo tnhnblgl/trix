@@ -491,6 +491,8 @@ pub struct Monitor {
     #[serde(default)]
     pub model: String,
     #[serde(default)]
+    pub built_in: bool,
+    #[serde(default)]
     pub adapter: String,
 }
 
@@ -498,17 +500,23 @@ impl Monitor {
     /// "DELL U2720Q · main, right · 1920×1080", or "Display 1 · 1920×1200" for
     /// the only one there is, of a model that Windows does not know.
     pub fn label(&self, all: &[Self]) -> String {
-        let place = self.place(all);
-        let mut parts = vec![self.model.clone()];
+        let (called, place) = (self.called(), self.place(all));
+        let mut parts = vec![called.to_string()];
         // Two of a model may be in the same place too: mirrored, or both in the
         // middle of four.
-        let alike = |other: &&Self| other.model == self.model && other.place(all) == place;
-        if self.model.is_empty() || all.iter().filter(alike).count() > 1 {
+        let alike = |other: &&Self| other.called() == called && other.place(all) == place;
+        if called.is_empty() || all.iter().filter(alike).count() > 1 {
             parts.push(self.short_name());
         }
         parts.extend([place, format!("{}×{}", self.width, self.height)]);
         parts.retain(|part| !part.is_empty());
         parts.join(" · ")
+    }
+
+    /// Nothing if Windows does not know it.
+    fn called(&self) -> &str {
+        // The model of a laptop's own screen is the part number of a panel.
+        if self.built_in { "Built-in screen" } else { &self.model }
     }
 
     /// "main, right": where it stands among the others. Nothing for the only one.
@@ -809,6 +817,7 @@ mod tests {
             left: 1920 * index as i32,
             top: 0,
             model: String::new(),
+            built_in: false,
             adapter: adapter.into(),
         }
     }
@@ -870,6 +879,34 @@ mod tests {
         assert_eq!(
             labels(&[("A", 0, 0), ("A", 0, 0)]),
             ["A · Display 1 · main", "A · Display 2 · main"]
+        );
+    }
+
+    /// Windows has a name for a laptop's own screen too: the part number of its
+    /// panel.
+    #[test]
+    fn a_built_in_screen_goes_by_that() {
+        let screen = |index, model: &str, built_in, top| Monitor {
+            model: model.into(),
+            built_in,
+            left: 0,
+            top,
+            ..monitor(index, r"\\.\DISPLAY1", "UHD")
+        };
+        let laptop = [screen(0, "NE160WUM-NXA", true, 0)];
+        assert_eq!(Options::monitors(&laptop, 0).labels, ["Built-in screen · 1920×1200"]);
+
+        let below = [screen(0, "", true, 0), screen(1, "LG", false, -1200)];
+        assert_eq!(
+            Options::monitors(&below, 0).labels,
+            ["Built-in screen · main, bottom · 1920×1200", "LG · top · 1920×1200"]
+        );
+
+        // Some laptops have two of them, of different makes.
+        let both = [screen(0, "NE160WUM-NXA", true, 0), screen(1, "B140UAN", true, 1200)];
+        assert_eq!(
+            Options::monitors(&both, 0).labels,
+            ["Built-in screen · main, top · 1920×1200", "Built-in screen · bottom · 1920×1200"]
         );
     }
 

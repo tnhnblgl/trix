@@ -1,9 +1,8 @@
 //! Windows Graphics Capture, behind the [`FrameSink`] seam.
 //!
 //! Everything WGC-specific lives here and nowhere else: the `Settings`
-//! builder, the border and update-interval negotiation, the one-based monitor
-//! index the crate wants, and the adapter that turns a `GraphicsCaptureApiHandler`
-//! callback into a [`SourceFrame`].
+//! builder, the border and update-interval negotiation, and the adapter that
+//! turns a `GraphicsCaptureApiHandler` callback into a [`SourceFrame`].
 
 use std::sync::mpsc::{self, Sender};
 
@@ -20,6 +19,7 @@ use windows_capture::{
 
 use super::source::{FrameSink, MonitorInfo, SinkRef, SourceFrame};
 use crate::blocked::Blocked;
+use crate::probe;
 
 /// A running WGC session. Owns the capture thread; dropping it without
 /// `stop` leaves that thread running, exactly as `CaptureControl` does.
@@ -99,10 +99,10 @@ impl<S: FrameSink> GraphicsCaptureApiHandler for Adapter<S> {
     }
 }
 
-/// Resolves Trix's zero-based monitor index to the crate's one-based one.
+/// The screen that was chosen, or the news that it is not there.
 fn monitor_for(monitor_index: u32) -> Result<Monitor> {
-    Monitor::from_index(monitor_index as usize + 1)
-        .map_err(|e| Blocked::Monitor { index: monitor_index, detail: e.to_string() }.into())
+    probe::screen(monitor_index)
+        .map_err(|e| Blocked::Monitor { index: monitor_index, detail: format!("{e:#}") }.into())
 }
 
 /// Keeps an error of our own whole. The crate wraps what the sink's setup

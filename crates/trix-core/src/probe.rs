@@ -5,6 +5,16 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use windows::{
     Win32::{
+        Devices::Display::{
+            DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+            DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED, DISPLAYCONFIG_PATH_INFO,
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+            DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
+            QueryDisplayConfig,
+        },
         Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
         Media::MediaFoundation::{
             IMFActivate, MF_API_VERSION, MF_SDK_VERSION, MFMediaType_Video, MFSTARTUP_NOSOCKET,
@@ -24,16 +34,18 @@ use crate::encode::mf::mft_name;
 ///
 /// [`Self::index`] is a position in [`monitors`]'s list, counting only
 /// desktop-attached outputs across every adapter in DXGI's order — which is
-/// exactly what `config.monitor_index` selects, and what `replay.rs` turns into
-/// windows-capture's 1-based index by adding one. The two enumerations agreeing
-/// is not obvious and is not assumed; `probe.rs`'s test suite asserts it.
+/// exactly what `config.monitor_index` selects. The recorder gets to the same
+/// screen through [`screen`].
 #[derive(Debug, Clone, Serialize)]
 pub struct MonitorInfo {
     pub index: u32,
     pub name: String,
     /// What the maker calls it, "DELL U2720Q". Empty when Windows does not
-    /// know, as with most laptops' own screens, and in [`monitors`]'s list.
+    /// know, and in [`monitors`]'s list.
     pub model: String,
+    /// A laptop's own screen. Its model, if there is one, is the part number of
+    /// the panel, which tells nobody anything. Not known in [`monitors`]'s list.
+    pub built_in: bool,
     pub width: i32,
     pub height: i32,
     pub left: i32,
@@ -63,6 +75,7 @@ pub fn monitors() -> Result<Vec<MonitorInfo>> {
                     index: found.len() as u32,
                     name: wide_to_string(&desc.DeviceName),
                     model: String::new(),
+                    built_in: false,
                     width: r.right - r.left,
                     height: r.bottom - r.top,
                     left: r.left,
@@ -90,28 +103,22 @@ pub fn monitors() -> Result<Vec<MonitorInfo>> {
 ///
 /// DXGI still supplies enumeration order, index, device name, adapter, and
 /// position; only the size comes from the display mode, and the model from the
-/// display configuration. Making the process DPI-aware would fix this at the
-/// source, but that changes the behaviour of the whole process — so the narrow
-/// fix is the correct one here.
+/// display configuration. `Trix.exe` is DPI-aware, so there DXGI speaks of real
+/// pixels as well, and the positions go with the sizes. In a process that is
+/// not, like the tests of this crate, they do not.
 ///
 /// A monitor that fails to resolve keeps its DXGI size and is **not** dropped:
 /// a shorter list would silently renumber every `monitor_index` after it, which
 /// would repoint a user's configured screen.
 pub fn monitors_true_pixels() -> Result<Vec<MonitorInfo>> {
     let mut found = monitors()?;
+    let described = described();
     for info in &mut found {
-        // `Monitor::from_index` counts from 1, `MonitorInfo::index` from 0 —
-        // the same conversion `replay.rs`'s `start_session` performs.
-        let resolved = Monitor::from_index(info.index as usize + 1)
-            .map_err(|e| e.to_string())
-            .and_then(|m| match (m.width(), m.height()) {
-                (Ok(w), Ok(h)) => {
-                    info.model = m.name().unwrap_or_default().trim().to_string();
-                    Ok((w, h))
-                }
-                _ => Err("no display mode".to_string()),
-            });
-        match resolved {
+        if let Some(known) = described.iter().find(|known| known.device == info.name) {
+            info.model.clone_from(&known.model);
+            info.built_in = known.built_in;
+        }
+        match named(&info.name).and_then(|screen| Ok((screen.width()?, screen.height()?))) {
             Ok((w, h)) => {
                 info.width = w as i32;
                 info.height = h as i32;
@@ -124,6 +131,94 @@ pub fn monitors_true_pixels() -> Result<Vec<MonitorInfo>> {
         }
     }
     Ok(found)
+}
+
+/// The screen that `monitor_index` names, as windows-capture knows it.
+///
+/// It is found by its device name, `\\.\DISPLAY1`, which is the same to both.
+/// Its place in the list is not: DXGI puts the main screen first, while
+/// `EnumDisplayMonitors`, by which windows-capture counts, promises no order. By
+/// the number alone another screen than the chosen one could be recorded.
+pub(crate) fn screen(monitor_index: u32) -> Result<Monitor> {
+    let listed = monitors()?;
+    let info = listed
+        .get(monitor_index as usize)
+        .with_context(|| format!("DXGI reports {} desktop-attached monitor(s)", listed.len()))?;
+    named(&info.name)
+}
+
+fn named(device: &str) -> Result<Monitor> {
+    Monitor::enumerate()?
+        .into_iter()
+        .find(|screen| screen.device_name().is_ok_and(|name| name == device))
+        .with_context(|| format!("Windows has no screen {device}"))
+}
+
+/// What the display configuration of Windows says about one screen.
+struct Described {
+    /// `\\.\DISPLAY1`, as DXGI calls it too.
+    device: String,
+    model: String,
+    built_in: bool,
+}
+
+/// None of them if Windows does not answer. They go by their numbers then.
+fn described() -> Vec<Described> {
+    let (mut path_count, mut mode_count) = (0, 0);
+    let flags = QDC_ONLY_ACTIVE_PATHS;
+    if unsafe { GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) }.is_err() {
+        return Vec::new();
+    }
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+    let asked = unsafe {
+        QueryDisplayConfig(
+            flags,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+    };
+    if asked.is_err() {
+        return Vec::new();
+    }
+    paths.truncate(path_count as usize);
+    paths.iter().filter_map(describe).collect()
+}
+
+fn describe(path: &DISPLAYCONFIG_PATH_INFO) -> Option<Described> {
+    let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+    source.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+        size: size_of_val(&source) as u32,
+        adapterId: path.sourceInfo.adapterId,
+        id: path.sourceInfo.id,
+    };
+    let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+    target.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+        size: size_of_val(&target) as u32,
+        adapterId: path.targetInfo.adapterId,
+        id: path.targetInfo.id,
+    };
+    // Each of them fills in what follows its header, and answers 0 for success.
+    let told = unsafe {
+        DisplayConfigGetDeviceInfo((&raw mut source).cast()) == 0
+            && DisplayConfigGetDeviceInfo((&raw mut target).cast()) == 0
+    };
+    told.then(|| Described {
+        device: wide_to_string(&source.viewGdiDeviceName),
+        model: wide_to_string(&target.monitorFriendlyDeviceName).trim().to_string(),
+        built_in: [
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
+        ]
+        .contains(&target.outputTechnology),
+    })
 }
 
 fn wide_to_string(wide: &[u16]) -> String {
@@ -250,7 +345,6 @@ fn enum_encoders(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_capture::monitor::Monitor;
 
     /// `config.monitor_index` is a *position in this list*, so the list has to
     /// be positions: zero-based, dense, no gaps. A settings dropdown binds
@@ -311,8 +405,7 @@ mod tests {
     #[test]
     fn published_sizes_match_what_the_engine_would_capture() {
         for info in monitors_true_pixels().expect("enumeration must succeed") {
-            let monitor = Monitor::from_index(info.index as usize + 1)
-                .expect("the engine resolves this same index");
+            let monitor = screen(info.index).expect("the engine resolves this same index");
             let (w, h) = (monitor.width().expect("width"), monitor.height().expect("height"));
             assert_eq!(
                 (info.width, info.height),
@@ -325,16 +418,12 @@ mod tests {
         }
     }
 
-    /// The index space `monitors()` publishes and the one the engine actually
-    /// captures from have to be the same one, or the settings dropdown silently
-    /// points at the wrong screen. `replay.rs`'s `start_session` derives the
-    /// engine's via `Monitor::from_index(config.monitor_index as usize + 1)` —
-    /// windows-capture counts from 1, `config.monitor_index` from 0 — and that
-    /// exact expression is what this reproduces. The two enumerations are
-    /// genuinely different walks: DXGI goes adapter by adapter and output by
-    /// output, while windows-capture's `Monitor::enumerate` is
-    /// `EnumDisplayMonitors` order. Nothing guarantees they agree; this is what
-    /// checks it.
+    /// The screen that `monitors()` lists and the one the engine captures have
+    /// to be the same one, or the settings dropdown silently points at the wrong
+    /// screen. The two come from genuinely different walks: DXGI goes adapter by
+    /// adapter and output by output, the main screen first, while
+    /// windows-capture's `Monitor::enumerate` is `EnumDisplayMonitors` order.
+    /// Nothing guarantees they agree, and [`screen`] does not count on it.
     ///
     /// **Identity is compared by device name, not by size, and that is not the
     /// obvious choice — it is the correct one.** The two APIs report a
@@ -348,42 +437,17 @@ mod tests {
     /// someone changes their scaling. The size relationship is still checked,
     /// as the uniform ratio it is.
     ///
-    /// Two claims live here and they need different amounts of hardware. The
-    /// **offset** (`config.monitor_index` 0 is windows-capture's 1) is
-    /// checkable with a single screen and is checked on every machine. The
-    /// **ordering** (which physical screen is number 2) is only falsifiable
-    /// with two or more attached — with one screen every enumeration order is
-    /// the same order — so on a single-monitor machine that half is reported as
-    /// unproven rather than silently passing. Run the suite with
-    /// `cargo test -- --nocapture` to see the note.
+    /// With a single screen every order is the same order. Then this says that
+    /// the screen is found, and nothing about which one; it takes two of them,
+    /// the second one being the main one, to see the difference.
     #[test]
-    fn dxgi_and_windows_capture_agree_on_the_monitor_index_space() {
+    fn the_engine_gets_the_screen_that_was_listed() {
         let monitors = monitors().expect("DXGI monitor enumeration must succeed");
-
-        if monitors.is_empty() {
-            eprintln!(
-                "SKIPPED dxgi_and_windows_capture_agree_on_the_monitor_index_space: \
-                 no desktop-attached monitor to compare"
-            );
-            return;
-        }
-        if monitors.len() < 2 {
-            eprintln!(
-                "PARTIAL dxgi_and_windows_capture_agree_on_the_monitor_index_space: \
-                 1 monitor attached — the +1 offset and the DXGI/windows-capture identity of \
-                 monitor 0 are checked below, but monitor *ordering* agreement needs two or more \
-                 screens and is left unproven on this machine"
-            );
-        }
+        assert!(screen(monitors.len() as u32).is_err(), "one past the end is not the last again");
 
         for info in &monitors {
-            let captured = Monitor::from_index(info.index as usize + 1).unwrap_or_else(|e| {
-                panic!(
-                    "config.monitor_index {} is windows-capture index {}, which it does not have: \
-                     {e}",
-                    info.index,
-                    info.index + 1
-                )
+            let captured = screen(info.index).unwrap_or_else(|e| {
+                panic!("config.monitor_index {} is not found: {e}", info.index)
             });
 
             let device_name = captured.device_name().expect("windows-capture device name");
@@ -411,6 +475,16 @@ mod tests {
                 info.width,
                 info.height,
             );
+        }
+    }
+
+    /// Each description is put down to the screen of its device name, so those
+    /// have to be DXGI's. Without a real display driver there are none.
+    #[test]
+    fn windows_describes_screens_of_the_list() {
+        let monitors = monitors().expect("DXGI monitor enumeration must succeed");
+        for known in described() {
+            assert!(monitors.iter().any(|info| info.name == known.device), "{}", known.device);
         }
     }
 
