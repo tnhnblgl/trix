@@ -1,4 +1,4 @@
-Trix 2.1.1
+Trix 2.2.0
 ==========
 
 A clip recorder for Windows, for people whose PC cannot spare the frames.
@@ -8,7 +8,7 @@ cost to your game is close to nothing, and the app itself stays out of the
 way while you play.
 
 
-NEW IN 2.1.1
+NEW IN 2.2.0
 ------------
 
   * Two screens of the same size can be told apart. Trix lists each one by
