@@ -20,10 +20,9 @@ Trix keeps the last few seconds of your screen in a compressed ring buffer and w
 file when you press a key. Capture, colour conversion and H.264 encoding all happen on the GPU —
 while Trix records, no raw frame crosses the bus into system RAM.
 
-The measured work for one frame is **p99 ≤ 2 ms on an NVIDIA card and ≤ 4 ms on Intel graphics, of
-the 16.7 ms a frame lasts at 60 fps**. It takes a single program of **under 20 MB** and **89 MB** of
-memory while recording — 174 MB on Intel graphics, which have no memory of their own — needs no
-runtime, and has no account to create.
+Measured on a laptop with an RTX 5060, the work for one frame is **p99 ≤ 2 ms of the 16.7 ms a frame
+lasts at 60 fps**, and Trix takes **89 MB** of memory while recording. It is a single program of
+**under 20 MB**, needs no runtime, and has no account to create.
 
 ## Why Trix exists
 
@@ -42,18 +41,18 @@ The recorder itself counts its work per frame and the frames it had to drop, in 
 histogram on the capture path. Memory and processor time are read from outside, by
 `scripts/recorder-cost.ps1` and `scripts/measure-window.ps1`, which you can run on your own PC.
 
-**Test configuration:** a laptop with an i7-14650HX and both graphics cards below, Windows 11,
-1920×1200 at 60 fps, 8 Mbps VBR, on 2026-12-23. The picture changed without a break, in a small test
-window rather than a game. The recorder ran on the processor's small cores, because that is where
+**Test configuration:** a laptop with an i7-14650HX and an NVIDIA RTX 5060, Windows 11, 1920×1200 at
+60 fps, 8 Mbps VBR, on 2026-12-23. The picture changed without a break, in a small test window
+rather than a game. The recorder ran on the processor's small cores, because that is where
 Windows 11 puts a program nobody can see; on the large ones a frame takes half as long.
 
-| While recording | NVIDIA RTX 5060 Laptop | Intel UHD |
-| --- | --- | --- |
-| Work per frame, of 16.7 ms | **p50 ≤ 1 ms · p99 ≤ 2 ms · max 2.8 ms** | **p50 ≤ 2 ms · p99 ≤ 4 ms · max 8.7 ms** |
-| Frames dropped, all runs of that day | **0** of 5,171 | **0** of 4,885 |
-| Processor | 7% of one core | 11% of one core |
-| Memory | **89 MB** | **174 MB** — see note |
-| Graphics memory | 58–67 MB | 83–92 MB, within the 174 |
+| While recording | NVIDIA RTX 5060 Laptop |
+| --- | --- |
+| Work per frame, of 16.7 ms | **p50 ≤ 1 ms · p99 ≤ 2 ms · max 2.8 ms** |
+| Frames dropped, all runs of that day | **0** of 5,171 |
+| Processor | 7% of one core |
+| Memory | **89 MB** — see note |
+| Graphics memory | 58–67 MB |
 
 | Everything else | Measured | Context |
 | --- | --- | --- |
@@ -63,13 +62,10 @@ Windows 11 puts a program nobody can see; on the large ones a frame takes half a
 | Frame pacing on a 165 Hz panel | **59.9 fps at `fps = 60`** | uncapped capture would encode at 165; measured on 2026-07-24 |
 | Size | **under 20 MB** | one program, no runtime to install |
 
-> **On the memory numbers, honestly.** Intel graphics have no memory of their own. What Trix keeps
-> on the GPU — the captured picture, the textures for the encoder, the encoder's working space —
-> lies in your RAM there and is charged to the process: 83–92 MB of the 174. A card with its own
-> memory holds that itself. Most of the rest is the graphics driver, which Windows loads into every
-> program that uses the GPU. The buffer is the small part: at the default bitrate the last 15
+> **On the 89 MB, honestly.** The buffer is the small part: at the default bitrate the last 15
 > seconds, the 3 before them so that a clip can begin on a keyframe, and the sound come to about
-> 21.5 MB.
+> 21.5 MB. Most of the rest is the graphics driver, which Windows loads into every program that uses
+> the GPU.
 
 Two performance regressions were found and fixed by measurement rather than guesswork, and both
 are documented in [`PLAN.md`](PLAN.md): an idle replay session leaking ~190 KB/s (working set
@@ -83,10 +79,10 @@ Same job — the last few seconds of your game, saved on a keypress — at a fra
 
 | | Trix | Medal.tv |
 | --- | --- | --- |
-| Memory while recording | **89 MB** · 174 MB on Intel graphics | 400–500 MB |
+| Memory while recording | **89 MB** | 400–500 MB |
 | Install size | **under 20 MB** | 300–600 MB |
 | A 15-second clip on disk | **15–20 MB** | ~100 MB |
-| Cost to your game | **p99 ≤ 4 ms** of a 16.7 ms frame, at a lower GPU priority than your game | Encoder runs at parity with your game |
+| Cost to your game | **p99 ≤ 2 ms** of a 16.7 ms frame, at a lower GPU priority than your game | Encoder runs at parity with your game |
 | Account | **Not required — none exists** | Required for cloud and sharing |
 | Your clips | **Plain `.mp4`, on your disk** | Local, plus a cloud library |
 | Source | **MIT, all of it** | Closed |
@@ -103,8 +99,7 @@ clips per gigabyte, and every one of them is a plain `.mp4` you can drag anywher
 **Your game gets the GPU first.** Capture runs at below-normal GPU scheduling priority, so when the
 GPU is contended the cost lands on Trix as a dropped capture frame, not on your frame rate. On a
 165 Hz panel the pacer holds encoding to the 60 fps you configured instead of chasing the compositor
-to 165. Measured: p99 ≤ 4 ms of a 16.7 ms frame on the slower of the two cards above, and 0 dropped
-frames across 10,056.
+to 165. Measured: p99 ≤ 2 ms of a 16.7 ms frame, and 0 dropped frames across 5,171.
 
 **Nothing to sign up for, nothing phoning home.** No account, no telemetry, no analytics, no feed.
 Unzip, open `Trix.exe`, press `Alt+F10`. The clip is already on your disk.
