@@ -14,11 +14,12 @@ use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use crate::address::Address;
 use crate::discord::{Discord, Message, Trouble};
 use crate::sealed;
+use crate::steam::Steam;
 
 /// The whole program: does what the line on the input says, tells how it goes on
 /// the output, and ends. It also ends as soon as the input does, because then
 /// whoever wanted something is gone.
-pub fn run(discord: &Discord) -> ! {
+pub fn run(discord: &Discord, steam: &Steam) -> ! {
     let mut first = String::new();
     let read = std::io::stdin().lock().read_line(&mut first);
     let Some(order) = read.ok().and_then(|_| serde_json::from_str(&first).ok()) else { end(2) };
@@ -32,7 +33,7 @@ pub fn run(discord: &Discord) -> ! {
     }
 
     let mut words = Words { out: std::io::stdout().lock(), last: None };
-    let last = work(discord, order, &mut |word| words.say(&word));
+    let last = work(discord, steam, order, &mut |word| words.say(&word));
     words.say(&last);
     end(0)
 }
@@ -95,7 +96,7 @@ impl From<Trouble> for Failure {
     }
 }
 
-fn work(discord: &Discord, order: Order, say: &mut dyn FnMut(Word)) -> Word {
+fn work(discord: &Discord, steam: &Steam, order: Order, say: &mut dyn FnMut(Word)) -> Word {
     let done = match order {
         Order::Check { address } => check(discord, &address),
         Order::Send(sending) => send(discord, &sending, say),
@@ -107,6 +108,11 @@ fn work(discord: &Discord, order: Order, say: &mut dyn FnMut(Word)) -> Word {
             discord.delete(&address, &post)?;
             Ok(Word::Deleted)
         }),
+        Order::AskSteam { number } => match steam.ask(number) {
+            Ok(app) => Ok(Word::OnSteam { app }),
+            // Nobody reads this but the log. The user did not ask for anything.
+            Err(error) => Err(Failure::new("Steam did not answer.", error)),
+        },
     };
     done.unwrap_or_else(|Failure { why, detail, gone }| Word::Failed { why, detail, gone })
 }

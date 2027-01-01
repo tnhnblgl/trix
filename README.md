@@ -6,10 +6,10 @@
 
 **A GPU-resident modern game clip recorder for Windows, for people whose PC cannot spare the frames.**
 
-[![Version](https://img.shields.io/badge/version-2.1.1-2b7fff)](https://github.com/tnhnblgl/trix/releases)
+[![Version](https://img.shields.io/github/v/release/tnhnblgl/trix?label=version&color=2b7fff)](https://github.com/tnhnblgl/trix/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)](#requirements)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-CE422B)](https://www.rust-lang.org/)
-[![Tests](https://img.shields.io/badge/tests-1142%20passing-3fb950)](#verification)
+[![Tests](https://img.shields.io/badge/tests-1100%2B%20passing-3fb950)](#verification)
 [![License](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
 
 </div>
@@ -21,9 +21,9 @@ file when you press a key. Capture, colour conversion and H.264 encoding all hap
 while Trix records, no raw frame crosses the bus into system RAM.
 
 The measured work for one frame is **p99 ≤ 2 ms on an NVIDIA card and ≤ 4 ms on Intel graphics, of
-the 16.7 ms a frame lasts at 60 fps**. It takes a single **15.4 MB** program and **89 MB** of memory
-while recording — 174 MB on Intel graphics, which have no memory of their own — needs no runtime,
-and has no account to create.
+the 16.7 ms a frame lasts at 60 fps**. It takes a single program of **under 20 MB** and **89 MB** of
+memory while recording — 174 MB on Intel graphics, which have no memory of their own — needs no
+runtime, and has no account to create.
 
 ## Why Trix exists
 
@@ -61,7 +61,7 @@ Windows 11 puts a program nobody can see; on the large ones a frame takes half a
 | The window, while it is open | **68 MB** · 0.1% of one core | while nothing moves; 142 MB with a clip playing. The window of 1.6.1 took 372–388 MB |
 | From opening Trix to its content | **0.22 s** | warm start, 200 clips in the library |
 | Frame pacing on a 165 Hz panel | **59.9 fps at `fps = 60`** | uncapped capture would encode at 165; measured on 2026-07-24 |
-| Size | **15.4 MB** | one program, no runtime to install; this is 2.1.1 |
+| Size | **under 20 MB** | one program, no runtime to install |
 
 > **On the memory numbers, honestly.** Intel graphics have no memory of their own. What Trix keeps
 > on the GPU — the captured picture, the textures for the encoder, the encoder's working space —
@@ -84,16 +84,16 @@ Same job — the last few seconds of your game, saved on a keypress — at a fra
 | | Trix | Medal.tv |
 | --- | --- | --- |
 | Memory while recording | **89 MB** · 174 MB on Intel graphics | 400–500 MB |
-| Install size | **15.4 MB** | 300–600 MB |
+| Install size | **under 20 MB** | 300–600 MB |
 | A 15-second clip on disk | **15–20 MB** | ~100 MB |
 | Cost to your game | **p99 ≤ 4 ms** of a 16.7 ms frame, at a lower GPU priority than your game | Encoder runs at parity with your game |
 | Account | **Not required — none exists** | Required for cloud and sharing |
 | Your clips | **Plain `.mp4`, on your disk** | Local, plus a cloud library |
 | Source | **MIT, all of it** | Closed |
 
-That 15.4 MB does the same hardware-accelerated H.264 encode a 300 MB install does. The difference
-is that Trix refuses to copy a frame into system RAM to get there — capture, colour conversion and
-encode all stay on the GPU, and only compressed packets ever reach memory.
+Those few megabytes do the same hardware-accelerated H.264 encode a 300 MB install does. The
+difference is that Trix refuses to copy a frame into system RAM to get there — capture, colour
+conversion and encode all stay on the GPU, and only compressed packets ever reach memory.
 
 **Five times smaller clips at the same 60 fps.** Trix ships at 8 Mbps VBR with rate control forced
 through `ICodecAPI` rather than requested politely, so a 15-second clip lands between 15 and 20 MB
@@ -107,7 +107,7 @@ to 165. Measured: p99 ≤ 4 ms of a 16.7 ms frame on the slower of the two cards
 frames across 10,056.
 
 **Nothing to sign up for, nothing phoning home.** No account, no telemetry, no analytics, no feed.
-Unzip 7.0 MB, open `Trix.exe`, press `Alt+F10`. The clip is already on your disk.
+Unzip, open `Trix.exe`, press `Alt+F10`. The clip is already on your disk.
 
 > *Medal figures are typical values for a current Windows desktop install; Trix figures are measured
 > by the methodology above.*
@@ -146,7 +146,7 @@ frames across ten back-to-back clips.
 **2 — Media Foundation, never FFmpeg.** MF's hardware MFTs are thin OS wrappers around the same
 NVENC / AMF / QuickSync silicon FFmpeg would drive, and its SinkWriter writes the MP4 and turns the
 sound into AAC. Zero external DLLs, and vendor fallback is automatic. An FFmpeg build would have
-added 15–70 MB of DLLs to a 15 MB product.
+added 15–70 MB of DLLs to a program of under 20 MB.
 
 **3 — Native threads, no async runtime.** The engine is a handful of long-lived threads that block
 on OS events. Tokio would have bought nothing and added scheduler jitter, binary size and RAM.
@@ -195,7 +195,8 @@ back-pressures the compositor and stutters the game.
   keys a game or an overlay takes first. Trix says which combinations actually bound.
 - **One program**: `Trix.exe` is the window, and in the background the recorder with its tray
   icon. The two talk over a documented control socket.
-- **Discord presence**, over Discord's local named pipe — no network, no clip data.
+- **Discord presence** — a card on your profile names the game you play and shows its logo. Trix
+  knows more than 20,000 games by itself, and one that is new on Steam from the day it comes out.
 - **In-app updates**, verified against a published `SHA256SUMS.txt`. Nothing is downloaded until you
   press Update.
 
@@ -253,7 +254,7 @@ The release profile is hardened: `lto = "fat"`, `codegen-units = 1`, `panic = "a
 | [`trix-proto`](crates/trix-proto) | — | Wire types only — `Request`/`Response`/`Event`, `ClipMeta`. serde only, no `windows-rs`, no `unsafe`. |
 | [`trix-pipe`](crates/trix-pipe) | — | The named pipe under the protocol, for both ends: waiting for one side never holds up the other, and costs nothing. |
 | [`trix-daemon`](crates/trix-daemon) | — | The recorder: control socket, arm/disarm/clip, clip library, config, hotkeys, tray. |
-| [`trix-share`](crates/trix-share) | — | Sends one clip to Discord and ends: makes it fit, uploads it. A process of its own, so that neither the internet nor a graphics driver can ever hold up a recording. |
+| [`trix-share`](crates/trix-share) | — | Sends one clip to Discord and ends: makes it fit, uploads it. Or asks Steam what a new game is. A process of its own, so that neither the internet nor a graphics driver can ever hold up a recording. |
 | [`trix-client`](crates/trix-client) | — | Everything a window needs besides being one: finding, starting and talking to the recorder, and updating Trix. |
 | [`trix-window`](crates/trix-window) | — | The window, drawn with [gpui](https://crates.io/crates/gpui), on top of `trix-client`. |
 | [`trix-app`](crates/trix-app) | `Trix.exe` | All of it as one program: `trix-window`, behind `--background` the recorder of `trix-daemon`, and behind `--share` what sends a clip. |
@@ -266,7 +267,7 @@ Roughly 73,000 lines of Rust, tests included, against 256 crates from crates.io 
 
 ## Verification
 
-**1142 tests pass, none fail.**
+**More than 1,100 tests pass, none fail.**
 
 ```bash
 cargo test --workspace
@@ -300,7 +301,7 @@ smuggling — each with a test that asserts the malicious URL is refused.
 
 ## Privacy
 
-Trix has no account, no telemetry and no analytics. It speaks to the internet for two things only:
+Trix has no account, no telemetry and no analytics. It speaks to the internet for three things only:
 
 - **Updates**, with GitHub (`api.github.com`, `github.com` and, for the file itself,
   `githubusercontent.com`): to ask once per start whether a newer version exists, and to fetch it
@@ -309,13 +310,19 @@ Trix has no account, no telemetry and no analytics. It speaks to the internet fo
   clip, copy the link of one or delete its post. What goes out is the clip, its name if you gave it
   one, and the name of the game. The address of your channel is encrypted by Windows for your
   account, and Trix never shows it again and never logs it.
+- **New games**, with `api.steampowered.com`: when you play a game from Steam that is not on Trix's
+  own lists yet, it asks Steam's public store what that is, so that the card on your Discord profile
+  can name it. What goes out is the number the game has in the store, and nothing about you or your
+  Steam account. Trix keeps the answer. With the card turned off it never asks.
 
 Discord presence talks to a named pipe owned by the Discord client on the same PC. The card says that
 Trix is running, which game you are playing and since when, and nothing else about you or your clips.
-Discord loads the logo of the game itself. The card can be turned off in Settings.
+Discord loads the logo of the game itself. To tell a game from Steam, Trix reads the file in which
+Steam has written down its name and number, and nothing of the game. The card can be turned off in
+Settings.
 
-Two crates in the workspace have an HTTP client, one for each of these: `trix-client` and
-`trix-share`. The recorder has none, and `scripts/ui-isolation.ps1` keeps it that way. Everything
+Two crates in the workspace have an HTTP client: `trix-client` for the updates, and `trix-share` for
+the other two. The recorder has none, and `scripts/ui-isolation.ps1` keeps it that way. Everything
 else Trix does happens on your machine.
 
 ## Troubleshooting

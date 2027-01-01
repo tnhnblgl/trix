@@ -321,7 +321,7 @@ pub const ROWS: [Row; 23] = [
         Control::Switch,
         "Shows on your Discord profile which game you clip with Trix, with the game’s logo and a \
          button your friends can use to get Trix. Between games it only says “Clipping with \
-         Trix”. Talks only to the Discord app on this PC.",
+         Trix”. Talks to the Discord app on this PC, and asks Steam what a new game is.",
     ),
     row(
         Section::Updates,

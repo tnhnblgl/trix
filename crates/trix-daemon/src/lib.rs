@@ -23,6 +23,7 @@ pub mod sound;
 pub mod speed;
 pub mod state;
 pub mod stats;
+mod steam;
 pub mod tray;
 mod tray_icon;
 pub mod watch;

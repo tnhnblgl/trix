@@ -3,8 +3,8 @@
 //! it.
 //!
 //! Local IPC, not a network API. Everything here talks to a named pipe that
-//! Discord's own desktop client owns (`\\.\pipe\discord-ipc-0` through `-9`);
-//! Trix opens no outbound connection for it. What the card says about the user is
+//! Discord's own desktop client owns (`\\.\pipe\discord-ipc-0` through `-9`), and
+//! no outbound connection is opened here. What the card says about the user is
 //! the game they play, to the people who see their profile, and nothing else.
 //!
 //! **Hand-rolled rather than `discord-rich-presence`.** The framing is eight
@@ -24,14 +24,16 @@
 //! ```
 //!
 //! The logo is the game's, with Trix's own small in its corner. It is an address
-//! on Discord's picture server, and Discord goes there, not Trix.
+//! on a picture server of Discord or Steam, and Discord goes there, not Trix.
 //!
 //! Without a game no `name` is sent. Discord then puts the name of the registered
 //! application there, which is "Clipping with Trix", and the logo is Trix's. Until
 //! 2025 Discord ignored a `name` altogether; that it takes one from the pipe was
 //! tried out on 2026-12-25, see `docs/notes/2026-08-22-discord-rich-presence.md`.
 //!
-//! Which game it is comes from [`crate::known`] and from the user's own list.
+//! Which game it is comes from the lists in [`crate::known`], from the user's own,
+//! and for a game on Steam that is on none of them from [`crate::steam`], the only
+//! one of the three that has somebody asked on the internet.
 //!
 //! ## Why this is a poll and not an event hook
 //!

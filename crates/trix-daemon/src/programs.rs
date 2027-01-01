@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 /// Starts `Trix.exe` as the recorder instead of as the window.
 pub const RECORDER_ARG: &str = "--background";
 
-/// Starts it as what sends a clip to Discord, for the recorder.
+/// Starts it as what speaks to the internet for the recorder: it sends a clip to Discord, or
+/// asks Steam about a game.
 pub const SHARE_ARG: &str = "--share";
 
 /// Nothing is there only if Windows does not say where this program is.

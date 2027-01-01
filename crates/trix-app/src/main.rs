@@ -1,5 +1,5 @@
 //! `Trix.exe`: the window, behind `--background` the recorder, and behind `--share` what
-//! sends a clip to Discord.
+//! sends a clip to Discord or asks Steam about a game.
 //!
 //! The only program that links all of them, and all it does is choose one. They run as
 //! processes of their own, so that a window that crashes takes no recording with it, and one

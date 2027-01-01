@@ -6,6 +6,9 @@
 //! gets one [`Order`] as a line on its input, says how far it is with a [`Word`]
 //! a line on its output, and is gone once it is done.
 //!
+//! Because it is the one that speaks to the internet, it also asks Steam what a
+//! game is that Trix does not know.
+//!
 //! The order comes that way because a command line can be read by every other
 //! program of this computer.
 
@@ -16,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use trix_proto::share::{Part, Secret};
 
 use crate::beside;
+use crate::steam::App;
 
 /// Where it is, given where the settings are.
 pub fn path(config_path: &Path) -> PathBuf {
@@ -86,6 +90,10 @@ pub enum Order {
         sealed: Secret,
         post: Post,
     },
+    /// What has this number on Steam?
+    AskSteam {
+        number: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -136,6 +144,10 @@ pub enum Word {
         until: Option<u64>,
     },
     Deleted,
+    /// What Steam says. `None` if its store does not have it.
+    OnSteam {
+        app: Option<App>,
+    },
     Failed {
         /// For the user to read.
         why: String,
@@ -175,6 +187,7 @@ pub fn line<T: Serialize>(of: &T) -> Result<String> {
 mod tests {
     use super::*;
     use crate::beside::tests::Scratch;
+    use crate::steam::Kind;
 
     fn webhook() -> Webhook {
         Webhook {
@@ -246,6 +259,7 @@ mod tests {
             send,
             Order::Link { sealed: sealed.clone(), post: post.clone() },
             Order::Delete { sealed, post },
+            Order::AskSteam { number: 4_262_460 },
         ] {
             let text = line(&order).unwrap();
             assert_eq!(text.find('\n'), Some(text.len() - 1), "{text}");
@@ -268,6 +282,8 @@ mod tests {
             (Word::Sent(sent), true),
             (Word::Link { url: "https://…".to_string(), until: Some(1_798_000_000) }, true),
             (Word::Deleted, true),
+            (Word::OnSteam { app: Some(App { number: 1, kind: Kind::Game, picture: None }) }, true),
+            (Word::OnSteam { app: None }, true),
             (Word::Failed { why: "No.".to_string(), detail: String::new(), gone: true }, true),
         ] {
             assert_eq!(serde_json::from_str::<Word>(&line(&word).unwrap()).unwrap(), word);

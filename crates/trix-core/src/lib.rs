@@ -21,4 +21,5 @@ pub mod shot;
 pub mod shrink;
 pub mod sound;
 pub mod stats;
+pub mod steam;
 pub mod thumb;

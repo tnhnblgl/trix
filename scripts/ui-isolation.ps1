@@ -11,9 +11,9 @@
 # second-class client. The rule is cheap to keep and impossible to restore
 # after it has been broken for a release.
 #
-# And the recorder may not speak to the internet. What sends a clip to Discord is a
-# program of its own, which it starts: trix-share. The same Trix.exe holds all of
-# them, so here, too, nothing but this keeps them apart.
+# And the recorder may not speak to the internet. What sends a clip to Discord, or
+# asks Steam about a game, is a program of its own, which it starts: trix-share. The
+# same Trix.exe holds all of them, so here, too, nothing but this keeps them apart.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 

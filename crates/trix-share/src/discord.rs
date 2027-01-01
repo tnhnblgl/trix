@@ -8,13 +8,13 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use trix_core::share::{Post, Sent};
 use ureq::http::Response;
-use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, Body as Answer, SendBody};
 
 use crate::address::{Address, is_number};
 use crate::body::Body;
+use crate::web::{self, ANSWER, LONGEST_ANSWER};
 
-/// The only place Trix sends anything to.
+/// The only place a clip goes to.
 const DISCORD: &str = "https://discord.com/api/v10";
 
 /// Discord wants every program to name itself, and where it comes from. This is
@@ -103,14 +103,8 @@ struct Pace {
     longest_pause: Duration,
 }
 
-/// Small questions get an answer within this, or none.
-const ANSWER: Duration = Duration::from_secs(20);
-
 /// Discord works on a large file before it answers.
 const ANSWER_TO_A_CLIP: Duration = Duration::from_secs(90);
-
-/// The largest answer that is read. Real ones have a few kilobytes.
-const LONGEST_ANSWER: u64 = 1024 * 1024;
 
 /// More pauses in a row than this are no accident.
 const PAUSES: u32 = 5;
@@ -129,25 +123,7 @@ impl Discord {
     /// For the tests, whose Discord is on this computer. What ships has no way
     /// to get here.
     pub fn at(base: &str) -> Self {
-        let agent = Agent::config_builder()
-            // ureq asks for `Rustls` unless told otherwise, and for a list of
-            // certificates of its own. Neither is built in, and asking for them
-            // ends the program.
-            .tls_config(
-                TlsConfig::builder()
-                    .provider(TlsProvider::NativeTls)
-                    .root_certs(RootCerts::PlatformVerifier)
-                    .build(),
-            )
-            .https_only(base.starts_with("https:"))
-            // The address is in every request. It goes where it was sent to.
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .user_agent(WHO)
-            .timeout_resolve(Some(ANSWER))
-            .timeout_connect(Some(ANSWER))
-            .build()
-            .into();
+        let agent = web::agent(base, WHO);
         let pace = Pace {
             after_trouble: [Duration::from_secs(1), Duration::from_secs(4)],
             longest_pause: Duration::from_secs(120),

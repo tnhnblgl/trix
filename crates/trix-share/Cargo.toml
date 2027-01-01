@@ -2,7 +2,7 @@
 name = "trix-share"
 version.workspace = true
 edition.workspace = true
-description = "Makes a clip fit and posts it to Discord. Trix.exe is this with --share"
+description = "Makes a clip fit and posts it to Discord, and asks Steam about a game. Trix.exe is this with --share"
 
 [dependencies]
 anyhow = { workspace = true }

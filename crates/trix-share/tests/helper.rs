@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use our_discord::{Answer, LINK, OurDiscord, TOKEN, address, error, posted};
 use trix_core::share::{Order, Post, Sending, Sent, Word, line};
+use trix_core::steam::{App, Kind};
 use trix_proto::share::{Part, Secret};
 use windows::Wdk::Graphics::Direct3D::{
     D3DKMT_SCHEDULINGPRIORITYCLASS, D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL,
@@ -225,6 +226,21 @@ fn what_cannot_be_sent_does_not_get_as_far_as_discord() {
 }
 
 /// Whoever wanted it is gone, by whatever way.
+#[test]
+fn steam_is_asked_what_a_game_is() {
+    let order = Order::AskSteam { number: 7 };
+    let steam = |item: &str| {
+        OurDiscord::always(200, &format!(r#"{{"response":{{"store_items":[{item}]}}}}"#))
+    };
+    let app = App { number: 7, kind: Kind::Game, picture: None };
+    let known = steam(r#"{"success":1,"appid":7,"type":0}"#);
+    assert_eq!(asked(&known, &order), Word::OnSteam { app: Some(app) });
+    let secret = steam(r#"{"success":15,"id":7}"#);
+    assert_eq!(asked(&secret, &order), Word::OnSteam { app: None });
+    let broken = asked(&OurDiscord::always(500, ""), &order);
+    assert!(matches!(&broken, Word::Failed { detail, .. } if detail.contains("500")), "{broken:?}");
+}
+
 #[test]
 fn it_ends_with_its_input() {
     let folder = Folder::new("input");

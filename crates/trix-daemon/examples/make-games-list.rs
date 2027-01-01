@@ -1,102 +1,48 @@
-//! Makes `assets/games.txt`, the games that the card on Discord can name, out of the list
-//! Discord has for everybody.
+//! Makes `assets/games.txt` and `assets/steam.txt`, the games that the card on Discord can
+//! name, out of the list Discord has for everybody and what Steam says about it.
 //!
-//! Its output is committed, so building Trix asks nobody for anything. Run it before a
-//! release: a game that has come out since the last time is unknown until then.
+//! Both are committed, so building Trix asks nobody for anything. They are made before a
+//! release, by `scripts\games-list.ps1`, which gets what this needs:
 //!
 //! ```text
-//! Invoke-WebRequest https://discord.com/api/v9/applications/detectable -OutFile target\discord.json
-//! cargo run -p trix-daemon --example make-games-list -- target\discord.json crates\trix-daemon\assets\games.txt
+//! make-games-list <what Discord answered>
+//! make-games-list <what Discord answered> <what Steam answered> <the folder for both>
 //! ```
 //!
-//! What a line of it says stands in `src/known.rs`, which reads it.
+//! The first says which numbers on Steam there are on Discord's list, for the script to ask
+//! about. Steam's answers are one line for each that it has: the number and its type. What the
+//! lines made of it say stands in `src/known.rs`, which reads them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::Value;
+use trix_core::steam::{Kind, kind, tidy};
 
-/// They are on the list and are no games. Nobody plays them, and nobody clips them.
-const TOOLS: [&str; 47] = [
-    "3DMark",
+/// They are on the list and are no games, and Steam does not say so. Nobody plays them, and
+/// nobody clips them.
+const TOOLS: [&str; 9] = [
     "AI Image Generator",
-    "AppGameKit Classic",
-    "Aseprite",
-    "CPUCores :: Maximize Your FPS",
     "Construct 2 Free",
     "DPET : Desktop Pet Engine",
-    "DSX",
     "DayZ Server",
-    "Discord Bot Maker",
     "Disney Dreamlight Valley - Avatar Designer Tool",
-    "Driver Booster 5 for Steam",
-    "Ezbench",
-    "FireAlpaca SE",
     "Game Master Engine",
-    "GameMaker",
-    "Gravity Sketch VR",
     "How 2 Escape - Companion App",
-    "HudSight - custom crosshair overlay",
-    "IRFaceRig",
-    "Illwinter's Floorplan Generator",
-    "Krita",
-    "Live2DViewerEX",
-    "Lossless Scaling",
     "Monster Hunter Wilds Benchmark",
-    "Movavi Video Suite",
-    "MyDockFinder",
-    "OCCT",
-    "OVRdrop",
-    "PlayClaw 7",
-    "RPG Maker 2003",
-    "RPG Maker MV",
-    "RPG Maker MZ",
-    "RPG Maker VX Ace",
-    "RPG Maker VX Ace Lite",
-    "RPG Maker XP",
-    "SRPG Studio",
-    "Satisfactory Modeler",
-    "Skyrim Special Edition: Creation Kit",
-    "Smart Game Booster",
-    "Source Filmmaker",
     "The RPG Engine",
-    "The Witcher 3 REDkit",
-    "VBridger",
-    "VRMark",
-    "Visual Novel Maker",
-    "VoiceAttack",
 ];
 
-/// Names that begin a word of a game for adults. Discord marks most of these games, but
-/// not all. One too many does no harm: for these the card says what it says without a game.
-const ADULT: [&str; 26] = [
-    "anime girls",
-    "bondage",
-    "boob",
-    "breeding",
-    "femboy",
-    "fetish",
-    "futa",
-    "harem",
-    "hentai",
-    "hotties",
-    "kinki",
-    "lewd",
-    "lust",
-    "massage",
-    "milf",
-    "monster girl",
-    "nsfw",
-    "pussy",
-    "seduce",
-    "sex",
-    "stepbro",
-    "stepmom",
-    "succubus",
-    "waifu",
-    "washing machine",
-    "wife next door",
-];
+/// Programs that come with many games and are none. On the list each of them is one.
+const HELPERS: [&str; 1] = ["easyanticheat_eos_setup.exe"];
+
+/// What stands in `steam.txt` in place of a logo.
+const IS_NO_GAME: &str = "no game";
+
+/// One number on Steam and several games in one folder, each with a program of its own. For
+/// these the program says more: this one is all of Call of Duty since Modern Warfare II.
+const SEVERAL: [u32; 1] = [1_938_090];
 
 /// Much played, and Discord's list has their program wrong or not at all. The program, what
 /// the card calls the game, and the game on the list whose logo it gets.
@@ -118,7 +64,7 @@ const BY_HAND: [(&str, &str, &str); 13] = [
     ("tmforever.exe", "TrackMania Nations Forever", "TrackMania Nations Forever"),
 ];
 
-/// A game as its lines have it. Both are empty for one that the card keeps to itself.
+/// A game as its lines have it.
 #[derive(Clone, PartialEq)]
 struct Game {
     name: String,
@@ -129,12 +75,6 @@ struct Game {
 fn apart(program: &str) -> (String, String) {
     let (folders, file) = program.rsplit_once('/').unwrap_or(("", program));
     (file.to_string(), folders.to_string())
-}
-
-/// Without the signs that stand for who owns it.
-fn tidy(name: &str) -> String {
-    let name: String = name.chars().filter(|letter| !"™®©\u{200b}".contains(*letter)).collect();
-    name.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn text<'a>(entry: &'a Value, key: &str) -> &'a str {
@@ -148,41 +88,70 @@ fn logo(entry: &Value) -> String {
     picture.map(|hash| format!("{}/{hash}", text(entry, "id"))).unwrap_or_default()
 }
 
-fn is_for_adults(entry: &Value) -> bool {
-    let marked = entry["themes"].as_array().into_iter().flatten().any(|theme| theme == "Erotic");
-    let name = text(entry, "name").to_lowercase();
-    marked
-        || ADULT.iter().any(|word| {
-            name.match_indices(word).any(|(at, _)| !name[..at].ends_with(char::is_alphanumeric))
-        })
+/// The numbers it has on Steam. A game can have several, and one that is not there has none.
+fn numbers(entry: &Value) -> Vec<u32> {
+    let shops = entry["third_party_skus"].as_array().into_iter().flatten();
+    let on_steam = shops.filter(|shop| shop["distributor"] == "steam");
+    on_steam.filter_map(|shop| text(shop, "id").parse().ok()).collect()
+}
+
+/// What Steam says about the numbers that it has in its store.
+fn what_steam_said(from: &str) -> Result<BTreeMap<u32, Kind>> {
+    let read = std::fs::read_to_string(from).with_context(|| format!("reading {from}"))?;
+    let said = read.lines().map(|line| {
+        let parts = line.split_once(' ');
+        let (number, of) = parts.with_context(|| format!("{line:?} says too little"))?;
+        Ok((number.parse()?, kind(of.parse()?)))
+    });
+    said.collect()
 }
 
 fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1);
-    let (Some(from), Some(to)) = (args.next(), args.next()) else {
-        bail!("usage: make-games-list <what Discord answered> <games.txt>");
-    };
-    let read = std::fs::read_to_string(&from).with_context(|| format!("reading {from}"))?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(from) = args.first() else { bail!("the top of this file says what it takes") };
+    let read = std::fs::read_to_string(from).with_context(|| format!("reading {from}"))?;
     let entries: Vec<Value> = serde_json::from_str(&read).context("this is no list of games")?;
+    match &args[1..] {
+        [] => {
+            for number in entries.iter().flat_map(numbers).collect::<BTreeSet<_>>() {
+                println!("{number}");
+            }
+            Ok(())
+        }
+        [steam, assets] => make(&entries, &what_steam_said(steam)?, Path::new(assets)),
+        _ => bail!("the top of this file says what it takes"),
+    }
+}
 
+fn make(entries: &[Value], steam: &BTreeMap<u32, Kind>, assets: &Path) -> Result<()> {
     // Sorted by the file, letter by letter as Rust compares them: `known.rs` relies on it.
     let mut lines: BTreeMap<(String, String), Game> = BTreeMap::new();
-    let mut hidden = 0;
+    // By the number, for the same reason.
+    let mut by_number: BTreeMap<u32, String> = BTreeMap::new();
     // Of several games with the same program the one with the shortest name counts, which is
     // the one that is no trial, no beta and no special edition.
     let mut sorted: Vec<&Value> = entries.iter().collect();
     sorted.sort_by_key(|entry| (logo(entry).is_empty(), text(entry, "name").len()));
     for entry in sorted {
         let name = tidy(text(entry, "name"));
-        if name.is_empty() || TOOLS.contains(&name.as_str()) {
+        if name.is_empty() {
             continue;
         }
-        let game = if is_for_adults(entry) {
-            hidden += 1;
-            Game { name: String::new(), logo: String::new() }
-        } else {
-            Game { name, logo: logo(entry) }
-        };
+        // Steam does not have all of them any more, or not yet. Discord's word has to do then.
+        let said: Vec<Kind> =
+            numbers(entry).iter().filter_map(|it| steam.get(it)).copied().collect();
+        // Of a game with several numbers one can be its music.
+        let no_game =
+            TOOLS.contains(&name.as_str()) || !(said.is_empty() || said.contains(&Kind::Game));
+        for number in numbers(entry) {
+            let is_none = no_game || steam.get(&number) == Some(&Kind::NoGame);
+            let line = if is_none { IS_NO_GAME.to_string() } else { logo(entry) };
+            by_number.entry(number).or_insert(line);
+        }
+        if no_game {
+            continue;
+        }
+        let game = Game { name, logo: logo(entry) };
         for program in entry["executables"].as_array().into_iter().flatten() {
             let path = text(program, "name").to_lowercase();
             let launcher = program["is_launcher"] == true;
@@ -192,7 +161,10 @@ fn main() -> Result<()> {
             if text(program, "os") != "win32" || launcher || several || path.contains('\t') {
                 continue;
             }
-            lines.entry(apart(&path)).or_insert_with(|| game.clone());
+            let (file, folders) = apart(&path);
+            if !HELPERS.contains(&file.as_str()) {
+                lines.entry((file, folders)).or_insert_with(|| game.clone());
+            }
         }
     }
     for (program, name, of) in BY_HAND {
@@ -220,12 +192,22 @@ fn main() -> Result<()> {
         ensure!(!format!("{file}{folders}{name}{logo}").contains(['\t', '\n', '\r']), "{name:?}");
         list += &format!("{file}\t{folders}\t{name}\t{logo}\n");
     }
-    std::fs::write(&to, &list).with_context(|| format!("writing {to}"))?;
-    let named: std::collections::BTreeSet<_> = lines.values().map(|game| &game.name).collect();
+    std::fs::write(assets.join("games.txt"), &list).context("writing games.txt")?;
+    let named: BTreeSet<_> = lines.values().map(|game| &game.name).collect();
+    println!("{} programs of {} games, {} bytes", lines.len(), named.len(), list.len());
+
+    by_number.retain(|number, _| !SEVERAL.contains(number));
+    let mut list = String::new();
+    for (number, logo) in &by_number {
+        list += &format!("{number}\t{logo}\n");
+    }
+    std::fs::write(assets.join("steam.txt"), &list).context("writing steam.txt")?;
+    let with = |what: &str| by_number.values().filter(|line| *line == what).count();
     println!(
-        "{} programs of {} games, {hidden} on Discord's list kept silent, {} bytes",
-        lines.len(),
-        named.len(),
+        "{} numbers on Steam: {} no games, {} without a logo, {} bytes",
+        by_number.len(),
+        with(IS_NO_GAME),
+        with(""),
         list.len()
     );
     Ok(())

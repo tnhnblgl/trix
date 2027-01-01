@@ -22,7 +22,7 @@ pub enum Role {
     /// Says which version this is.
     Version,
     Recorder,
-    /// Sends one clip to Discord, for the recorder.
+    /// Sends one clip to Discord or asks Steam about a game, for the recorder.
     Share,
     /// The window, once the process with this number has ended.
     Window {

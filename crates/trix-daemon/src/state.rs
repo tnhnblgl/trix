@@ -37,11 +37,12 @@ use trix_proto::{ClipMeta, Event, Game, Problem, Reason, RecorderState, ShotMeta
 use crate::clients::Clients;
 use crate::games::{Front, Games};
 use crate::helper::Sender;
-use crate::known;
+use crate::known::{self, Known};
 use crate::presence::Named;
 use crate::programs::{Programs, SHARE_ARG};
 use crate::recorder::{Recorder, Session, outdated};
 use crate::share::Sharing;
+use crate::steam::Steam;
 
 /// What `status` answers with, and the payload of the `armed` event.
 ///
@@ -521,6 +522,8 @@ pub struct Daemon {
     front: FindFront,
     /// The channel clips are shared to, and what is on its way there.
     pub(crate) sharing: Sharing,
+    /// The games of Steam, for the card on Discord.
+    steam: Steam,
     /// The library, scanned once at startup and updated incrementally.
     /// `library.list` never touches the disk after that (spec §5.2).
     pub library: Mutex<Vec<ClipMeta>>,
@@ -537,7 +540,7 @@ pub struct Daemon {
 
 // Lock ordering: `published`, then `recorder`, then `config` or `library`,
 // never the other way around. `games` comes last: whoever holds it takes no
-// other lock. What is inside `sharing` stands on its own. `clients` is taken
+// other lock. What is inside `sharing` or `steam` stands on its own. `clients` is taken
 // alone or under one of `published` and `sharing`, and never under `recorder`: a
 // broadcast must not have to wait for an engine to start, however many clients
 // are connected.
@@ -595,11 +598,13 @@ impl Daemon {
         let mut daemon = Self::new_at(config, Config::path());
         daemon.front = Box::new(crate::foreground::finder());
         if let Some(program) = programs.sender() {
-            daemon.sharing.send_with(Sender {
+            let sender = Sender {
                 program: program.to_path_buf(),
                 args: vec![SHARE_ARG.to_string()],
                 work: std::env::temp_dir().join("Trix-share"),
-            });
+            };
+            daemon.steam.ask_with(sender.clone());
+            daemon.sharing.send_with(sender);
         }
         daemon.programs = programs;
         daemon
@@ -608,9 +613,9 @@ impl Daemon {
     /// The daemon with `config.set` persisting to `config_path` — the same seam
     /// as the pipe name of [`crate::pipe::Listener::bind`], and for the same
     /// reason: without it, a test that exercises `config.set` at all would
-    /// rewrite the settings of whoever ran `cargo test`. It has the games and the
-    /// channel beside that file, nothing to send clips with, and to it nobody is
-    /// ever in front.
+    /// rewrite the settings of whoever ran `cargo test`. It has the games, the
+    /// channel and what Steam has said beside that file, nothing to send clips or
+    /// ask Steam with, and to it nobody is ever in front.
     pub(crate) fn new_at(config: Config, config_path: Option<PathBuf>) -> Self {
         let clip_dir = config.clip_dir_path();
         // Best-effort, deliberately not fatal. On a fresh install
@@ -647,6 +652,7 @@ impl Daemon {
             games: Mutex::new(Games::beside(config_path.as_deref())),
             front: Box::new(|| None),
             sharing: Sharing::beside(config_path.as_deref(), Arc::clone(&clients)),
+            steam: Steam::beside(config_path.as_deref()),
             config_path,
             programs: std::env::current_exe().map(|exe| Programs::of(&exe)).unwrap_or_default(),
             clients,
@@ -1383,17 +1389,24 @@ impl Daemon {
     }
 
     /// The game that `front` is, as the card on Discord names it. `None` if it is
-    /// no game that anybody knows, or one the card keeps to itself.
+    /// no game that anybody knows, or while Steam is being asked what it is.
     ///
-    /// A game on the user's own list has the name they gave it, as on its clips.
+    /// Where Steam has installed it says more than what its program is called, and
+    /// Steam itself is asked only if neither is on Trix's lists. What is on the
+    /// user's own list is a game and has the name they gave it, as on its clips.
     pub(crate) fn named(&self, front: &Front) -> Option<Named> {
-        let known = known::find(&front.path, &front.title);
-        if known.is_some_and(|game| game.name.is_empty()) {
-            return None;
-        }
+        let app = self.steam.at(&front.path);
+        let known = app
+            .as_ref()
+            .and_then(known::on_steam)
+            .or_else(|| known::find(&front.path, &front.title))
+            .or_else(|| self.steam.says(app.as_ref()?));
         let own = self.lock_games().called(&front.exe).map(str::to_string);
-        let name = own.or_else(|| known.map(|game| game.name.to_string()))?;
-        Some(Named { name, logo: known.and_then(|game| game.logo()) })
+        match known {
+            Some(Known::Game(game)) => Some(Named { name: own.unwrap_or(game.name), ..game }),
+            Some(Known::NoGame) | None => Some(Named { name: own?, logo: None }),
+            Some(Known::NotYet) => None,
+        }
     }
 
     /// The converted sound cache to play, if there is one.
@@ -2458,6 +2471,9 @@ mod tests {
 
     use super::*;
     use crate::games::fake::{Program, game};
+    use crate::helper::tests::Scripts;
+    use crate::steam;
+    use crate::steam::tests::Library;
 
     fn meta(id: &str) -> ClipMeta {
         ClipMeta {
@@ -2548,16 +2564,66 @@ mod tests {
         };
         let cs2 = || named(r"D:\cs\game\bin\win64", "cs2.exe");
         assert_eq!(cs2(), Some(("Counter-Strike 2".to_string(), true)));
+        assert_eq!(named(r"C:\Games", "huniepop.exe"), Some(("HuniePop".to_string(), true)));
         assert_eq!(named(r"C:\Work", "own.exe"), None);
-        // One for adults. The card keeps it to itself, also with a name of the user's.
-        assert_eq!(named(r"C:\Games", "huniepop.exe"), None);
 
-        for (exe, name) in [("cs2.exe", "CS"), ("own.exe", "My game"), ("huniepop.exe", "Hm")] {
+        for (exe, name) in [("cs2.exe", "CS"), ("own.exe", "My game")] {
             daemon.set_game(game(exe, name, Value::Null)).unwrap();
         }
         assert_eq!(cs2(), Some(("CS".to_string(), true)));
         assert_eq!(named(r"C:\Work", "own.exe"), Some(("My game".to_string(), false)));
-        assert_eq!(named(r"C:\Games", "huniepop.exe"), None);
+        cleanup(&dir);
+    }
+
+    /// Where Steam has installed it says more than what its program is called, and Steam
+    /// knows a game on the day it comes out.
+    #[test]
+    fn a_game_on_steam_is_named_whatever_its_program_is_called() {
+        let (mut daemon, dir) = writable("named-steam");
+        let (library, scripts) = (Library::new("card"), Scripts::new("steam-card"));
+        let answer = r#"{"word":"on_steam","app":{"number":4000000001,"kind":"game"}}"#;
+        scripts.on("ask_steam", &[answer]);
+        daemon.steam.ask_with(scripts.sender());
+        for (number, name, folder) in [
+            (4_262_460, "ROB RUN", "Rob Run"),
+            (339_800, "HuniePop", "HuniePop"),
+            (4_000_000_001, "Brand New™", "New"),
+            (70, "Half-Life", "Half-Life"),
+            (10, "Counter-Strike", "Half-Life"),
+            (1_938_090, "Call of Duty®", "Call of Duty HQ"),
+            (431_730, "Aseprite", "Aseprite"),
+        ] {
+            library.has(number, name, folder);
+        }
+        let named = |daemon: &Daemon, program: &str| {
+            let path = library.path(program);
+            let exe = program.rsplit('\\').next().unwrap().to_string();
+            let front = Front { exe, path, title: String::new(), runs: Arc::new(|| true) };
+            daemon.named(&front).map(|game| (game.name, game.logo.is_some()))
+        };
+        let called = |name: &str, logo| Some((name.to_string(), logo));
+        assert_eq!(named(&daemon, r"Rob Run\ROB RUN.exe"), called("ROB RUN", true));
+        // On the list this program is another game wherever it lies.
+        assert_eq!(named(&daemon, r"Rob Run\cs2.exe"), called("ROB RUN", true));
+        assert_eq!(named(&daemon, r"HuniePop\any.exe"), called("HuniePop", true));
+        assert_eq!(named(&daemon, r"Aseprite\draw.exe"), None, "nobody plays that");
+        // Here the program says more.
+        assert_eq!(named(&daemon, r"Half-Life\hl.exe"), called("Half-Life", true));
+        let black_ops = named(&daemon, r"Call of Duty HQ\cod25\cod25-cod.exe");
+        assert_eq!(black_ops, called("Call of Duty: Black Ops 7", true));
+        assert_eq!(scripts.asked(), [], "Trix knows all of these");
+
+        assert_eq!(named(&daemon, r"New\new.exe"), None, "Steam has not said yet what it is");
+        steam::tests::said(|| named(&daemon, r"New\new.exe").is_some());
+        assert_eq!(named(&daemon, r"New\new.exe"), called("Brand New", false));
+        assert_eq!(scripts.asked().len(), 1);
+
+        for (exe, name) in [("new.exe", "Mine"), ("any.exe", "Hm"), ("draw.exe", "Drawing")] {
+            daemon.set_game(game(exe, name, Value::Null)).unwrap();
+        }
+        assert_eq!(named(&daemon, r"New\new.exe"), called("Mine", false));
+        assert_eq!(named(&daemon, r"HuniePop\any.exe"), called("Hm", true));
+        assert_eq!(named(&daemon, r"Aseprite\draw.exe"), called("Drawing", false));
         cleanup(&dir);
     }
 

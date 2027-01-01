@@ -20,6 +20,10 @@ NEW IN 2.1.1
     it could have been another one. If you picked a different screen to make
     up for that, pick again:  Settings -> Capture -> Monitor.
 
+  * The card on your Discord profile names many more games: Trix now knows
+    more than 20,000 by itself, and one that is new on Steam from the day it
+    comes out. See YOUR DISCORD PROFILE below.
+
 
 COMING FROM 1.x
 ---------------
@@ -101,6 +105,7 @@ WHERE THINGS LIVE
   Settings  %APPDATA%\trix\config.toml
   Games     %APPDATA%\trix\games.toml
   Sharing   %APPDATA%\trix\share.toml
+  Steam     %APPDATA%\trix\steam.toml   (what Steam has said about new games)
 
 
 UPDATES
@@ -188,13 +193,15 @@ While Trix is running, a card on your Discord profile says "Clipping with
 Trix". While you play, it names the game and shows its logo. It stays until
 you close the game, and can take 15 seconds to change.
 
-Trix knows almost 10,000 games by itself, and leaves out those for adults.
-If yours is missing, add it under Settings -> Games, and the card has the
-name you give it there.
+Trix knows more than 20,000 games by itself. If you play one from Steam that
+is too new for that, Trix asks Steam's store what it is, and keeps the
+answer. All it sends is the number the game has in the store, and nothing
+about you. If yours is still missing, add it under Settings -> Games, and
+the card has the name you give it there.
 
-Trix only tells the Discord app on this PC, and Discord shows it to the
-people who can see your activity. To turn the card off:  Settings -> Trix ->
-Discord presence.
+Trix tells all this only to the Discord app on this PC, and Discord shows it
+to the people who can see your activity. To turn the card off:  Settings ->
+Trix -> Discord presence. Then Trix does not ask Steam either.
 
 
 SCREENSHOTS
